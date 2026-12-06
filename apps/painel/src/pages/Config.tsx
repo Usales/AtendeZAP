@@ -134,7 +134,7 @@ export function ConfigPage() {
     e?.preventDefault()
     if (!cfg) return
     if (!looksLikeUrl(cfg.siteCardapioUrl)) {
-      setErro('Link do cardápio inválido (use https://…)')
+      setErro('Link do Catálogo inválido (use https://…)')
       return
     }
     setSaving(true)
@@ -284,7 +284,7 @@ export function ConfigPage() {
               )}
             </label>
             <label>
-              Link do cardápio
+              Link do Catálogo
               <input
                 value={cfg.siteCardapioUrl}
                 onChange={(e) => setCfg({ ...cfg, siteCardapioUrl: e.target.value })}

@@ -374,6 +374,8 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         },
       })
       invalidateTenantCache()
+      const { ensureDefaultBlocos } = await import('../default-blocos.js')
+      await ensureDefaultBlocos(empresa.id)
       const billing = resolveBilling(empresa)
       const dono = empresa.usuarios[0] ?? null
       return {
@@ -635,6 +637,8 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       },
     })
     invalidateTenantCache()
+    const { ensureDefaultBlocos } = await import('../default-blocos.js')
+    await ensureDefaultBlocos(empresa.id)
     return empresa
   })
 
@@ -982,6 +986,86 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     })
   })
 
+  app.post('/api/blocos/instalar-padrao', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { ensureDefaultBlocos } = await import('../default-blocos.js')
+    const result = await ensureDefaultBlocos(req.empresaId!)
+    const blocos = await prisma.blocoAutomacao.findMany({
+      where: { empresaId: req.empresaId! },
+      orderBy: [{ fase: 'asc' }, { ordem: 'asc' }],
+    })
+    return { ok: true, ...result, blocos }
+  })
+
+  app.post('/api/blocos', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const body = req.body as {
+      fase?: string
+      chave?: string
+      titulo?: string
+      tipo?: string
+      body?: string
+      ativo?: boolean
+    }
+    const fasesOk = new Set(['inicio', 'intermediacao', 'opcoes', 'finalizacao'])
+    if (!body.fase || !fasesOk.has(body.fase)) {
+      return reply.code(400).send({ error: 'fase inválida' })
+    }
+    const { slugifyChave } = await import('../default-blocos.js')
+    const rawKey = (body.chave || body.titulo || '').trim()
+    let chave = slugifyChave(rawKey)
+    if (!chave) return reply.code(400).send({ error: 'Informe título ou chave do bloco' })
+    const texto = (body.body ?? '').trim() || '…'
+    const tipo = body.tipo === 'list' || body.tipo === 'button' ? body.tipo : 'text'
+
+    const taken = await prisma.blocoAutomacao.findUnique({
+      where: {
+        empresaId_fase_chave: { empresaId: req.empresaId!, fase: body.fase, chave },
+      },
+    })
+    if (taken) {
+      chave = `${chave}_${Date.now().toString(36).slice(-4)}`
+    }
+
+    const max = await prisma.blocoAutomacao.aggregate({
+      where: { empresaId: req.empresaId!, fase: body.fase },
+      _max: { ordem: true },
+    })
+
+    const payloadJson =
+      tipo === 'text'
+        ? JSON.stringify({ type: 'text', text: { body: texto }, anexos: [] })
+        : JSON.stringify({
+            type: 'interactive',
+            interactive: {
+              type: tipo === 'button' ? 'button' : 'list',
+              body: { text: texto },
+              action:
+                tipo === 'button'
+                  ? { buttons: [{ type: 'reply', reply: { id: 'opt_1', title: 'Opção 1' } }] }
+                  : {
+                      button: 'Ver opções',
+                      sections: [{ title: 'Opções', rows: [{ id: 'opt_1', title: 'Opção 1' }] }],
+                    },
+            },
+            anexos: [],
+          })
+
+    const created = await prisma.blocoAutomacao.create({
+      data: {
+        empresaId: req.empresaId!,
+        fase: body.fase,
+        chave,
+        tipo,
+        payloadJson,
+        ordem: (max._max.ordem ?? -1) + 1,
+        ativo: body.ativo !== false,
+      },
+    })
+    invalidateBlockCache(req.empresaId!)
+    return created
+  })
+
   app.put('/api/blocos/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
     if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
     const { id } = req.params as { id: string }
@@ -991,6 +1075,18 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     const updated = await prisma.blocoAutomacao.update({ where: { id }, data: body })
     invalidateBlockCache(req.empresaId!)
     return updated
+  })
+
+  app.delete('/api/blocos/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const row = await prisma.blocoAutomacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Bloco não encontrado' })
+    const { clearBlocoAnexosDir } = await import('../bloco-anexos.js')
+    clearBlocoAnexosDir(req.empresaId!, id)
+    await prisma.blocoAutomacao.delete({ where: { id } })
+    invalidateBlockCache(req.empresaId!)
+    return { ok: true }
   })
 
   app.post('/api/blocos/:id/anexos', {

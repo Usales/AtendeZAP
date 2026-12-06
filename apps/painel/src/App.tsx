@@ -259,9 +259,9 @@ function Shell({ children }: { children: ReactNode }) {
             <Icon d={I.store} />
             <span className="rail-label">Loja</span>
           </NavLink>
-          <NavLink to="/cardapio" className={linkClass} title="Cardápio">
+          <NavLink to="/cardapio" className={linkClass} title="Catálogo">
             <Icon d={I.menu} />
-            <span className="rail-label">Cardápio</span>
+            <span className="rail-label">Catálogo</span>
           </NavLink>
           <NavLink to="/automacao" className={linkClass} title="Fluxos">
             <Icon d={I.gear} />

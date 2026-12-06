@@ -14,30 +14,6 @@ function env(name: string, fallback: string) {
   return process.env[name] || fallback
 }
 
-const menuListPayload = {
-  type: 'interactive',
-  interactive: {
-    type: 'list',
-    header: { type: 'text', text: '{empresa}' },
-    body: { text: 'Como posso ajudar?' },
-    action: {
-      button: 'Ver opções',
-      sections: [
-        {
-          title: 'Atendimento',
-          rows: [
-            { id: 'menu_pedido', title: 'Fazer pedido', description: 'Entrega ou retirada' },
-            { id: 'menu_cardapio', title: 'Ver cardápio', description: 'Sabores e preços' },
-            { id: 'menu_horario', title: 'Horário e endereço' },
-            { id: 'menu_meu_pedido', title: 'Meu pedido', description: 'Status do último' },
-            { id: 'menu_atendente', title: 'Falar com atendente' },
-          ],
-        },
-      ],
-    },
-  },
-}
-
 async function upsertEmpresa(opts: {
   nome: string
   slug: string
@@ -115,62 +91,8 @@ async function upsertEmpresa(opts: {
     })
   }
 
-  const blocos = [
-    {
-      fase: 'inicio',
-      chave: 'saudacao',
-      tipo: 'text',
-      ordem: 0,
-      payloadJson: JSON.stringify({
-        type: 'text',
-        text: {
-          body:
-            `Olá! Bem-vindo à *{empresa}*.\n` +
-            opts.saudacaoExtra +
-            `\nUsamos seus dados só para atender o pedido (LGPD). Digite *menu* quando quiser.`,
-        },
-      }),
-    },
-    {
-      fase: 'opcoes',
-      chave: 'menu_principal',
-      tipo: 'list',
-      ordem: 1,
-      payloadJson: JSON.stringify(menuListPayload),
-    },
-    {
-      fase: 'intermediacao',
-      chave: 'aviso_humano',
-      tipo: 'text',
-      ordem: 0,
-      payloadJson: JSON.stringify({
-        type: 'text',
-        text: {
-          body: 'Um atendente vai continuar daqui. Aguarde um instante.',
-        },
-      }),
-    },
-    {
-      fase: 'finalizacao',
-      chave: 'pedido_recebido',
-      tipo: 'text',
-      ordem: 0,
-      payloadJson: JSON.stringify({
-        type: 'text',
-        text: { body: 'Pedido #{pedido} recebido. Obrigado!' },
-      }),
-    },
-  ]
-
-  for (const b of blocos) {
-    await prisma.blocoAutomacao.upsert({
-      where: {
-        empresaId_fase_chave: { empresaId: empresa.id, fase: b.fase, chave: b.chave },
-      },
-      create: { empresaId: empresa.id, ...b, ativo: true },
-      update: { payloadJson: b.payloadJson, tipo: b.tipo, ordem: b.ordem, ativo: true },
-    })
-  }
+  const { ensureDefaultBlocos } = await import('../src/default-blocos.js')
+  await ensureDefaultBlocos(empresa.id, { saudacaoExtra: opts.saudacaoExtra, overwrite: true })
 
   // Atalhos seed (uso no painel — etapa 4)
   const atalhoCount = await prisma.atalho.count({ where: { empresaId: empresa.id, usuarioId: null } })

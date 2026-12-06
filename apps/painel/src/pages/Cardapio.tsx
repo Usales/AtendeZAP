@@ -639,7 +639,7 @@ export function CardapioPage() {
     <div className="settings-page">
       <div className="settings-top">
         <div>
-          <h2>Cardápio</h2>
+          <h2>Catálogo</h2>
           <p className="muted">
             {ativos} item(ns) ativos no bot · {bairros.filter((b) => b.ativo).length} bairro(s) de entrega
           </p>

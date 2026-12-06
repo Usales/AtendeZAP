@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type DragEvent } from 'react'
+import { useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react'
 import { api, getToken, getEmpresaId } from '../api'
 
 type BlocoAnexo = {
@@ -20,10 +20,10 @@ type Bloco = {
 }
 
 const FASES = [
-  { id: 'inicio', label: 'Início', hint: 'Saudação' },
-  { id: 'intermediacao', label: 'Handoff', hint: 'Atendente' },
-  { id: 'opcoes', label: 'Menus', hint: 'Opções' },
-  { id: 'finalizacao', label: 'Pedido', hint: 'Confirmação' },
+  { id: 'inicio', label: 'Início', hint: 'Primeira mensagem que o cliente recebe' },
+  { id: 'intermediacao', label: 'Handoff', hint: 'Quando passa para um atendente humano' },
+  { id: 'opcoes', label: 'Menus', hint: 'Opções e menus que o cliente escolhe' },
+  { id: 'finalizacao', label: 'Pedido', hint: 'Confirmação e encerramento do pedido' },
 ] as const
 
 const CHAVE_LABEL: Record<string, string> = {
@@ -147,6 +147,11 @@ export function AutomacaoPage() {
   const [erro, setErro] = useState('')
   const [msg, setMsg] = useState('')
   const [loading, setLoading] = useState(true)
+  const [busy, setBusy] = useState(false)
+  const [showNew, setShowNew] = useState(false)
+  const [newTitulo, setNewTitulo] = useState('')
+  const [newBody, setNewBody] = useState('')
+  const [openId, setOpenId] = useState<string | null>(null)
 
   async function load() {
     setBlocos(await api<Bloco[]>('/api/blocos'))
@@ -174,6 +179,82 @@ export function AutomacaoPage() {
     }
   }
 
+  async function instalarPadrao() {
+    setBusy(true)
+    setErro('')
+    setMsg('')
+    try {
+      const res = await api<{ created: number; blocos: Bloco[] }>('/api/blocos/instalar-padrao', {
+        method: 'POST',
+        body: JSON.stringify({}),
+      })
+      setBlocos(res.blocos)
+      setMsg(
+        res.created > 0
+          ? `${res.created} fluxo(s) padrão instalado(s).`
+          : 'Fluxos padrão já estavam instalados.',
+      )
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Erro')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function criarBloco(e: FormEvent) {
+    e.preventDefault()
+    setBusy(true)
+    setErro('')
+    setMsg('')
+    try {
+      const created = await api<Bloco>('/api/blocos', {
+        method: 'POST',
+        body: JSON.stringify({
+          fase: faseAtiva,
+          titulo: newTitulo.trim(),
+          body: newBody.trim() || '…',
+          tipo: 'text',
+        }),
+      })
+      setShowNew(false)
+      setNewTitulo('')
+      setNewBody('')
+      setMsg(`Bloco “${labelChave(created.chave)}” criado.`)
+      await load()
+      setOpenId(created.id)
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function toggleAtivo(bloco: Bloco) {
+    setErro('')
+    try {
+      await api(`/api/blocos/${bloco.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ ativo: !bloco.ativo }),
+      })
+      await load()
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Erro')
+    }
+  }
+
+  async function deleteBloco(bloco: Bloco) {
+    if (!window.confirm(`Excluir o bloco “${labelChave(bloco.chave)}”?`)) return
+    setErro('')
+    try {
+      await api(`/api/blocos/${bloco.id}`, { method: 'DELETE' })
+      if (openId === bloco.id) setOpenId(null)
+      setMsg('Bloco excluído.')
+      await load()
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Erro')
+    }
+  }
+
   const porFase = useMemo(() => {
     const map = new Map<string, Bloco[]>()
     for (const f of FASES) map.set(f.id, [])
@@ -186,6 +267,7 @@ export function AutomacaoPage() {
   }, [blocos])
 
   const items = porFase.get(faseAtiva) ?? []
+  const totalBlocos = blocos.length
 
   if (loading) {
     return (
@@ -203,7 +285,22 @@ export function AutomacaoPage() {
       <div className="settings-top">
         <div>
           <h2>Fluxos do bot</h2>
-          <p className="muted">Mensagens e anexos que o WhatsApp envia em cada etapa.</p>
+          <p className="muted">Mensagens e anexos que o WhatsApp envia em cada etapa do atendimento.</p>
+        </div>
+        <div className="row" style={{ gap: '0.4rem', flexWrap: 'wrap' }}>
+          {totalBlocos === 0 && (
+            <button type="button" className="btn" disabled={busy} onClick={() => void instalarPadrao()}>
+              {busy ? 'Instalando…' : 'Instalar fluxos padrão'}
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn secondary"
+            disabled={busy}
+            onClick={() => setShowNew((v) => !v)}
+          >
+            {showNew ? 'Fechar' : 'Novo bloco'}
+          </button>
         </div>
       </div>
 
@@ -232,21 +329,68 @@ export function AutomacaoPage() {
         {FASES.find((f) => f.id === faseAtiva)?.hint}
       </div>
 
+      {showNew && (
+        <form className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }} onSubmit={criarBloco}>
+          <header><h3>Novo bloco — {FASES.find((f) => f.id === faseAtiva)?.label}</h3></header>
+          <div className="settings-grid2">
+            <label>
+              Título
+              <input
+                value={newTitulo}
+                onChange={(e) => setNewTitulo(e.target.value)}
+                placeholder="Ex.: Aviso de promoção"
+                required
+                autoFocus
+              />
+            </label>
+            <label>
+              Mensagem
+              <input
+                value={newBody}
+                onChange={(e) => setNewBody(e.target.value)}
+                placeholder="Texto que o cliente recebe"
+              />
+            </label>
+          </div>
+          <div className="row" style={{ marginTop: 8 }}>
+            <button className="btn" type="submit" disabled={busy || !newTitulo.trim()}>
+              Criar
+            </button>
+            <button type="button" className="btn-ghost" onClick={() => setShowNew(false)}>
+              Cancelar
+            </button>
+          </div>
+        </form>
+      )}
+
       <div className="auto-list">
         {items.length === 0 ? (
           <div className="empty-card settings-empty">
             <h3>Nenhum bloco nesta fase</h3>
-            <p className="muted">Os blocos vêm do seed da empresa.</p>
+            <p className="muted">
+              Instale os fluxos padrão ou crie um bloco de texto para o cliente receber nesta etapa.
+            </p>
+            <div className="row" style={{ justifyContent: 'center', gap: '0.5rem', marginTop: 8 }}>
+              <button type="button" className="btn" disabled={busy} onClick={() => void instalarPadrao()}>
+                Instalar fluxos padrão
+              </button>
+              <button type="button" className="btn secondary" onClick={() => setShowNew(true)}>
+                Novo bloco
+              </button>
+            </div>
           </div>
         ) : (
           items.map((b) => (
             <BlocoEditor
               key={b.id}
               bloco={b}
+              forceOpen={openId === b.id}
               onSave={save}
               onChanged={load}
               onError={setErro}
               onMsg={setMsg}
+              onToggleAtivo={() => void toggleAtivo(b)}
+              onDelete={() => void deleteBloco(b)}
             />
           ))
         )}
@@ -257,24 +401,34 @@ export function AutomacaoPage() {
 
 function BlocoEditor({
   bloco,
+  forceOpen,
   onSave,
   onChanged,
   onError,
   onMsg,
+  onToggleAtivo,
+  onDelete,
 }: {
   bloco: Bloco
+  forceOpen?: boolean
   onSave: (b: Bloco, body: string) => Promise<void>
   onChanged: () => Promise<void>
   onError: (s: string) => void
   onMsg: (s: string) => void
+  onToggleAtivo: () => void
+  onDelete: () => void
 }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(Boolean(forceOpen))
   const [body, setBody] = useState(extractBody(bloco.payloadJson))
   const [anexos, setAnexos] = useState(() => extractAnexos(bloco.payloadJson))
   const [busy, setBusy] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [localMsg, setLocalMsg] = useState('')
   const choices = extractChoices(bloco.payloadJson)
+
+  useEffect(() => {
+    if (forceOpen) setOpen(true)
+  }, [forceOpen])
 
   useEffect(() => {
     setBody(extractBody(bloco.payloadJson))
@@ -329,14 +483,26 @@ function BlocoEditor({
   }
 
   return (
-    <article className={`auto-card ${dirty ? 'dirty' : ''} ${open ? 'open' : ''}`}>
-      <button type="button" className="auto-card-toggle" onClick={() => setOpen((v) => !v)}>
-        <div>
-          <strong>{labelChave(bloco.chave)}</strong>
-          <span className="muted">{TIPO_LABEL[bloco.tipo] || bloco.tipo} · {anexos.length} anexo(s)</span>
-        </div>
-        <span className="auto-chevron">{open ? '▾' : '▸'}</span>
-      </button>
+    <article className={`auto-card ${dirty ? 'dirty' : ''} ${open ? 'open' : ''} ${bloco.ativo ? '' : 'off'}`}>
+      <div className="auto-card-toggle-row">
+        <button type="button" className="auto-card-toggle" onClick={() => setOpen((v) => !v)}>
+          <div>
+            <strong>{labelChave(bloco.chave)}</strong>
+            <span className="muted">
+              {TIPO_LABEL[bloco.tipo] || bloco.tipo} · {anexos.length} anexo(s)
+              {!bloco.ativo ? ' · pausado' : ''}
+            </span>
+          </div>
+          <span className="auto-chevron">{open ? '▾' : '▸'}</span>
+        </button>
+        <label className="switch" title={bloco.ativo ? 'Ativo no bot' : 'Pausado'}>
+          <input type="checkbox" checked={bloco.ativo} onChange={onToggleAtivo} />
+          <span />
+        </label>
+        <button type="button" className="btn-ghost danger-text" onClick={onDelete}>
+          Excluir
+        </button>
+      </div>
 
       {open && (
         <div className="auto-card-body">

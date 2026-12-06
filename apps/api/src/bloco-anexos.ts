@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync, unlinkSync, existsSync, readFileSync } from 'node:fs'
+import { mkdirSync, writeFileSync, unlinkSync, existsSync, readFileSync, rmSync } from 'node:fs'
 import { resolve, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
@@ -87,6 +87,11 @@ export function saveAnexoFile(
 export function deleteAnexoFile(empresaId: string, blocoId: string, file: string) {
   const abs = anexoAbsPath(empresaId, blocoId, file)
   if (existsSync(abs)) unlinkSync(abs)
+}
+
+export function clearBlocoAnexosDir(empresaId: string, blocoId: string) {
+  const dir = resolve(uploadsRoot, empresaId, blocoId)
+  if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
 }
 
 export function readAnexoFile(empresaId: string, blocoId: string, file: string) {
