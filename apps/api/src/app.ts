@@ -124,14 +124,16 @@ export async function buildApp() {
     await app.register(fastifyStatic, {
       root: painelRoot,
       prefix: '/',
-      wildcard: false,
+      // precisa servir /assets/*; false só registra a raiz e o SPA vira tela branca
+      wildcard: true,
     })
     app.setNotFoundHandler((req, reply) => {
       const path = req.url.split('?')[0] ?? ''
       if (
         path.startsWith('/api') ||
         path.startsWith('/webhook') ||
-        path.startsWith('/health')
+        path.startsWith('/health') ||
+        path.startsWith('/assets/')
       ) {
         return reply.code(404).send({ error: 'Not found' })
       }

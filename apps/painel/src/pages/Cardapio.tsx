@@ -1,7 +1,47 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { FormEvent, PointerEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { api, getEmpresaId, getToken } from '../api'
 
-type Cat = { id: string; nome: string; slug: string }
+type Cat = { id: string; nome: string; slug: string; ordem: number }
+
+const CAT_GAP = 12 // .cat-sections gap
+
+function reorderById<T extends { id: string }>(list: T[], fromId: string, toId: string): T[] {
+  const from = list.findIndex((x) => x.id === fromId)
+  const to = list.findIndex((x) => x.id === toId)
+  if (from < 0 || to < 0 || from === to) return list
+  const next = [...list]
+  const [item] = next.splice(from, 1)
+  next.splice(to, 0, item)
+  return next
+}
+
+/** Deslocamento visual estilo iOS: abre espaço no destino sem reordenar o DOM. */
+function shiftMap(ids: string[], from: number, to: number, size: number): Record<string, number> {
+  const out: Record<string, number> = {}
+  ids.forEach((id, i) => {
+    if (i === from) out[id] = 0
+    else if (from < to && i > from && i <= to) out[id] = -size
+    else if (from > to && i >= to && i < from) out[id] = size
+    else out[id] = 0
+  })
+  return out
+}
+
+function landingY(
+  ids: string[],
+  heights: Map<string, number>,
+  baseTop: number,
+  fromId: string,
+  toId: string,
+): number {
+  const next = reorderById(ids.map((id) => ({ id })), fromId, toId).map((x) => x.id)
+  const idx = next.indexOf(fromId)
+  let y = baseTop
+  for (let i = 0; i < idx; i++) {
+    y += (heights.get(next[i]) || 0) + CAT_GAP
+  }
+  return y
+}
 type Item = {
   id: string
   nome: string
@@ -160,17 +200,33 @@ function ItemFoto({
 }
 
 export function CardapioPage() {
-  const [tab, setTab] = useState<'itens' | 'bairros' | 'categorias'>('itens')
+  const [tab, setTab] = useState<'itens' | 'bairros'>('itens')
   const [categorias, setCategorias] = useState<Cat[]>([])
   const [itens, setItens] = useState<Item[]>([])
   const [bairros, setBairros] = useState<Bairro[]>([])
   const [busca, setBusca] = useState('')
-  const [filtroCat, setFiltroCat] = useState('')
-  const [msg, setMsg] = useState('')
   const [erro, setErro] = useState('')
   const [loading, setLoading] = useState(true)
   const [showNewItem, setShowNewItem] = useState(false)
   const [editing, setEditing] = useState<string | null>(null)
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
+  const [dragCatId, setDragCatId] = useState<string | null>(null)
+  const [dropOverId, setDropOverId] = useState<string | null>(null)
+  const [floatPos, setFloatPos] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
+  const [floatFalling, setFloatFalling] = useState(false)
+  const sectionRefs = useRef(new Map<string, HTMLElement>())
+  const dragGrabRef = useRef({ x: 0, y: 0 })
+  const dragCatIdRef = useRef<string | null>(null)
+  const dropOverIdRef = useRef<string | null>(null)
+  const layoutRef = useRef<{
+    ids: string[]
+    tops: Map<string, number>
+    heights: Map<string, number>
+    left: number
+    baseTop: number
+  } | null>(null)
+  const catsRef = useRef<Cat[]>([])
+  const fallTimerRef = useRef<number | null>(null)
 
   const [nome, setNome] = useState('')
   const [categoriaId, setCategoriaId] = useState('')
@@ -183,6 +239,10 @@ export function CardapioPage() {
   const novaFotoRef = useRef<HTMLInputElement>(null)
 
   const [catNome, setCatNome] = useState('')
+  const [showNewCat, setShowNewCat] = useState(false)
+  const [catMenuId, setCatMenuId] = useState<string | null>(null)
+  const [renamingId, setRenamingId] = useState<string | null>(null)
+  const [renameNome, setRenameNome] = useState('')
   const [bairroForm, setBairroForm] = useState({
     nome: '',
     taxa: '5.00',
@@ -206,15 +266,186 @@ export function CardapioPage() {
       .finally(() => setLoading(false))
   }, [])
 
-  const filtrados = useMemo(() => {
+  useEffect(() => {
+    if (!catMenuId) return
+    function onDoc(e: MouseEvent) {
+      const t = e.target as HTMLElement | null
+      if (t?.closest('.cat-gear-wrap')) return
+      setCatMenuId(null)
+    }
+    document.addEventListener('mousedown', onDoc)
+    return () => document.removeEventListener('mousedown', onDoc)
+  }, [catMenuId])
+
+  const catsOrdenadas = useMemo(
+    () => [...categorias].sort((a, b) => a.ordem - b.ordem || a.nome.localeCompare(b.nome, 'pt-BR')),
+    [categorias],
+  )
+  catsRef.current = catsOrdenadas
+
+  const dragShifts = useMemo(() => {
+    if (!dragCatId || !dropOverId || !layoutRef.current) return {} as Record<string, number>
+    const ids = layoutRef.current.ids
+    const from = ids.indexOf(dragCatId)
+    const to = ids.indexOf(dropOverId)
+    if (from < 0 || to < 0 || from === to) return {}
+    const size = (layoutRef.current.heights.get(dragCatId) || 0) + CAT_GAP
+    return shiftMap(ids, from, to, size)
+  }, [dragCatId, dropOverId])
+
+  const itensPorCat = useMemo(() => {
     const q = busca.trim().toLowerCase()
-    return itens
-      .filter((i) => (!filtroCat || i.categoriaId === filtroCat))
-      .filter((i) => !q || i.nome.toLowerCase().includes(q) || i.descricao.toLowerCase().includes(q))
-      .sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'))
-  }, [itens, busca, filtroCat])
+    const map = new Map<string, Item[]>()
+    for (const c of catsOrdenadas) map.set(c.id, [])
+    for (const i of itens) {
+      if (q && !i.nome.toLowerCase().includes(q) && !i.descricao.toLowerCase().includes(q)) continue
+      const list = map.get(i.categoriaId)
+      if (list) list.push(i)
+    }
+    for (const list of map.values()) {
+      list.sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'))
+    }
+    return map
+  }, [itens, busca, catsOrdenadas])
 
   const ativos = itens.filter((i) => i.ativo).length
+
+  function toggleCollapsed(id: string) {
+    setCollapsed((prev) => ({ ...prev, [id]: !prev[id] }))
+  }
+
+  async function persistCatOrder(next: Cat[]) {
+    setCategorias(next.map((c, ordem) => ({ ...c, ordem })))
+    try {
+      await api('/api/categorias/reorder', {
+        method: 'PATCH',
+        body: JSON.stringify({ ids: next.map((c) => c.id) }),
+      })
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro ao reordenar')
+      await load()
+    }
+  }
+
+  function clearDragUi() {
+    dragCatIdRef.current = null
+    dropOverIdRef.current = null
+    layoutRef.current = null
+    setFloatFalling(false)
+    setFloatPos(null)
+    setDropOverId(null)
+    setDragCatId(null)
+  }
+
+  function hitCatId(clientY: number, skipId: string): string | null {
+    const snap = layoutRef.current
+    if (!snap) return null
+    let bestId: string | null = null
+    let bestDist = Infinity
+    for (const id of snap.ids) {
+      if (id === skipId) continue
+      const top = snap.tops.get(id)
+      const h = snap.heights.get(id)
+      if (top == null || h == null) continue
+      const mid = top + h / 2
+      const dist = Math.abs(clientY - mid)
+      if (dist < bestDist) {
+        bestDist = dist
+        bestId = id
+      }
+    }
+    return bestId
+  }
+
+  function onCatPointerDown(e: PointerEvent<HTMLButtonElement>, id: string) {
+    if (e.button !== 0 || floatFalling) return
+    const section = sectionRefs.current.get(id)
+    if (!section) return
+    e.preventDefault()
+    if (fallTimerRef.current) {
+      window.clearTimeout(fallTimerRef.current)
+      fallTimerRef.current = null
+    }
+    const tops = new Map<string, number>()
+    const heights = new Map<string, number>()
+    const ids = catsRef.current.map((c) => c.id)
+    for (const cid of ids) {
+      const el = sectionRefs.current.get(cid)
+      if (!el) continue
+      const r = el.getBoundingClientRect()
+      tops.set(cid, r.top)
+      heights.set(cid, r.height)
+    }
+    const rect = section.getBoundingClientRect()
+    layoutRef.current = {
+      ids,
+      tops,
+      heights,
+      left: rect.left,
+      baseTop: tops.get(ids[0]!) ?? rect.top,
+    }
+    dragGrabRef.current = { x: e.clientX - rect.left, y: e.clientY - rect.top }
+    dragCatIdRef.current = id
+    setFloatFalling(false)
+    setDragCatId(id)
+    setDropOverId(null)
+    dropOverIdRef.current = null
+    setFloatPos({ x: rect.left, y: rect.top, w: rect.width, h: rect.height })
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+
+  function onCatPointerMove(e: PointerEvent<HTMLButtonElement>) {
+    if (!dragCatIdRef.current || floatFalling) return
+    setFloatPos((prev) =>
+      prev
+        ? {
+            ...prev,
+            x: e.clientX - dragGrabRef.current.x,
+            y: e.clientY - dragGrabRef.current.y,
+          }
+        : prev,
+    )
+    const over = hitCatId(e.clientY, dragCatIdRef.current)
+    dropOverIdRef.current = over
+    setDropOverId(over)
+  }
+
+  function onCatPointerUp() {
+    if (floatFalling) return
+    const id = dragCatIdRef.current
+    const target = dropOverIdRef.current
+    const snap = layoutRef.current
+    if (!id || !snap) {
+      clearDragUi()
+      return
+    }
+    dragCatIdRef.current = null
+    if (!target || target === id) {
+      setFloatFalling(true)
+      setFloatPos((prev) =>
+        prev ? { ...prev, x: snap.left, y: snap.tops.get(id) ?? prev.y } : prev,
+      )
+      fallTimerRef.current = window.setTimeout(() => {
+        fallTimerRef.current = null
+        clearDragUi()
+      }, 280)
+      return
+    }
+    const next = reorderById(catsRef.current, id, target)
+    if (next.every((c, i) => c.id === catsRef.current[i]?.id)) {
+      clearDragUi()
+      return
+    }
+    const y = landingY(snap.ids, snap.heights, snap.baseTop, id, target)
+    setFloatFalling(true)
+    setFloatPos((prev) => (prev ? { ...prev, x: snap.left, y } : prev))
+    // mantém dropOverId/shifts até a queda terminar
+    fallTimerRef.current = window.setTimeout(() => {
+      fallTimerRef.current = null
+      clearDragUi()
+      void persistCatOrder(next)
+    }, 300)
+  }
 
   function setNovaFotoFile(file: File | null) {
     if (novaFotoPreview) URL.revokeObjectURL(novaFotoPreview)
@@ -224,7 +455,6 @@ export function CardapioPage() {
 
   async function addItem(e: FormEvent) {
     e.preventDefault()
-    setMsg('')
     setErro('')
     try {
       const created = await api<Item>('/api/itens', {
@@ -249,7 +479,6 @@ export function CardapioPage() {
       setPrecoP('')
       setPrecoM('')
       setShowNewItem(false)
-      setMsg('Item adicionado ao cardápio.')
       await load()
     } catch (err) {
       setErro(err instanceof Error ? err.message : 'Erro')
@@ -266,20 +495,96 @@ export function CardapioPage() {
     await api(`/api/itens/${item.id}`, { method: 'PATCH', body: JSON.stringify(body) })
     await load()
     setEditing(null)
-    setMsg('Item atualizado.')
   }
 
   async function addCategoria(e: FormEvent) {
     e.preventDefault()
+    setErro('')
     const slug = slugify(catNome)
-    if (!slug) return
+    if (!slug) {
+      setErro('Informe um nome de categoria válido')
+      return
+    }
     try {
-      await api('/api/categorias', {
+      const cat = await api<Cat>('/api/categorias', {
         method: 'POST',
-        body: JSON.stringify({ nome: catNome, slug }),
+        body: JSON.stringify({ nome: catNome.trim(), slug }),
       })
       setCatNome('')
-      setMsg('Categoria criada.')
+      setShowNewCat(false)
+      setCategoriaId(cat.id)
+      await load()
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro')
+    }
+  }
+
+  async function renameCategoria(c: Cat) {
+    const nome = renameNome.trim()
+    const slug = slugify(nome)
+    if (!slug) {
+      setErro('Informe um nome de categoria válido')
+      return
+    }
+    setErro('')
+    try {
+      await api(`/api/categorias/${c.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ nome, slug }),
+      })
+      setRenamingId(null)
+      setRenameNome('')
+      setCatMenuId(null)
+      await load()
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro')
+    }
+  }
+
+  async function deleteCategoria(c: Cat) {
+    const n = itens.filter((i) => i.categoriaId === c.id).length
+    const ok = window.confirm(
+      n > 0
+        ? `Excluir “${c.nome}” e os ${n} produto(s) dela?`
+        : `Excluir a categoria “${c.nome}”?`,
+    )
+    if (!ok) return
+    setErro('')
+    setCatMenuId(null)
+    try {
+      await api(`/api/categorias/${c.id}`, { method: 'DELETE' })
+      if (categoriaId === c.id) setCategoriaId('')
+      if (renamingId === c.id) {
+        setRenamingId(null)
+        setRenameNome('')
+      }
+      await load()
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro')
+    }
+  }
+
+  async function deleteItem(item: Item) {
+    if (!window.confirm(`Excluir o produto “${item.nome}”?`)) return
+    setErro('')
+    try {
+      await api(`/api/itens/${item.id}`, { method: 'DELETE' })
+      if (editing === item.id) setEditing(null)
+      await load()
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro')
+    }
+  }
+
+  async function deleteBairro(b: Bairro) {
+    if (!window.confirm(`Excluir o bairro “${b.nome}”?`)) return
+    setErro('')
+    try {
+      await api(`/api/bairros/${b.id}`, { method: 'DELETE' })
+      if (bairroEdit === b.id) {
+        setBairroEdit(null)
+        setBairroForm({ nome: '', taxa: '5.00', tempo: '40', minimo: '0' })
+      }
       await load()
     } catch (err) {
       setErro(err instanceof Error ? err.message : 'Erro')
@@ -288,6 +593,7 @@ export function CardapioPage() {
 
   async function saveBairro(e: FormEvent) {
     e.preventDefault()
+    setErro('')
     try {
       if (bairroEdit) {
         await api(`/api/bairros/${bairroEdit}`, {
@@ -299,7 +605,6 @@ export function CardapioPage() {
             minimoCentavos: toCentavos(bairroForm.minimo),
           }),
         })
-        setMsg('Bairro atualizado.')
       } else {
         await api('/api/bairros', {
           method: 'POST',
@@ -310,7 +615,6 @@ export function CardapioPage() {
             minimoCentavos: toCentavos(bairroForm.minimo),
           }),
         })
-        setMsg('Bairro criado.')
       }
       setBairroForm({ nome: '', taxa: '5.00', tempo: '40', minimo: '0' })
       setBairroEdit(null)
@@ -342,21 +646,17 @@ export function CardapioPage() {
         </div>
         <div className="settings-tabs">
           <button type="button" className={tab === 'itens' ? 'on' : ''} onClick={() => setTab('itens')}>
-            Itens
+            Produtos
           </button>
           <button type="button" className={tab === 'bairros' ? 'on' : ''} onClick={() => setTab('bairros')}>
             Bairros
           </button>
-          <button type="button" className={tab === 'categorias' ? 'on' : ''} onClick={() => setTab('categorias')}>
-            Categorias
-          </button>
         </div>
       </div>
 
-      {(msg || erro) && (
+      {erro && (
         <div className="settings-flash">
-          {msg && <span className="ok">{msg}</span>}
-          {erro && <span className="error">{erro}</span>}
+          <span className="error">{erro}</span>
         </div>
       )}
 
@@ -365,24 +665,52 @@ export function CardapioPage() {
           <div className="catalog-toolbar">
             <input
               className="catalog-search"
-              placeholder="Buscar item…"
+              placeholder="Buscar produto…"
               value={busca}
               onChange={(e) => setBusca(e.target.value)}
             />
-            <select value={filtroCat} onChange={(e) => setFiltroCat(e.target.value)}>
-              <option value="">Todas categorias</option>
-              {categorias.map((c) => (
-                <option key={c.id} value={c.id}>{c.nome}</option>
-              ))}
-            </select>
-            <button type="button" className="btn" onClick={() => setShowNewItem((v) => !v)}>
-              {showNewItem ? 'Fechar' : 'Novo item'}
+            {showNewCat ? (
+              <form className="menu-cat-new" onSubmit={addCategoria}>
+                <input
+                  value={catNome}
+                  onChange={(e) => setCatNome(e.target.value)}
+                  placeholder="Ex.: Bebidas"
+                  autoFocus
+                  required
+                />
+                <button type="submit" className="btn">Add</button>
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  onClick={() => {
+                    setShowNewCat(false)
+                    setCatNome('')
+                  }}
+                >
+                  Cancelar
+                </button>
+              </form>
+            ) : (
+              <button type="button" className="btn" onClick={() => setShowNewCat(true)}>
+                + Categoria
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn secondary"
+              disabled={categorias.length === 0}
+              onClick={() => {
+                if (!categoriaId && catsOrdenadas[0]) setCategoriaId(catsOrdenadas[0].id)
+                setShowNewItem((v) => !v)
+              }}
+            >
+              {showNewItem ? 'Fechar' : 'Novo produto'}
             </button>
           </div>
 
           {showNewItem && (
             <form className="settings-card" onSubmit={addItem}>
-              <header><h3>Novo item</h3></header>
+              <header><h3>Novo produto</h3></header>
               <div className="item-compose">
                 <button
                   type="button"
@@ -418,7 +746,7 @@ export function CardapioPage() {
                   <label>
                     Categoria
                     <select value={categoriaId} onChange={(e) => setCategoriaId(e.target.value)} required>
-                      {categorias.map((c) => (
+                      {catsOrdenadas.map((c) => (
                         <option key={c.id} value={c.id}>{c.nome}</option>
                       ))}
                     </select>
@@ -441,73 +769,226 @@ export function CardapioPage() {
                   </label>
                 </div>
               </div>
-              <button className="btn" type="submit">Adicionar ao cardápio</button>
+              <button className="btn" type="submit" disabled={!categoriaId}>Salvar produto</button>
             </form>
           )}
 
-          {filtrados.length === 0 ? (
-            <div className="empty-card settings-empty">
-              <h3>Nenhum item aqui</h3>
-              <p className="muted">Crie o primeiro item para o bot oferecer no WhatsApp.</p>
-              <button type="button" className="btn" onClick={() => setShowNewItem(true)}>Novo item</button>
-            </div>
+          {catsOrdenadas.length === 0 ? (
+            <p className="menu-list-hint muted" style={{ padding: '0 1.35rem' }}>
+              Crie uma categoria (+ Categoria) e depois um produto.
+            </p>
           ) : (
-            <div className="item-list">
-              {filtrados.map((i) => {
-                const precos = parsePrecos(i.precosJson)
-                const cat = categorias.find((c) => c.id === i.categoriaId)?.nome || '—'
-                const open = editing === i.id
+            <div className={`cat-sections ${dragCatId ? 'is-reordering' : ''}`}>
+              {catsOrdenadas.map((c) => {
+                const catItens = itensPorCat.get(c.id) || []
+                if (busca.trim() && catItens.length === 0) return null
+                const isCollapsed = Boolean(collapsed[c.id])
+                const isDragging = dragCatId === c.id
+                const isDropOver = Boolean(dropOverId && dropOverId === c.id && !isDragging)
+                const shiftY = dragShifts[c.id] || 0
                 return (
-                  <article key={i.id} className={`item-row ${i.ativo ? '' : 'off'}`}>
-                    <ItemFoto
-                      itemId={i.id}
-                      hasFoto={Boolean(i.fotoFile)}
-                      size="sm"
-                      onUploaded={() => {
-                        setMsg('Foto atualizada.')
-                        load().catch((e) => setErro(e.message))
-                      }}
-                      onError={setErro}
-                    />
-                    <div className="item-main">
-                      <div className="item-title-row">
-                        <strong>{i.nome}</strong>
-                        <span className={`badge ${i.ativo ? '' : 'warn'}`}>{i.ativo ? 'no bot' : 'pausado'}</span>
-                        <span className="muted">{cat}</span>
-                      </div>
-                      {!open && (
-                        <div className="muted" style={{ fontSize: '0.85rem' }}>
-                          {precos.P != null && `P R$ ${reais(precos.P)} · `}
-                          {precos.M != null && `M R$ ${reais(precos.M)} · `}
-                          G R$ {reais(precos.G)}
-                          {i.descricao ? ` · ${i.descricao}` : ''}
+                  <section
+                    key={c.id}
+                    ref={(el) => {
+                      if (el) sectionRefs.current.set(c.id, el)
+                      else sectionRefs.current.delete(c.id)
+                    }}
+                    className={[
+                      'cat-section',
+                      dragCatId ? 'is-shifting' : '',
+                      isDragging ? 'is-placeholder' : '',
+                      isDropOver ? 'is-drop-over' : '',
+                    ].filter(Boolean).join(' ')}
+                    style={dragCatId ? { transform: `translate3d(0, ${shiftY}px, 0)` } : undefined}
+                  >
+                    <header className="cat-section-head">
+                      {renamingId === c.id ? (
+                        <form
+                          className="cat-rename-form"
+                          onSubmit={(e) => {
+                            e.preventDefault()
+                            void renameCategoria(c)
+                          }}
+                        >
+                          <input
+                            value={renameNome}
+                            onChange={(e) => setRenameNome(e.target.value)}
+                            autoFocus
+                            required
+                            aria-label="Novo nome da categoria"
+                          />
+                          <button type="submit" className="btn">Salvar</button>
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            onClick={() => {
+                              setRenamingId(null)
+                              setRenameNome('')
+                            }}
+                          >
+                            Cancelar
+                          </button>
+                        </form>
+                      ) : (
+                        <div className="cat-section-title">
+                          <strong>{c.nome}</strong>
+                          <span className="muted">{catItens.length} produto(s)</span>
                         </div>
                       )}
-                      {open && (
-                        <ItemEditor
-                          item={i}
-                          categorias={categorias}
-                          onCancel={() => setEditing(null)}
-                          onSave={(patch) => saveItem(i, patch)}
-                        />
-                      )}
-                    </div>
-                    <div className="item-actions">
-                      <label className="switch" title={i.ativo ? 'No bot' : 'Acabou'}>
-                        <input
-                          type="checkbox"
-                          checked={i.ativo}
-                          onChange={() => saveItem(i, { ativo: !i.ativo })}
-                        />
-                        <span />
-                      </label>
-                      <button type="button" className="btn-ghost" onClick={() => setEditing(open ? null : i.id)}>
-                        {open ? 'Fechar' : 'Editar'}
+                      <div className="cat-gear-wrap">
+                        <button
+                          type="button"
+                          className="cat-gear"
+                          title="Opções da categoria"
+                          aria-haspopup="menu"
+                          aria-expanded={catMenuId === c.id}
+                          onClick={() =>
+                            setCatMenuId((cur) => (cur === c.id ? null : c.id))
+                          }
+                        >
+                          <span className="cat-gear-icon" aria-hidden />
+                        </button>
+                        {catMenuId === c.id && (
+                          <div className="cat-gear-menu" role="menu">
+                            <button
+                              type="button"
+                              role="menuitem"
+                              onClick={() => {
+                                setRenamingId(c.id)
+                                setRenameNome(c.nome)
+                                setCatMenuId(null)
+                              }}
+                            >
+                              Renomear
+                            </button>
+                            <button
+                              type="button"
+                              role="menuitem"
+                              className="danger"
+                              onClick={() => void deleteCategoria(c)}
+                            >
+                              Excluir
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="cat-collapse"
+                        title={isCollapsed ? 'Expandir produtos' : 'Recolher produtos'}
+                        onClick={() => toggleCollapsed(c.id)}
+                      >
+                        <span className={`cat-chevron ${isCollapsed ? 'closed' : ''}`} aria-hidden>
+                          ▾
+                        </span>
                       </button>
-                    </div>
-                  </article>
+                      <button
+                        type="button"
+                        className="cat-drag"
+                        title="Arrastar para reordenar"
+                        onPointerDown={(e) => onCatPointerDown(e, c.id)}
+                        onPointerMove={onCatPointerMove}
+                        onPointerUp={onCatPointerUp}
+                        onPointerCancel={onCatPointerUp}
+                        aria-label="Reordenar categoria"
+                      >
+                        <span className="cat-drag-dots" aria-hidden />
+                      </button>
+                    </header>
+                    {!isCollapsed && (
+                      <div className="item-list cat-section-body">
+                        {catItens.length === 0 ? (
+                          <p className="menu-list-hint muted">Nenhum produto nesta categoria.</p>
+                        ) : (
+                          catItens.map((i) => {
+                            const precos = parsePrecos(i.precosJson)
+                            const open = editing === i.id
+                            return (
+                              <article key={i.id} className={`item-row ${i.ativo ? '' : 'off'}`}>
+                                <ItemFoto
+                                  itemId={i.id}
+                                  hasFoto={Boolean(i.fotoFile)}
+                                  size="sm"
+                                  onUploaded={() => {
+                                    load().catch((e) => setErro(e.message))
+                                  }}
+                                  onError={setErro}
+                                />
+                                <div className="item-main">
+                                  <div className="item-title-row">
+                                    <strong>{i.nome}</strong>
+                                    <span className={`badge ${i.ativo ? '' : 'warn'}`}>
+                                      {i.ativo ? 'no bot' : 'pausado'}
+                                    </span>
+                                  </div>
+                                  {!open && (
+                                    <div className="muted" style={{ fontSize: '0.85rem' }}>
+                                      {precos.P != null && `P R$ ${reais(precos.P)} · `}
+                                      {precos.M != null && `M R$ ${reais(precos.M)} · `}
+                                      G R$ {reais(precos.G)}
+                                      {i.descricao ? ` · ${i.descricao}` : ''}
+                                    </div>
+                                  )}
+                                  {open && (
+                                    <ItemEditor
+                                      item={i}
+                                      categorias={catsOrdenadas}
+                                      onCancel={() => setEditing(null)}
+                                      onSave={(patch) => saveItem(i, patch)}
+                                    />
+                                  )}
+                                </div>
+                                <div className="item-actions">
+                                  <label className="switch" title={i.ativo ? 'No bot' : 'Acabou'}>
+                                    <input
+                                      type="checkbox"
+                                      checked={i.ativo}
+                                      onChange={() => saveItem(i, { ativo: !i.ativo })}
+                                    />
+                                    <span />
+                                  </label>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost"
+                                    onClick={() => setEditing(open ? null : i.id)}
+                                  >
+                                    {open ? 'Fechar' : 'Editar'}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="btn-ghost danger-text"
+                                    onClick={() => deleteItem(i)}
+                                  >
+                                    Excluir
+                                  </button>
+                                </div>
+                              </article>
+                            )
+                          })
+                        )}
+                      </div>
+                    )}
+                  </section>
                 )
               })}
+              {floatPos && dragCatId && (
+                <div
+                  className={`cat-float ${floatFalling ? 'is-falling' : ''}`}
+                  style={{
+                    width: floatPos.w,
+                    height: floatPos.h,
+                    transform: `translate3d(${floatPos.x}px, ${floatPos.y}px, 0)`,
+                  }}
+                >
+                  <div className="cat-section-head">
+                    <div className="cat-section-title">
+                      <strong>{catsOrdenadas.find((c) => c.id === dragCatId)?.nome}</strong>
+                      <span className="muted">{floatFalling ? 'soltando…' : 'movendo…'}</span>
+                    </div>
+                    <span className="cat-drag-dots" aria-hidden />
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </>
@@ -602,37 +1083,14 @@ export function CardapioPage() {
                     >
                       Editar
                     </button>
+                    <button type="button" className="btn-ghost danger-text" onClick={() => deleteBairro(b)}>
+                      Excluir
+                    </button>
                   </div>
                 </article>
               ))}
             </div>
           )}
-        </div>
-      )}
-
-      {tab === 'categorias' && (
-        <div className="settings-stack">
-          <form className="settings-card" onSubmit={addCategoria}>
-            <header><h3>Nova categoria</h3></header>
-            <label>
-              Nome
-              <input value={catNome} onChange={(e) => setCatNome(e.target.value)} required placeholder="Ex.: Pizzas" />
-            </label>
-            <p className="muted" style={{ fontSize: '0.8rem' }}>Slug: {slugify(catNome) || '—'}</p>
-            <button className="btn" type="submit">Criar categoria</button>
-          </form>
-          <div className="item-list">
-            {categorias.map((c) => (
-              <article key={c.id} className="item-row">
-                <div className="item-main">
-                  <strong>{c.nome}</strong>
-                  <div className="muted" style={{ fontSize: '0.85rem' }}>
-                    {itens.filter((i) => i.categoriaId === c.id).length} item(ns) · {c.slug}
-                  </div>
-                </div>
-              </article>
-            ))}
-          </div>
         </div>
       )}
     </div>

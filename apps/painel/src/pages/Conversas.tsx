@@ -935,9 +935,12 @@ export function ConversasPage() {
             </div>
           )}
           {!loadingLista && listaExibida.length === 0 && (
-            <p className="muted" style={{ padding: '1.25rem' }}>
-              Nenhuma conversa nesta fila.
-            </p>
+            <div className="appchat-list-empty">
+              <strong style={{ display: 'block', color: 'var(--ink)', marginBottom: '0.25rem' }}>
+                Fila vazia
+              </strong>
+              Nenhuma conversa nesta fila no momento.
+            </div>
           )}
           {listaExibida.map((c) => {
             const nome = nomeDe(c)
@@ -1026,13 +1029,24 @@ export function ConversasPage() {
           <div className="appchat-empty">
             <div className="empty-card">
               <div className="empty-mark" aria-hidden="true">
-                <svg viewBox="0 0 32 32" width="28" height="28">
-                  <path fill="currentColor" d="M16 3c-1.2 2.8-3.4 5-6.4 6.2 3 1.2 5.2 3.4 6.4 6.3 1.2-2.9 3.4-5.1 6.4-6.3C19.4 8 17.2 5.8 16 3z" />
+                <svg viewBox="0 0 32 32" width="30" height="30">
+                  <path
+                    fill="currentColor"
+                    d="M16 4C8.3 4 2 9.7 2 16.8c0 4.3 2.2 8.1 5.6 10.5L5 28l5.4-2.7c1.7.6 3.6.9 5.6.9 7.7 0 14-5.7 14-12.8S23.7 4 16 4z"
+                  />
+                  <path
+                    fill="none"
+                    stroke="#fff"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M11.2 16.4l3.1 3.1 6.5-7"
+                  />
                 </svg>
               </div>
-              <h2>Inbox AtendeZap</h2>
-              <p className="muted" style={{ margin: 0 }}>
-                Escolha uma conversa à esquerda para atender, ou comece um contato novo.
+              <h2>AtendeZap</h2>
+              <p className="muted">
+                Escolha uma conversa à esquerda, ou inicie um atendimento novo.
               </p>
               <div className="empty-actions">
                 <button type="button" className="btn" onClick={() => abrirNovoContato()}>Iniciar atendimento</button>

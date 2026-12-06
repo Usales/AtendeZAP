@@ -105,4 +105,4 @@ export async function requireEmpresa(req: FastifyRequest, reply: { code: (n: num
   if (!req.empresaId) return reply.code(400).send({ error: 'Selecione uma empresa (X-Empresa-Id)' })
 }
 
-export { hashPassword }
+export { hashPassword, verifyPassword }

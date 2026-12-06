@@ -17,6 +17,10 @@ model Empresa {
   // situacao cadastral base: paga | teste | suspensa (devedor é derivado)
   situacao     String    @default("teste")
   fotoUrl      String?
+  telefone     String?
+  idade        Int?
+  meioPagamento String?  // pix | boleto | cartao | transferencia | outro
+  adesaoEm     DateTime? // data de adesão do cliente/tenant
   cicloDiaIni  Int       @default(1) // janela de cobrança (dia do mês)
   cicloDiaFim  Int       @default(5)
   pagoAte      DateTime? // cobertura de pagamento até esta data
