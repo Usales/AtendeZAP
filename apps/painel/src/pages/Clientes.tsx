@@ -2,37 +2,73 @@ import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 're
 import { api, getUser, setEmpresaId } from '../api'
 import { Navigate, useNavigate } from 'react-router-dom'
 
-/** Máscara visual: +00 (00) 00000-0000 (DDI + DDD + 8/9 dígitos) */
-const PHONE_TEMPLATE = '+00 (00) 00000-0000'
-const PHONE_MAX_DIGITS = 13
+/** E.164 sem '+': DDI + número nacional (máx. 15 dígitos). */
+const PHONE_MAX_DIGITS = 15
 const FOTO_MAX_BYTES = 1_200_000
+
+type PhoneCountry = {
+  iso: string
+  name: string
+  dial: string
+  flag: string
+  /** '0' = slot de dígito no número nacional */
+  mask: string
+}
+
+const PHONE_COUNTRIES: PhoneCountry[] = [
+  { iso: 'BR', name: 'Brasil', dial: '55', flag: '🇧🇷', mask: '(00) 00000-0000' },
+  { iso: 'PT', name: 'Portugal', dial: '351', flag: '🇵🇹', mask: '000 000 000' },
+  { iso: 'US', name: 'EUA', dial: '1', flag: '🇺🇸', mask: '(000) 000-0000' },
+  { iso: 'AR', name: 'Argentina', dial: '54', flag: '🇦🇷', mask: '00 0000-0000' },
+  { iso: 'PY', name: 'Paraguai', dial: '595', flag: '🇵🇾', mask: '000 000000' },
+  { iso: 'UY', name: 'Uruguai', dial: '598', flag: '🇺🇾', mask: '00 000 000' },
+  { iso: 'CL', name: 'Chile', dial: '56', flag: '🇨🇱', mask: '0 0000 0000' },
+  { iso: 'CO', name: 'Colômbia', dial: '57', flag: '🇨🇴', mask: '000 0000000' },
+  { iso: 'MX', name: 'México', dial: '52', flag: '🇲🇽', mask: '00 0000 0000' },
+  { iso: 'ES', name: 'Espanha', dial: '34', flag: '🇪🇸', mask: '000 00 00 00' },
+  { iso: 'IT', name: 'Itália', dial: '39', flag: '🇮🇹', mask: '000 0000000' },
+  { iso: 'DE', name: 'Alemanha', dial: '49', flag: '🇩🇪', mask: '000 00000000' },
+  { iso: 'FR', name: 'França', dial: '33', flag: '🇫🇷', mask: '0 00 00 00 00' },
+  { iso: 'GB', name: 'Reino Unido', dial: '44', flag: '🇬🇧', mask: '0000 000000' },
+]
+
+const PHONE_BY_ISO = Object.fromEntries(PHONE_COUNTRIES.map((c) => [c.iso, c])) as Record<
+  string,
+  PhoneCountry
+>
+const PHONE_BY_DIAL = [...PHONE_COUNTRIES].sort((a, b) => b.dial.length - a.dial.length)
 
 function onlyDigits(v: string, max = PHONE_MAX_DIGITS) {
   return v.replace(/\D/g, '').slice(0, max)
 }
 
-function formatPhoneMask(digits: string) {
-  const d = onlyDigits(digits)
+function nationalMaskFor(country: PhoneCountry, nationalDigits: string) {
+  if (country.iso === 'BR' && nationalDigits.length > 0 && nationalDigits.length <= 10) {
+    return '(00) 0000-0000'
+  }
+  return country.mask
+}
+
+function formatByMask(digits: string, template: string) {
+  const d = onlyDigits(digits, template.replace(/\D/g, '').length || 15)
   let i = 0
   let out = ''
-  for (const ch of PHONE_TEMPLATE) {
+  for (const ch of template) {
     if (ch === '0') {
       if (i >= d.length) break
       out += d[i++]
     } else {
-      if (i === 0 && ch !== '+') continue
       if (i >= d.length) break
       out += ch
     }
   }
-  if (d.length > 0 && !out.startsWith('+')) out = `+${out}`
   return out
 }
 
-function phoneGuideParts(digits: string) {
-  const d = onlyDigits(digits)
+function guideByMask(digits: string, template: string) {
+  const d = onlyDigits(digits, template.replace(/\D/g, '').length || 15)
   let i = 0
-  return [...PHONE_TEMPLATE].map((ch) => {
+  return [...template].map((ch) => {
     if (ch === '0') {
       if (i < d.length) {
         const lit = d[i++]
@@ -40,8 +76,23 @@ function phoneGuideParts(digits: string) {
       }
       return { ch: '0', lit: false }
     }
-    return { ch, lit: i > 0 || ch === '+' }
+    return { ch, lit: i > 0 }
   })
+}
+
+function parsePhoneDigits(digits: string): { country: PhoneCountry; national: string } {
+  const d = onlyDigits(digits)
+  if (!d) return { country: PHONE_BY_ISO.BR, national: '' }
+  for (const c of PHONE_BY_DIAL) {
+    if (d.startsWith(c.dial)) {
+      return { country: c, national: d.slice(c.dial.length) }
+    }
+  }
+  // BR sem DDI (10–11 dígitos)
+  if (d.length >= 10 && d.length <= 11) {
+    return { country: PHONE_BY_ISO.BR, national: d }
+  }
+  return { country: PHONE_BY_ISO.BR, national: d }
 }
 
 function PhoneMaskInput({
@@ -53,28 +104,90 @@ function PhoneMaskInput({
   onChange: (digits: string) => void
   id?: string
 }) {
-  const digits = onlyDigits(value)
-  const shown = formatPhoneMask(digits)
-  const guide = phoneGuideParts(digits)
+  const parsed = parsePhoneDigits(value)
+  const [iso, setIso] = useState(parsed.country.iso)
+  const country = PHONE_BY_ISO[iso] ?? PHONE_BY_ISO.BR
+  const nationalMax = Math.max(4, PHONE_MAX_DIGITS - country.dial.length)
+  const allDigits = onlyDigits(value)
+  const nationalDigits = allDigits.startsWith(country.dial)
+    ? onlyDigits(allDigits.slice(country.dial.length), nationalMax)
+    : onlyDigits(parsed.national, nationalMax)
+
+  useEffect(() => {
+    if (!value) return
+    const next = parsePhoneDigits(value)
+    if (next.country.iso !== iso && allDigits.startsWith(next.country.dial)) {
+      setIso(next.country.iso)
+    }
+  }, [value, iso, allDigits])
+
+  const mask = nationalMaskFor(country, nationalDigits)
+  const shown = formatByMask(nationalDigits, mask)
+  const guide = guideByMask(nationalDigits, mask)
+
+  function emit(nextIso: string, nat: string) {
+    const c = PHONE_BY_ISO[nextIso] ?? PHONE_BY_ISO.BR
+    const maxNat = Math.max(4, PHONE_MAX_DIGITS - c.dial.length)
+    onChange(onlyDigits(c.dial + onlyDigits(nat, maxNat)))
+  }
+
   return (
-    <div className="phone-mask">
-      <span className="phone-mask-guide" aria-hidden>
-        {guide.map((p, idx) => (
-          <span key={idx} className={p.lit ? 'lit' : 'dim'}>
-            {p.ch}
-          </span>
-        ))}
-      </span>
-      <input
-        id={id}
-        className="phone-mask-input"
-        inputMode="tel"
-        autoComplete="tel"
-        value={shown}
-        placeholder=""
-        onChange={(e) => onChange(onlyDigits(e.target.value))}
-        aria-label="Telefone no formato +00 (00) 00000-0000"
-      />
+    <div className="phone-intl">
+      <div className="phone-country" title={country.name}>
+        <span className="phone-country-flag" aria-hidden>
+          {country.flag}
+        </span>
+        <span className="phone-country-dial">+{country.dial}</span>
+        <span className="phone-country-caret" aria-hidden>
+          ▾
+        </span>
+        <select
+          value={iso}
+          aria-label="País / DDI"
+          onChange={(e) => {
+            const next = e.target.value
+            setIso(next)
+            emit(next, nationalDigits)
+          }}
+        >
+          {PHONE_COUNTRIES.map((c) => (
+            <option key={c.iso} value={c.iso}>
+              {c.flag} +{c.dial} {c.name}
+            </option>
+          ))}
+        </select>
+      </div>
+      <div className="phone-mask">
+        <span className="phone-mask-guide" aria-hidden>
+          {guide.map((p, idx) => (
+            <span key={idx} className={p.lit ? 'lit' : 'dim'}>
+              {p.ch}
+            </span>
+          ))}
+        </span>
+        <input
+          id={id}
+          className="phone-mask-input"
+          inputMode="tel"
+          autoComplete="tel"
+          value={shown}
+          placeholder=""
+          onChange={(e) => {
+            const pasted = onlyDigits(e.target.value, PHONE_MAX_DIGITS)
+            const looksIntl = PHONE_BY_DIAL.some(
+              (c) => pasted.startsWith(c.dial) && pasted.length > c.dial.length + 2,
+            )
+            if (pasted.length > nationalMax || looksIntl) {
+              const hit = parsePhoneDigits(pasted)
+              setIso(hit.country.iso)
+              onChange(onlyDigits(hit.country.dial + hit.national))
+              return
+            }
+            emit(iso, pasted)
+          }}
+          aria-label={`Telefone ${country.name} (+${country.dial})`}
+        />
+      </div>
     </div>
   )
 }

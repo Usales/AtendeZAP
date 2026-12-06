@@ -247,21 +247,93 @@ async function persistInbound(empresaId: string, telefone: string, texto: string
   }
 }
 
-async function maybeFetchFoto(empresaId: string, telefone: string, jid: string) {
+async function downloadProfilePic(sock: WASocket, jids: string[]) {
+  for (const jid of jids) {
+    if (!jid) continue
+    try {
+      const url = await sock.profilePictureUrl(jid, 'image')
+      if (!url) continue
+      const res = await fetch(url)
+      if (!res.ok) continue
+      const buf = Buffer.from(await res.arrayBuffer())
+      if (buf.length > 200) return buf
+    } catch {
+      /* tenta próximo jid */
+    }
+  }
+  return null
+}
+
+/** Busca foto do WhatsApp, grava em disco e devolve URL local do painel. */
+export async function ensureClienteFoto(
+  empresaId: string,
+  clienteId: string,
+  opts?: { telefone?: string; waLid?: string | null; force?: boolean },
+) {
+  const { isLocalClienteFoto, saveClienteFoto, clienteFotoUrl, hasClienteFoto } = await import(
+    '../cliente-foto.js'
+  )
+  const cliente =
+    (await prisma.cliente.findFirst({ where: { id: clienteId, empresaId } })) ||
+    null
+  if (!cliente) return null
+  if (!opts?.force && isLocalClienteFoto(empresaId, cliente.id, cliente.fotoUrl)) {
+    if (!cliente.fotoUrl?.startsWith('/api/clientes/')) {
+      const url = clienteFotoUrl(cliente.id)
+      await prisma.cliente.update({ where: { id: cliente.id }, data: { fotoUrl: url } })
+      return url
+    }
+    return cliente.fotoUrl
+  }
+
   const sock = getSocket(empresaId)
-  if (!sock) return
+  if (!sock) return null
+
+  const tel = (opts?.telefone || cliente.telefone || '').replace(/\D/g, '')
+  const lid = (opts?.waLid || cliente.waLid || '').replace(/\D/g, '')
+  const remembered = replyJidByPeer.get(peerKey(empresaId, tel))
+  const jids = [
+    remembered,
+    tel && !isLikelyLid(tel) ? `${tel}@s.whatsapp.net` : '',
+    lid ? `${lid}@lid` : '',
+    isLikelyLid(tel) ? `${tel}@lid` : '',
+  ].filter(Boolean) as string[]
+
+  const buf = await downloadProfilePic(sock, jids)
+  if (!buf) return null
+  const url = saveClienteFoto(empresaId, cliente.id, buf)
+  await prisma.cliente.update({ where: { id: cliente.id }, data: { fotoUrl: url } })
+  void import('../events.js').then(({ publishEmpresa }) =>
+    publishEmpresa(empresaId, 'inbox', { clienteId: cliente.id, fotoUrl: url }),
+  )
+  return url
+}
+
+async function maybeFetchFoto(empresaId: string, telefone: string, jid: string) {
   const cliente = await prisma.cliente.findFirst({
     where: { empresaId, OR: [{ telefone }, { waLid: telefone }] },
   })
-  if (!cliente || cliente.fotoUrl) return
-  try {
-    const url = await sock.profilePictureUrl(jid, 'image')
-    if (url) {
-      await prisma.cliente.update({ where: { id: cliente.id }, data: { fotoUrl: url } })
+  if (!cliente) return
+  const { hasClienteFoto } = await import('../cliente-foto.js')
+  if (hasClienteFoto(empresaId, cliente.id)) return
+  rememberReplyJid(empresaId, telefone, jid)
+  void ensureClienteFoto(empresaId, cliente.id, {
+    telefone: cliente.telefone,
+    waLid: cliente.waLid,
+  })
+}
+
+/** Enfileira fetch de fotos faltantes (lista do painel). */
+export function voidFetchMissingFotos(
+  empresaId: string,
+  rows: { id: string; telefone: string; waLid?: string | null; fotoUrl?: string | null }[],
+) {
+  void import('../cliente-foto.js').then(({ hasClienteFoto }) => {
+    const missing = rows.filter((c) => !hasClienteFoto(empresaId, c.id)).slice(0, 12)
+    for (const c of missing) {
+      void ensureClienteFoto(empresaId, c.id, { telefone: c.telefone, waLid: c.waLid })
     }
-  } catch {
-    /* sem foto / privacidade */
-  }
+  })
 }
 
 async function resolvePeer(empresaId: string, msg: WAMessage) {

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { api, openEvents } from '../api'
+import { api, getEmpresaId, getToken, openEvents } from '../api'
 
 const DENSITY_KEY = 'az_density'
 
@@ -34,6 +34,7 @@ type Conversa = {
   atendenteNome?: string | null
   ultimaMsgClienteAt: string | null
   cliente: {
+    id?: string
     nome: string | null
     telefone: string
     bloqueado?: boolean
@@ -159,6 +160,69 @@ function dayLabel(iso: string) {
   if (dayKey(iso) === dayKey(today.toISOString())) return 'Hoje'
   if (dayKey(iso) === dayKey(yest.toISOString())) return 'Ontem'
   return d.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' })
+}
+
+function iniciais(nome: string) {
+  return nome
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || '')
+    .join('')
+}
+
+function ChatAvatar({
+  foto,
+  nome,
+  online,
+  size,
+}: {
+  foto: string | null
+  nome: string
+  online: boolean
+  size?: 'sm'
+}) {
+  const [src, setSrc] = useState<string | null>(null)
+  const [failed, setFailed] = useState(false)
+
+  useEffect(() => {
+    setFailed(false)
+    setSrc(null)
+    if (!foto) return
+    if (foto.startsWith('data:') || /^https?:\/\//i.test(foto)) {
+      setSrc(foto)
+      return
+    }
+    let objectUrl = ''
+    let cancelled = false
+    ;(async () => {
+      const headers = new Headers()
+      const token = getToken()
+      const empresaId = getEmpresaId()
+      if (token) headers.set('Authorization', `Bearer ${token}`)
+      if (empresaId) headers.set('X-Empresa-Id', empresaId)
+      const res = await fetch(foto, { headers, credentials: 'include' })
+      if (!res.ok || cancelled) {
+        if (!cancelled) setFailed(true)
+        return
+      }
+      objectUrl = URL.createObjectURL(await res.blob())
+      if (!cancelled) setSrc(objectUrl)
+    })().catch(() => {
+      if (!cancelled) setFailed(true)
+    })
+    return () => {
+      cancelled = true
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
+    }
+  }, [foto])
+
+  const showImg = Boolean(src) && !failed
+  return (
+    <div className={`appchat-ava ${online ? 'online' : ''} ${size || ''}`}>
+      {showImg ? <img src={src!} alt="" onError={() => setFailed(true)} /> : iniciais(nome)}
+      {online && <span className="dot-online" />}
+    </div>
+  )
 }
 
 export function ConversasPage() {
@@ -768,22 +832,15 @@ export function ConversasPage() {
     setNotaTxt('')
   }
 
-  function iniciais(nome: string) {
-    return nome
-      .split(/\s+/)
-      .slice(0, 2)
-      .map((p) => p[0]?.toUpperCase() || '')
-      .join('')
-  }
-
   function Avatar({ c, size }: { c: Conversa; size?: 'sm' }) {
-    const foto = fotoDe(c)
-    const nome = nomeDe(c)
+    const st = statusDe(c)
     return (
-      <div className={`appchat-ava ${statusDe(c) === 'online' || statusDe(c) === 'digitando…' ? 'online' : ''} ${size || ''}`}>
-        {foto ? <img src={foto} alt="" /> : iniciais(nome)}
-        {(statusDe(c) === 'online' || statusDe(c) === 'digitando…') && <span className="dot-online" />}
-      </div>
+      <ChatAvatar
+        foto={fotoDe(c)}
+        nome={nomeDe(c)}
+        online={st === 'online' || st === 'digitando…'}
+        size={size}
+      />
     )
   }
 

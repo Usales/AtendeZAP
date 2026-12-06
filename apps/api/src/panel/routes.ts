@@ -7,11 +7,12 @@ import { tenantByPhoneNumberId } from '../tenant-cache.js'
 import { sendFromPanel } from '../whatsapp-client.js'
 import { emptyOrderCtx } from '../order-context.js'
 import { hashPassword, requireAuth, requireEmpresa, registerAuthRoutes, verifyPassword } from './auth-plugin.js'
-import { getPresence, setWaBlock, subscribePresence } from '../baileys/manager.js'
+import { getPresence, setWaBlock, subscribePresence, voidFetchMissingFotos } from '../baileys/manager.js'
 import { isLikelyLid, mergePeerIdentity, messageTelefoneFilter } from '../peer-identity.js'
 import { parseTags } from '../conversa-preview.js'
 import { audit, publishEmpresa, subscribeSse } from '../events.js'
 import { addDays, normalizeBase, resolveBilling, type SituacaoBase } from '../billing.js'
+import { clienteFotoUrl, hasClienteFoto, readClienteFoto } from '../cliente-foto.js'
 
 const STATUS_MSG: Record<string, string> = {
   novo: 'Recebemos seu pedido e já vamos preparar!',
@@ -49,6 +50,7 @@ function enrichConversa<T extends {
   atendenteId?: string | null
   atendente?: { id: string; nome: string } | null
   cliente: {
+    id: string
     nome: string | null
     telefone: string
     bloqueado: boolean
@@ -96,7 +98,9 @@ function enrichConversa<T extends {
     tipoContato: c.cliente.tipoContato ?? 'humano',
     salvo: Boolean(c.cliente.salvo),
     bloqueado: c.cliente.bloqueado,
-    fotoUrl: c.cliente.fotoUrl ?? null,
+    fotoUrl: hasClienteFoto(c.empresaId, c.cliente.id)
+      ? clienteFotoUrl(c.cliente.id)
+      : c.cliente.fotoUrl ?? null,
     atendenteNome: c.atendente?.nome ?? null,
     prioridade: false as boolean,
   }
@@ -1229,11 +1233,36 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       list = list.filter((c) => (c.cliente.tipoContato || 'humano') === q.tipo)
     }
 
+    voidFetchMissingFotos(
+      req.empresaId!,
+      list.map((c) => ({
+        id: c.cliente.id,
+        telefone: c.cliente.telefone,
+        waLid: c.cliente.waLid,
+        fotoUrl: c.cliente.fotoUrl,
+      })),
+    )
+
     return list.map((c) => {
       const row = enrichConversa(c)
       row.prioridade = c.atendimentoHumano || c.pendentePainel || c.alertaJanela24h || c.naoLidas > 0
       return row
     })
+  })
+
+  app.get('/api/clientes/:id/foto', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const cliente = await prisma.cliente.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      select: { id: true },
+    })
+    if (!cliente) return reply.code(404).send({ error: 'Cliente não encontrado' })
+    const buf = readClienteFoto(req.empresaId!, id)
+    if (!buf) return reply.code(404).send({ error: 'Sem foto' })
+    return reply
+      .header('Cache-Control', 'private, max-age=86400')
+      .type('image/jpeg')
+      .send(buf)
   })
 
   app.get('/api/conversas/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
