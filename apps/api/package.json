@@ -1,0 +1,37 @@
+{
+  "name": "@atendezap/api",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/index.js",
+    "start:prod": "tsx src/index.ts",
+    "db:push": "prisma db push",
+    "db:seed": "tsx prisma/seed.ts",
+    "test": "tsx --test tests/signature.test.ts && tsx --test tests/webhook-flow.test.ts && tsx --test tests/order-flow.test.ts && tsx --test tests/conversas-panel.test.ts && tsx --test tests/horario.test.ts",
+    "simulate:webhook": "tsx scripts/simulate-webhook.ts"
+  },
+  "dependencies": {
+    "@fastify/cookie": "^11.1.5",
+    "@fastify/cors": "^11.4.3",
+    "@fastify/static": "^8.3.0",
+    "@hapi/boom": "^9.1.4",
+    "@prisma/client": "^6.19.0",
+    "@whiskeysockets/baileys": "^7.1.0",
+    "dotenv": "^16.6.1",
+    "fastify": "^5.6.1",
+    "jose": "^6.3.0",
+    "pino": "^10.4.0",
+    "qrcode": "^1.5.4",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/qrcode": "^1.5.6",
+    "prisma": "^6.19.0",
+    "tsx": "^4.20.5",
+    "typescript": "^5.9.2"
+  }
+}

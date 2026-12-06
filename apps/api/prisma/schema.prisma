@@ -1,0 +1,352 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Stage 1 local: SQLite (sem Docker). Produção: troque para PostgreSQL + Neon/Railway.
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Empresa {
+  id        String   @id @default(cuid())
+  nome      String
+  slug      String   @unique
+  ativa     Boolean  @default(true)
+  plano     String   @default("trial")
+  // situacao cadastral base: paga | teste | suspensa (devedor é derivado)
+  situacao     String    @default("teste")
+  fotoUrl      String?
+  cicloDiaIni  Int       @default(1) // janela de cobrança (dia do mês)
+  cicloDiaFim  Int       @default(5)
+  pagoAte      DateTime? // cobertura de pagamento até esta data
+  trialFim     DateTime? // fim do teste (default: createdAt+30d)
+  disponivelDe DateTime? // comunicação liberada a partir de
+  disponivelAte DateTime? // comunicação liberada até
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  whatsapp     WhatsappConta?
+  clientes     Cliente[]
+  conversas    Conversas[]
+  mensagens    Mensagem[]
+  blocos       BlocoAutomacao[]
+  atalhos      Atalho[]
+  config       Configuracao?
+  categorias   Categoria[]
+  itens        Item[]
+  bairros      Bairro[]
+  pedidos      Pedido[]
+  usuarios     UsuarioPainel[]
+  adicionais   Adicional[]
+}
+
+model WhatsappConta {
+  id              String   @id @default(cuid())
+  empresaId       String   @unique
+  phoneNumberId   String   @unique
+  wabaId          String   @default("")
+  accessToken     String
+  appSecret       String
+  verifyToken     String
+  msgsEnviadasMes Int      @default(0)
+  msgsMesRef      String   @default("") // YYYY-MM
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+}
+
+model UsuarioPainel {
+  id           String   @id @default(cuid())
+  empresaId    String?
+  email        String   @unique
+  senhaHash    String
+  nome         String
+  perfil       String // super_admin | dono | atendente
+  onlineAt     DateTime?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  empresa   Empresa?    @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  atalhos   Atalho[]
+  conversas Conversas[] @relation("AtendenteConversas")
+  notas     NotaInterna[]
+  auditorias Auditoria[]
+
+  @@index([empresaId, onlineAt])
+}
+
+model Cliente {
+  id             String   @id @default(cuid())
+  empresaId      String
+  telefone       String // PN canônico quando conhecido; LID temporário se só houver LID
+  waLid          String? // dígitos do @lid
+  nome           String?
+  empresaNome    String? // empresa do contato (texto livre)
+  tipoContato    String   @default("humano") // humano | robo | lead | outro
+  salvo          Boolean  @default(false)
+  fotoUrl        String?
+  ultimoEndereco String?
+  aceitaPromo    Boolean  @default(false)
+  bloqueado      Boolean  @default(false)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  empresa   Empresa    @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  conversas Conversas[]
+  pedidos   Pedido[]
+
+  @@unique([empresaId, telefone])
+  @@index([empresaId])
+  @@index([empresaId, waLid])
+}
+
+model Conversas {
+  id                   String   @id @default(cuid())
+  empresaId            String
+  clienteId            String
+  telefone             String
+  estado               String   @default("idle")
+  contextoJson         String   @default("{}")
+  atendimentoHumano    Boolean  @default(false)
+  atendenteId          String?
+  tagsJson             String   @default("[]") // ["vip","atraso"]
+  naoLidas             Int      @default(0)
+  ultimaPreview        String?
+  ultimaPreviewAt      DateTime?
+  ultimaPreviewDir     String? // in | out | system
+  ultimaPreviewStatus  String? // sent | delivered | read | failed
+  ultimaMsgClienteAt   DateTime?
+  falhasSeguidas       Int      @default(0)
+  pendentePainel       Boolean  @default(false)
+  alertaJanela24h      Boolean  @default(false)
+  escondidaPainel      Boolean  @default(false)
+  createdAt            DateTime @default(now())
+  updatedAt            DateTime @updatedAt
+
+  empresa   Empresa        @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  cliente   Cliente        @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  atendente UsuarioPainel? @relation("AtendenteConversas", fields: [atendenteId], references: [id], onDelete: SetNull)
+  notas     NotaInterna[]
+
+  @@unique([empresaId, telefone])
+  @@index([empresaId, atendimentoHumano])
+  @@index([empresaId, pendentePainel])
+  @@index([empresaId, escondidaPainel])
+  @@index([empresaId, atendenteId])
+}
+
+model NotaInterna {
+  id         String   @id @default(cuid())
+  empresaId  String
+  conversaId String
+  autorId    String
+  texto      String
+  createdAt  DateTime @default(now())
+
+  conversa Conversas     @relation(fields: [conversaId], references: [id], onDelete: Cascade)
+  autor    UsuarioPainel @relation(fields: [autorId], references: [id], onDelete: Cascade)
+
+  @@index([conversaId, createdAt])
+  @@index([empresaId])
+}
+
+model Auditoria {
+  id        String   @id @default(cuid())
+  empresaId String
+  userId    String?
+  acao      String
+  detalhe   String   @default("")
+  createdAt DateTime @default(now())
+
+  user UsuarioPainel? @relation(fields: [userId], references: [id], onDelete: SetNull)
+
+  @@index([empresaId, createdAt])
+}
+
+model Campanha {
+  id          String   @id @default(cuid())
+  empresaId   String
+  titulo      String
+  corpo       String
+  status      String   @default("rascunho") // rascunho | enviando | concluida
+  filtroJson  String   @default("{}")
+  enviados    Int      @default(0)
+  falhas      Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@index([empresaId, status])
+}
+
+model Mensagem {
+  id            String   @id @default(cuid())
+  empresaId     String
+  telefone      String   @default("")
+  waMessageId   String
+  direcao       String // in | out
+  tipo          String
+  texto         String?
+  status        String? // sent | delivered | read | failed
+  payloadJson   String?
+  createdAt     DateTime @default(now())
+
+  empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+
+  @@unique([empresaId, waMessageId])
+  @@index([empresaId, createdAt])
+  @@index([empresaId, telefone, createdAt])
+}
+
+model BlocoAutomacao {
+  id          String   @id @default(cuid())
+  empresaId   String
+  fase        String // inicio | intermediacao | opcoes | finalizacao
+  chave       String
+  tipo        String // text | button | list | location
+  payloadJson String
+  ordem       Int      @default(0)
+  ativo       Boolean  @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+
+  @@unique([empresaId, fase, chave])
+  @@index([empresaId, fase, ativo])
+}
+
+model Atalho {
+  id        String   @id @default(cuid())
+  empresaId String
+  usuarioId String?
+  fase      String
+  pasta     String   @default("geral")
+  titulo    String
+  corpo     String
+  tipo      String   @default("text")
+  tecla     String?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  empresa Empresa        @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  usuario UsuarioPainel? @relation(fields: [usuarioId], references: [id], onDelete: Cascade)
+
+  @@index([empresaId, fase])
+  @@index([empresaId, pasta])
+}
+
+model Configuracao {
+  id                String  @id @default(cuid())
+  empresaId         String  @unique
+  lojaAberta        Boolean @default(true)
+  lojaPausada       Boolean @default(false)
+  lojaLotada        Boolean @default(false)
+  entregaAtiva      Boolean @default(true)
+  retiradaAtiva     Boolean @default(true)
+  tempoEsperaMin    Int     @default(40)
+  chavePix          String  @default("")
+  enderecoTexto     String  @default("")
+  siteCardapioUrl   String  @default("")
+  lat               Float?
+  lng               Float?
+  horariosJson      String  @default("{\"seg\":[[\"18:00\",\"23:00\"]],\"ter\":[],\"qua\":[[\"18:00\",\"23:00\"]],\"qui\":[[\"18:00\",\"23:00\"]],\"sex\":[[\"18:00\",\"23:00\"]],\"sab\":[[\"18:00\",\"23:00\"]],\"dom\":[[\"18:00\",\"23:00\"]]}")
+  textosJson        String  @default("{}")
+  msgForaHora       String  @default("Estamos fora do horário agora. Assim que abrirmos, retornamos! Digite *menu*.")
+  empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+}
+
+model Categoria {
+  id        String  @id @default(cuid())
+  empresaId String
+  nome      String
+  slug      String
+  ordem     Int     @default(0)
+  ativa     Boolean @default(true)
+  empresa   Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  itens     Item[]
+
+  @@unique([empresaId, slug])
+}
+
+model Item {
+  id          String  @id @default(cuid())
+  empresaId   String
+  categoriaId String
+  nome        String
+  descricao   String  @default("")
+  ativo       Boolean @default(true)
+  precosJson  String  @default("{}") // {P,M,G}
+  fotoFile    String?
+  fotoMime    String?
+  empresa     Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  categoria   Categoria @relation(fields: [categoriaId], references: [id], onDelete: Cascade)
+
+  @@index([empresaId, ativo])
+}
+
+model Bairro {
+  id           String  @id @default(cuid())
+  empresaId    String
+  nome         String
+  taxaCentavos Int     @default(0)
+  tempoMin     Int     @default(40)
+  minimoCentavos Int   @default(0)
+  ativo        Boolean @default(true)
+  empresa      Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+
+  @@unique([empresaId, nome])
+}
+
+model Adicional {
+  id             String  @id @default(cuid())
+  empresaId      String
+  nome           String
+  precoCentavos  Int     @default(0)
+  ativo          Boolean @default(true)
+  empresa        Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+
+  @@index([empresaId, ativo])
+}
+
+model Pedido {
+  id              String   @id @default(cuid())
+  empresaId       String
+  clienteId       String
+  numero          Int
+  status          String   @default("novo")
+  tipo            String // entrega | retirada
+  pagamento       String?
+  trocoCentavos   Int?
+  observacoes     String?
+  taxaCentavos    Int      @default(0)
+  totalCentavos   Int      @default(0)
+  enderecoTexto   String?
+  bairroNome      String?
+  tempoMin        Int?
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  empresa Empresa      @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  cliente Cliente      @relation(fields: [clienteId], references: [id], onDelete: Cascade)
+  itens   PedidoItem[]
+
+  @@unique([empresaId, numero])
+  @@index([empresaId, status])
+}
+
+model PedidoItem {
+  id                String @id @default(cuid())
+  pedidoId          String
+  itemId            String?
+  nome              String
+  tamanho           String?
+  quantidade        Int    @default(1)
+  precoUnitCentavos Int
+  adicionaisJson    String @default("[]")
+
+  pedido Pedido @relation(fields: [pedidoId], references: [id], onDelete: Cascade)
+
+  @@index([pedidoId])
+}

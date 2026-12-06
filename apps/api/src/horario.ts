@@ -1,0 +1,61 @@
+type HorariosMap = Record<string, [string, string][]>
+
+const DIAS = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sab'] as const
+
+function parseHm(hm: string): number {
+  const [h, m] = hm.split(':').map((x) => Number(x))
+  if (!Number.isFinite(h) || !Number.isFinite(m)) return -1
+  return h * 60 + m
+}
+
+/** Aceita formato novo {seg:[[18:00,23:00]],...} ou legado {abre,fecha,fechado}. */
+export function isDentroHorario(horariosJson: string | null | undefined, now = new Date()): boolean {
+  let raw: Record<string, unknown> = {}
+  try {
+    raw = JSON.parse(horariosJson || '{}') as Record<string, unknown>
+  } catch {
+    return true
+  }
+
+  // legado
+  if (typeof raw.abre === 'string' && typeof raw.fecha === 'string') {
+    const fechado = Array.isArray(raw.fechado) ? (raw.fechado as string[]) : []
+    const weekday = now.getDay() // 0=dom
+    const nomes = ['domingo', 'segunda', 'terca', 'quarta', 'quinta', 'sexta', 'sabado']
+    const short = DIAS[weekday]
+    if (fechado.includes(nomes[weekday]!) || fechado.includes(short) || fechado.includes('terça')) {
+      if (weekday === 2) return false
+    }
+    const mins = now.getHours() * 60 + now.getMinutes()
+    const a = parseHm(raw.abre)
+    const f = parseHm(raw.fecha)
+    if (a < 0 || f < 0) return true
+    if (f > a) return mins >= a && mins < f
+    return mins >= a || mins < f
+  }
+
+  const map = raw as HorariosMap
+  const key = DIAS[now.getDay()]!
+  const slots = Array.isArray(map[key]) ? map[key]! : []
+  if (!slots.length) return false
+  const mins = now.getHours() * 60 + now.getMinutes()
+  return slots.some(([ini, fim]) => {
+    const a = parseHm(ini)
+    const f = parseHm(fim)
+    if (a < 0 || f < 0) return false
+    if (f > a) return mins >= a && mins < f
+    return mins >= a || mins < f
+  })
+}
+
+export function lojaOperacional(cfg: {
+  lojaAberta: boolean
+  lojaPausada: boolean
+  horariosJson: string
+} | null): { aberta: boolean; motivo: 'ok' | 'fechada' | 'pausada' | 'fora_horario' } {
+  if (!cfg) return { aberta: true, motivo: 'ok' }
+  if (!cfg.lojaAberta) return { aberta: false, motivo: 'fechada' }
+  if (cfg.lojaPausada) return { aberta: false, motivo: 'pausada' }
+  if (!isDentroHorario(cfg.horariosJson)) return { aberta: false, motivo: 'fora_horario' }
+  return { aberta: true, motivo: 'ok' }
+}

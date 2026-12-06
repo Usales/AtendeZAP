@@ -1,0 +1,16 @@
+node_modules/
+dist/
+.env
+.env.*
+!.env.example
+*.db
+*.db-journal
+.DS_Store
+coverage/
+backups/
+apps/api/prisma/*.db
+apps/api/prisma/*.db-journal
+apps/api/sessions/
+apps/api/uploads/
+apps/painel/dist/
+*.tsbuildinfo

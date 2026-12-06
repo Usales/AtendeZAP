@@ -1,0 +1,322 @@
+import { prisma } from './db.js'
+import { getConfig, sendBlock } from './blocks.js'
+import type { Incoming } from './incoming.js'
+import { emptyOrderCtx } from './order-context.js'
+import { handleOrderStep, lastOrderStatus, startOrder } from './order-flow.js'
+import type { TenantSnap } from './tenant-cache.js'
+import { sendText } from './wa-ui.js'
+import { sendWhatsApp } from './whatsapp-client.js'
+import { isLikelyLid } from './peer-identity.js'
+
+export type { Incoming } from './incoming.js'
+
+const IDLE_MS = 12 * 60 * 60 * 1000
+
+function normalizeCmd(s: string) {
+  return s.trim().toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
+}
+
+function toDigits(telefone: string) {
+  return telefone.replace(/\D/g, '')
+}
+
+export async function ensureConversation(tenant: TenantSnap, telefone: string, nome?: string) {
+  let cliente = await prisma.cliente.findUnique({
+    where: { empresaId_telefone: { empresaId: tenant.empresaId, telefone } },
+  })
+  if (!cliente) {
+    cliente = await prisma.cliente.create({
+      data: {
+        empresaId: tenant.empresaId,
+        telefone,
+        nome: nome ?? null,
+        waLid: isLikelyLid(telefone) ? telefone : null,
+      },
+    })
+  } else if (nome && !cliente.nome) {
+    cliente = await prisma.cliente.update({ where: { id: cliente.id }, data: { nome } })
+  } else if (isLikelyLid(telefone) && !cliente.waLid) {
+    cliente = await prisma.cliente.update({ where: { id: cliente.id }, data: { waLid: telefone } })
+  }
+
+  let conv = await prisma.conversas.findUnique({
+    where: { empresaId_telefone: { empresaId: tenant.empresaId, telefone } },
+  })
+  if (!conv) {
+    conv = await prisma.conversas.create({
+      data: {
+        empresaId: tenant.empresaId,
+        clienteId: cliente.id,
+        telefone,
+        estado: 'idle',
+      },
+    })
+  } else if (conv.escondidaPainel) {
+    // nova msg do cliente → volta pra inbox
+    conv = await prisma.conversas.update({
+      where: { id: conv.id },
+      data: { escondidaPainel: false },
+    })
+  }
+  return { cliente, conv }
+}
+
+async function touchCliente(convId: string) {
+  await prisma.conversas.update({
+    where: { id: convId },
+    data: { ultimaMsgClienteAt: new Date() },
+  })
+}
+
+async function sendMainMenu(tenant: TenantSnap, to: string, convId: string) {
+  await prisma.conversas.update({
+    where: { id: convId },
+    data: { estado: 'menu', falhasSeguidas: 0, contextoJson: JSON.stringify(emptyOrderCtx()) },
+  })
+  await sendBlock(tenant, to, 'inicio', 'saudacao', { empresa: tenant.nome })
+  await sendBlock(tenant, to, 'opcoes', 'menu_principal')
+}
+
+async function sendCardapio(tenant: TenantSnap, to: string) {
+  const cfg = await getConfig(tenant.empresaId)
+  const url = cfg?.siteCardapioUrl || 'https://donsalerno.vercel.app'
+  await sendText(
+    tenant,
+    to,
+    `Cardápio da ${tenant.nome}:\nPizzas e bebidas.\nVeja tudo: ${url}\n\nDigite *menu* para voltar.`,
+  )
+}
+
+async function sendHorario(tenant: TenantSnap, to: string) {
+  const cfg = await getConfig(tenant.empresaId)
+  const endereco = cfg?.enderecoTexto || 'Endereço não configurado'
+  await sendText(
+    tenant,
+    to,
+    `*${tenant.nome}*\nHorário: terça fechado; demais dias 18h–23h (Brasília).\nEndereço: ${endereco}\n\nDigite *menu* para voltar.`,
+  )
+  if (cfg?.lat != null && cfg?.lng != null) {
+    await sendWhatsApp(tenant, to, {
+      type: 'location',
+      location: {
+        latitude: cfg.lat,
+        longitude: cfg.lng,
+        name: tenant.nome,
+        address: endereco,
+      },
+    })
+  }
+}
+
+async function handoffHuman(tenant: TenantSnap, to: string, convId: string) {
+  await prisma.conversas.update({
+    where: { id: convId },
+    data: {
+      atendimentoHumano: true,
+      estado: 'humano',
+      falhasSeguidas: 0,
+      pendentePainel: true,
+    },
+  })
+  await sendBlock(tenant, to, 'intermediacao', 'aviso_humano')
+}
+
+async function onUnknown(tenant: TenantSnap, to: string, convId: string) {
+  const conv = await prisma.conversas.findUniqueOrThrow({ where: { id: convId } })
+  const fails = conv.falhasSeguidas + 1
+  await prisma.conversas.update({ where: { id: convId }, data: { falhasSeguidas: fails } })
+  if (fails >= 2) {
+    await sendWhatsApp(tenant, to, {
+      type: 'interactive',
+      interactive: {
+        type: 'button',
+        body: { text: 'Não entendi. Quer falar com um atendente?' },
+        action: {
+          buttons: [
+            { type: 'reply', reply: { id: 'menu_atendente', title: 'Atendente' } },
+            { type: 'reply', reply: { id: 'menu_voltar', title: 'Menu' } },
+          ],
+        },
+      },
+    })
+    return
+  }
+  await sendMainMenu(tenant, to, convId)
+}
+
+async function handleMenuChoice(
+  tenant: TenantSnap,
+  to: string,
+  id: string,
+  convId: string,
+  clienteId: string,
+) {
+  switch (id) {
+    case 'menu_pedido':
+      await startOrder(tenant, to, convId)
+      return
+    case 'menu_cardapio':
+      await sendCardapio(tenant, to)
+      await prisma.conversas.update({ where: { id: convId }, data: { falhasSeguidas: 0 } })
+      return
+    case 'menu_horario':
+      await sendHorario(tenant, to)
+      await prisma.conversas.update({ where: { id: convId }, data: { falhasSeguidas: 0 } })
+      return
+    case 'menu_meu_pedido':
+      await lastOrderStatus(tenant, to, clienteId)
+      return
+    case 'menu_atendente':
+      await handoffHuman(tenant, to, convId)
+      return
+    case 'menu_voltar':
+      await sendMainMenu(tenant, to, convId)
+      return
+    default:
+      await onUnknown(tenant, to, convId)
+  }
+}
+
+export async function handleIncoming(
+  tenant: TenantSnap,
+  telefone: string,
+  incoming: Incoming,
+  profileName?: string,
+) {
+  const { cliente, conv } = await ensureConversation(tenant, telefone, profileName)
+  const now = Date.now()
+  const stale =
+    !conv.ultimaMsgClienteAt ||
+    now - conv.ultimaMsgClienteAt.getTime() > IDLE_MS ||
+    conv.estado === 'idle'
+  await touchCliente(conv.id)
+
+  if (cliente.bloqueado) {
+    await prisma.conversas.update({
+      where: { id: conv.id },
+      data: { pendentePainel: true },
+    })
+    return
+  }
+
+  // Horário comercial: fila "Fora de hora" + auto-msg (uma vez por ciclo)
+  const cfg = await getConfig(tenant.empresaId)
+  const { lojaOperacional } = await import('./horario.js')
+  const op = lojaOperacional(cfg)
+  if (!op.aberta && !conv.atendimentoHumano) {
+    const tags = (() => {
+      try {
+        const t = JSON.parse(conv.tagsJson || '[]')
+        return Array.isArray(t) ? (t as string[]) : []
+      } catch {
+        return [] as string[]
+      }
+    })()
+    if (!tags.includes('fora_hora')) tags.push('fora_hora')
+    await prisma.conversas.update({
+      where: { id: conv.id },
+      data: {
+        pendentePainel: true,
+        alertaJanela24h: true,
+        tagsJson: JSON.stringify(tags),
+        estado: 'fora_hora',
+      },
+    })
+    const ctx = (() => {
+      try {
+        return JSON.parse(conv.contextoJson || '{}') as Record<string, unknown>
+      } catch {
+        return {}
+      }
+    })()
+    if (!ctx.foraHoraAvisado) {
+      const msg =
+        cfg?.msgForaHora ||
+        'Estamos fora do horário agora. Assim que abrirmos, retornamos! Digite *menu*.'
+      await sendText(tenant, toDigits(telefone), msg)
+      await prisma.conversas.update({
+        where: { id: conv.id },
+        data: { contextoJson: JSON.stringify({ ...ctx, foraHoraAvisado: true }) },
+      })
+    }
+    // ainda permite pedir atendente / menu
+    if (incoming.kind === 'text') {
+      const cmd = normalizeCmd(incoming.text)
+      if (cmd === 'atendente') {
+        await handoffHuman(tenant, toDigits(telefone), conv.id)
+      }
+    }
+    return
+  }
+
+  if (conv.atendimentoHumano) {
+    await prisma.conversas.update({
+      where: { id: conv.id },
+      data: { pendentePainel: true },
+    })
+    return
+  }
+
+  const to = toDigits(telefone)
+
+  // Comandos globais
+  if (incoming.kind === 'text') {
+    const cmd = normalizeCmd(incoming.text)
+    if (cmd === 'cancelar') {
+      await prisma.conversas.update({
+        where: { id: conv.id },
+        data: { estado: 'idle', contextoJson: JSON.stringify(emptyOrderCtx()), falhasSeguidas: 0 },
+      })
+      await sendMainMenu(tenant, to, conv.id)
+      return
+    }
+    if (cmd === 'atendente') {
+      await handoffHuman(tenant, to, conv.id)
+      return
+    }
+    if (cmd === 'menu' || cmd === 'voltar') {
+      await sendMainMenu(tenant, to, conv.id)
+      return
+    }
+  }
+
+  if (incoming.kind === 'media') {
+    await sendText(tenant, to, 'Por aqui só entendo texto e botões. Digite *menu* ou *atendente*.')
+    await sendMainMenu(tenant, to, conv.id)
+    return
+  }
+
+  // Fluxo de pedido
+  if (conv.estado.startsWith('pedido_')) {
+    const handled = await handleOrderStep(
+      tenant,
+      to,
+      conv.id,
+      cliente.id,
+      conv.estado,
+      conv.contextoJson,
+      incoming,
+    )
+    if (handled) return
+  }
+
+  if (incoming.kind === 'button' || incoming.kind === 'list') {
+    await handleMenuChoice(tenant, to, incoming.id, conv.id, cliente.id)
+    return
+  }
+
+  if (incoming.kind === 'location' && !conv.estado.startsWith('pedido_')) {
+    await sendText(tenant, to, 'Para usar a localização, comece um pedido no *menu*.')
+    return
+  }
+
+  if (incoming.kind === 'text') {
+    const cmd = normalizeCmd(incoming.text)
+    if (cmd === 'oi' || cmd === 'ola' || stale) {
+      await sendMainMenu(tenant, to, conv.id)
+      return
+    }
+  }
+
+  await onUnknown(tenant, to, conv.id)
+}

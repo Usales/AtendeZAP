@@ -1,0 +1,662 @@
+import makeWASocket, {
+  DisconnectReason,
+  downloadMediaMessage,
+  fetchLatestBaileysVersion,
+  useMultiFileAuthState,
+  type WASocket,
+  type WAMessage,
+} from '@whiskeysockets/baileys'
+import { Boom } from '@hapi/boom'
+import qrcode from 'qrcode'
+import pino from 'pino'
+import { mkdirSync, rmSync, existsSync } from 'node:fs'
+import { resolve, dirname } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { prisma } from '../db.js'
+import { handleIncoming, type Incoming } from '../fsm.js'
+import { resolvePendingChoice } from '../pending-choices.js'
+import type { TenantSnap } from '../tenant-cache.js'
+import { tenantByPhoneNumberId } from '../tenant-cache.js'
+import { isLikelyLid, mergePeerIdentity } from '../peer-identity.js'
+
+export type WaLinkStatus = 'idle' | 'connecting' | 'qr' | 'open' | 'close'
+
+type Session = {
+  sock?: WASocket
+  status: WaLinkStatus
+  qrDataUrl?: string
+  phoneE164?: string
+  lastError?: string
+}
+
+const sessions = new Map<string, Session>()
+const logger = pino({ level: 'silent' })
+/** Incrementa a cada start/logout — handlers antigos ignoram eventos. */
+const linkEpoch = new Map<string, number>()
+
+/** Presence em memória por empresa → telefone. */
+const presenceMap = new Map<
+  string,
+  Map<string, { online: boolean; lastSeenAt: number | null; composing: boolean }>
+>()
+
+const sessionsRoot = resolve(dirname(fileURLToPath(import.meta.url)), '../../sessions')
+
+function phoneJid(telefone: string) {
+  const digits = telefone.replace(/\D/g, '')
+  if (isLikelyLid(digits)) return `${digits}@lid`
+  return `${digits}@s.whatsapp.net`
+}
+
+function bumpEpoch(empresaId: string) {
+  const next = (linkEpoch.get(empresaId) ?? 0) + 1
+  linkEpoch.set(empresaId, next)
+  return next
+}
+
+function clearAuthFiles(empresaId: string) {
+  const dir = resolve(sessionsRoot, empresaId)
+  if (!existsSync(dir)) return
+  try {
+    rmSync(dir, { recursive: true, force: true })
+  } catch (e) {
+    console.error('[baileys] falha ao limpar sessão', empresaId, e)
+  }
+}
+
+async function killSocket(empresaId: string, soft = false) {
+  const current = sessions.get(empresaId)
+  if (!current?.sock) return
+  const sock = current.sock
+  try {
+    sock.ev.removeAllListeners('connection.update')
+    sock.ev.removeAllListeners('creds.update')
+    sock.ev.removeAllListeners('messages.upsert')
+    sock.ev.removeAllListeners('messages.update')
+    sock.ev.removeAllListeners('presence.update')
+    sock.ev.removeAllListeners('lid-mapping.update')
+  } catch {
+    /* ignore */
+  }
+  try {
+    if (soft) sock.end(undefined)
+    else await sock.logout()
+  } catch {
+    try {
+      sock.end(undefined)
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
+export function getPresence(empresaId: string, telefone: string) {
+  return presenceMap.get(empresaId)?.get(telefone.replace(/\D/g, '')) ?? null
+}
+
+export function subscribePresence(empresaId: string, telefone: string) {
+  const sock = getSocket(empresaId)
+  if (!sock) return
+  const digits = telefone.replace(/\D/g, '')
+  if (!digits) return
+  void sock.presenceSubscribe(phoneJid(digits)).catch(() => {})
+}
+
+export async function setWaBlock(empresaId: string, telefone: string, block: boolean) {
+  const sock = getSocket(empresaId)
+  if (!sock) throw new Error('WhatsApp desconectado. Escaneie o QR no painel.')
+  await sock.updateBlockStatus(phoneJid(telefone), block ? 'block' : 'unblock')
+}
+
+function sessionDir(empresaId: string) {
+  const dir = resolve(sessionsRoot, empresaId)
+  mkdirSync(dir, { recursive: true })
+  return dir
+}
+
+export type LinkStatusDto = {
+  status: WaLinkStatus
+  qrDataUrl: string | null
+  phoneE164: string | null
+  lastError: string | null
+}
+
+/** Sem `sock` — não pode ir no JSON (circular). */
+export function getLinkStatus(empresaId: string): LinkStatusDto {
+  const s = sessions.get(empresaId)
+  return {
+    status: s?.status ?? 'idle',
+    qrDataUrl: s?.qrDataUrl ?? null,
+    phoneE164: s?.phoneE164 ?? null,
+    lastError: s?.lastError ?? null,
+  }
+}
+
+export function getSocket(empresaId: string): WASocket | undefined {
+  return sessions.get(empresaId)?.sock
+}
+
+async function ensureTenantSnap(empresaId: string): Promise<TenantSnap> {
+  const empresa = await prisma.empresa.findUniqueOrThrow({ where: { id: empresaId } })
+  let conta = await prisma.whatsappConta.findUnique({ where: { empresaId } })
+  if (!conta) {
+    conta = await prisma.whatsappConta.create({
+      data: {
+        empresaId,
+        phoneNumberId: `baileys-${empresaId}`,
+        accessToken: 'baileys',
+        appSecret: 'baileys',
+        verifyToken: `baileys-verify-${empresaId}`,
+        wabaId: '',
+      },
+    })
+    const { invalidateTenantCache, warmTenantCache } = await import('../tenant-cache.js')
+    invalidateTenantCache()
+    await warmTenantCache()
+  }
+  const snap = await tenantByPhoneNumberId(conta.phoneNumberId)
+  if (snap) return snap
+  return {
+    empresaId,
+    nome: empresa.nome,
+    slug: empresa.slug,
+    phoneNumberId: conta.phoneNumberId,
+    accessToken: conta.accessToken,
+    appSecret: conta.appSecret,
+    verifyToken: conta.verifyToken,
+    wabaId: conta.wabaId,
+  }
+}
+
+function jidToPhone(jid: string): string {
+  // user.id vem como 5562...:10@s.whatsapp.net — ignora o device após ':'
+  const user = jid.split('@')[0] ?? ''
+  const bare = user.split(':')[0] ?? ''
+  return bare.replace(/\D/g, '')
+}
+
+/** JID real p/ reply (LID ou PN) — chave empresaId:telefone */
+const replyJidByPeer = new Map<string, string>()
+
+function peerKey(empresaId: string, telefone: string) {
+  return `${empresaId}:${telefone.replace(/\D/g, '')}`
+}
+
+function rememberReplyJid(empresaId: string, telefone: string, jid: string) {
+  if (!telefone || !jid) return
+  replyJidByPeer.set(peerKey(empresaId, telefone), jid)
+}
+
+function resolveSendJid(empresaId: string, to: string): string {
+  const digits = to.replace(/\D/g, '')
+  const remembered = replyJidByPeer.get(peerKey(empresaId, digits))
+  if (remembered) return remembered
+  if (isLikelyLid(digits)) return `${digits}@lid`
+  return `${digits}@s.whatsapp.net`
+}
+
+function peerFromMessage(msg: WAMessage): { lid?: string; telefone: string; replyJid: string } | null {
+  const jid = msg.key.remoteJid
+  if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') return null
+  const alt = msg.key.remoteJidAlt || undefined
+  if (jid.endsWith('@lid')) {
+    const lid = jidToPhone(jid)
+    const pn = alt && (alt.includes('@s.whatsapp.net') || alt.includes('@c.us')) ? jidToPhone(alt) : ''
+    if (pn) {
+      return {
+        lid,
+        telefone: pn,
+        replyJid: `${pn}@s.whatsapp.net`,
+      }
+    }
+    return { lid, telefone: lid, replyJid: jid }
+  }
+  const telefone = jidToPhone(jid)
+  if (!telefone) return null
+  const lid =
+    alt && alt.endsWith('@lid') ? jidToPhone(alt) : isLikelyLid(telefone) ? telefone : undefined
+  return { lid, telefone, replyJid: `${telefone}@s.whatsapp.net` }
+}
+
+async function persistInbound(empresaId: string, telefone: string, texto: string, waId: string, tipo: string) {
+  try {
+    await prisma.mensagem.create({
+      data: {
+        empresaId,
+        telefone,
+        waMessageId: waId,
+        direcao: 'in',
+        tipo,
+        texto,
+        status: 'received',
+      },
+    })
+  } catch {
+    // idempotência / duplicata
+  }
+  try {
+    const { touchPreview } = await import('../conversa-preview.js')
+    await touchPreview(empresaId, telefone, {
+      preview: texto || `[${tipo}]`,
+      dir: 'in',
+      bumpUnread: true,
+      pendente: true,
+    })
+  } catch {
+    /* ignore */
+  }
+}
+
+async function maybeFetchFoto(empresaId: string, telefone: string, jid: string) {
+  const sock = getSocket(empresaId)
+  if (!sock) return
+  const cliente = await prisma.cliente.findFirst({
+    where: { empresaId, OR: [{ telefone }, { waLid: telefone }] },
+  })
+  if (!cliente || cliente.fotoUrl) return
+  try {
+    const url = await sock.profilePictureUrl(jid, 'image')
+    if (url) {
+      await prisma.cliente.update({ where: { id: cliente.id }, data: { fotoUrl: url } })
+    }
+  } catch {
+    /* sem foto / privacidade */
+  }
+}
+
+async function resolvePeer(empresaId: string, msg: WAMessage) {
+  const peer = peerFromMessage(msg)
+  if (!peer) return null
+  let { lid, telefone, replyJid } = peer
+  if (replyJid.endsWith('@lid') || isLikelyLid(telefone)) {
+    const sock = getSocket(empresaId)
+    const lidJid = replyJid.endsWith('@lid') ? replyJid : `${telefone}@lid`
+    lid = lid || jidToPhone(lidJid)
+    try {
+      const pn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(lidJid)
+      if (pn) {
+        telefone = jidToPhone(pn)
+        replyJid = `${telefone}@s.whatsapp.net`
+      }
+    } catch {
+      /* mantém LID */
+    }
+  }
+  if (lid && telefone && lid !== telefone && !isLikelyLid(telefone)) {
+    telefone = await mergePeerIdentity(empresaId, lid, telefone)
+    rememberReplyJid(empresaId, lid, replyJid)
+  } else if (lid && isLikelyLid(telefone)) {
+    // ainda só LID — grava waLid se cliente já existir
+    await prisma.cliente
+      .updateMany({ where: { empresaId, telefone }, data: { waLid: lid } })
+      .catch(() => {})
+  }
+  rememberReplyJid(empresaId, telefone, replyJid)
+  return { telefone, replyJid, lid }
+}
+
+async function onMessage(empresaId: string, msg: WAMessage) {
+  if (msg.key.fromMe) return
+  const peer = await resolvePeer(empresaId, msg)
+  if (!peer) return
+  const { telefone } = peer
+
+  const tenant = await ensureTenantSnap(empresaId)
+  const pushName = msg.pushName || undefined
+  let incoming: Incoming | null = null
+
+  const text =
+    msg.message?.conversation ||
+    msg.message?.extendedTextMessage?.text ||
+    msg.message?.buttonsResponseMessage?.selectedDisplayText ||
+    msg.message?.listResponseMessage?.title ||
+    ''
+
+  const buttonId =
+    msg.message?.buttonsResponseMessage?.selectedButtonId ||
+    msg.message?.templateButtonReplyMessage?.selectedId ||
+    msg.message?.listResponseMessage?.singleSelectReply?.selectedRowId
+
+  if (buttonId) {
+    incoming = { kind: 'button', id: buttonId, title: text || buttonId }
+  } else if (msg.message?.locationMessage) {
+    const loc = msg.message.locationMessage
+    incoming = {
+      kind: 'location',
+      lat: loc.degreesLatitude ?? 0,
+      lng: loc.degreesLongitude ?? 0,
+      name: loc.name || undefined,
+      address: loc.address || undefined,
+    }
+  } else if (msg.message?.imageMessage || msg.message?.audioMessage || msg.message?.stickerMessage) {
+    incoming = { kind: 'media' }
+    void downloadMediaMessage
+  } else if (text) {
+    const mapped = resolvePendingChoice(empresaId, telefone, text)
+    if (mapped) incoming = { kind: 'button', id: mapped, title: text }
+    else incoming = { kind: 'text', text }
+  }
+
+  if (!incoming) return
+
+  const waId = msg.key.id || `baileys.in.${Date.now()}`
+  const previewTxt =
+    incoming.kind === 'text' ? incoming.text : incoming.kind === 'button' ? incoming.title : incoming.kind
+  await persistInbound(empresaId, telefone, previewTxt, waId, incoming.kind)
+  void maybeFetchFoto(empresaId, telefone, peer.replyJid)
+  await handleIncoming(tenant, telefone, incoming, pushName)
+}
+
+export async function startLink(
+  empresaId: string,
+  opts: { force?: boolean } = {},
+): Promise<Session> {
+  const current = sessions.get(empresaId)
+  if (!opts.force && current?.status === 'open' && current.sock) return current
+
+  const epoch = bumpEpoch(empresaId)
+  // force: encerra sem logout remoto (mais rápido) e apaga credenciais → QR obrigatório
+  await killSocket(empresaId, opts.force === true)
+  if (opts.force) clearAuthFiles(empresaId)
+
+  const session: Session = { status: 'connecting' }
+  sessions.set(empresaId, session)
+
+  const { state, saveCreds } = await useMultiFileAuthState(sessionDir(empresaId))
+  const { version } = await fetchLatestBaileysVersion()
+
+  const sock = makeWASocket({
+    version,
+    auth: state,
+    logger,
+    printQRInTerminal: false,
+    syncFullHistory: false,
+    markOnlineOnConnect: false,
+  })
+  session.sock = sock
+
+  sock.ev.on('creds.update', saveCreds)
+
+  sock.ev.on('connection.update', async (update) => {
+    if (linkEpoch.get(empresaId) !== epoch) return
+    const { connection, lastDisconnect, qr } = update
+    if (qr) {
+      session.status = 'qr'
+      session.qrDataUrl = await qrcode.toDataURL(qr)
+      session.lastError = undefined
+      sessions.set(empresaId, { ...session })
+    }
+    if (connection === 'open') {
+      session.status = 'open'
+      session.qrDataUrl = undefined
+      session.lastError = undefined
+      const me = sock.user?.id ? jidToPhone(sock.user.id) : undefined
+      session.phoneE164 = me
+      sessions.set(empresaId, { ...session })
+      if (me) {
+        await prisma.whatsappConta.updateMany({
+          where: { empresaId },
+          data: { phoneNumberId: `baileys-${empresaId}`, wabaId: me },
+        })
+      }
+      console.log(`[baileys] empresa ${empresaId} conectada (${me ?? '?'})`)
+      void import('../events.js').then(({ publishEmpresa }) =>
+        publishEmpresa(empresaId, 'wa', { status: 'open', phoneE164: me ?? null }),
+      )
+    }
+    if (connection === 'close') {
+      const code = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode
+      const loggedOut = code === DisconnectReason.loggedOut
+      session.status = 'close'
+      session.qrDataUrl = undefined
+      session.lastError = lastDisconnect?.error?.message
+      sessions.set(empresaId, { ...session })
+      void import('../events.js').then(({ publishEmpresa }) =>
+        publishEmpresa(empresaId, 'wa', {
+          status: 'close',
+          lastError: session.lastError ?? null,
+          loggedOut,
+        }),
+      )
+      if (loggedOut) clearAuthFiles(empresaId)
+      else if (linkEpoch.get(empresaId) === epoch) {
+        setTimeout(() => {
+          if (linkEpoch.get(empresaId) !== epoch) return
+          startLink(empresaId).catch((e) => console.error('[baileys] reconnect', e))
+        }, 2000)
+      }
+    }
+  })
+
+  sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    if (linkEpoch.get(empresaId) !== epoch) return
+    // notify = tempo real; append = sync recente — ambos precisam no painel
+    if (type !== 'notify' && type !== 'append') return
+    for (const m of messages) {
+      try {
+        await onMessage(empresaId, m)
+      } catch (e) {
+        console.error('[baileys] message handler', e)
+      }
+    }
+  })
+
+  sock.ev.on('messages.update', (updates) => {
+    if (linkEpoch.get(empresaId) !== epoch) return
+    for (const u of updates) {
+      const id = u.key?.id
+      if (!id || !u.update?.status) continue
+      // Baileys: PENDING=0 SERVER_ACK=1 DELIVERY_ACK=2 READ=3 PLAYED=4
+      const st = Number(u.update.status)
+      const status = st >= 3 ? 'read' : st === 2 ? 'delivered' : st === 1 ? 'sent' : null
+      if (!status) continue
+      void prisma.mensagem
+        .updateMany({ where: { empresaId, waMessageId: id }, data: { status } })
+        .then(async () => {
+          const msg = await prisma.mensagem.findFirst({ where: { empresaId, waMessageId: id } })
+          if (!msg) return
+          await prisma.conversas.updateMany({
+            where: { empresaId, telefone: msg.telefone, ultimaPreviewDir: 'out' },
+            data: { ultimaPreviewStatus: status },
+          })
+          const { publishEmpresa } = await import('../events.js')
+          publishEmpresa(empresaId, 'receipt', { waMessageId: id, status, telefone: msg.telefone })
+        })
+        .catch(() => {})
+    }
+  })
+
+  sock.ev.on('lid-mapping.update', (update) => {
+    if (linkEpoch.get(empresaId) !== epoch) return
+    void (async () => {
+      try {
+        const lid = update?.lid ? jidToPhone(update.lid) : ''
+        const pn = update?.pn ? jidToPhone(update.pn) : ''
+        if (!lid || !pn) return
+        const canon = await mergePeerIdentity(empresaId, lid, pn)
+        const jid = `${canon}@s.whatsapp.net`
+        rememberReplyJid(empresaId, lid, jid)
+        rememberReplyJid(empresaId, canon, jid)
+      } catch (e) {
+        console.error('[baileys] lid-mapping', e)
+      }
+    })()
+  })
+
+  sock.ev.on('presence.update', (update) => {
+    if (linkEpoch.get(empresaId) !== epoch) return
+    const jid = update.id
+    if (!jid || jid.endsWith('@g.us')) return
+    const phone = jidToPhone(jid)
+    if (!phone) return
+    const byPhone = presenceMap.get(empresaId) ?? new Map()
+    const prev = byPhone.get(phone) ?? {
+      online: false,
+      lastSeenAt: null as number | null,
+      composing: false,
+    }
+    const presences = update.presences ?? {}
+    const first = Object.values(presences)[0] as { lastKnownPresence?: string; lastSeen?: number } | undefined
+    const last = first?.lastKnownPresence
+    const composing = last === 'composing' || last === 'recording'
+    const online = last === 'available' || composing
+    byPhone.set(phone, {
+      online,
+      composing,
+      lastSeenAt: online ? Date.now() : first?.lastSeen ? first.lastSeen * 1000 : prev.lastSeenAt,
+    })
+    presenceMap.set(empresaId, byPhone)
+    void import('../events.js').then(({ publishEmpresa }) =>
+      publishEmpresa(empresaId, 'presence', { telefone: phone, online, composing }),
+    )
+  })
+
+  return session
+}
+
+/** Aguarda QR ou open (máx ~10s). */
+export async function waitForQrOrOpen(empresaId: string, ms = 10000): Promise<LinkStatusDto> {
+  const started = Date.now()
+  while (Date.now() - started < ms) {
+    const s = getLinkStatus(empresaId)
+    if (s.status === 'qr' && s.qrDataUrl) return s
+    if (s.status === 'open') return s
+    if (s.lastError && s.status === 'close') return s
+    await new Promise((r) => setTimeout(r, 400))
+  }
+  return getLinkStatus(empresaId)
+}
+
+export async function logoutLink(empresaId: string) {
+  bumpEpoch(empresaId)
+  await killSocket(empresaId, false)
+  clearAuthFiles(empresaId)
+  presenceMap.delete(empresaId)
+  sessions.set(empresaId, { status: 'idle' })
+}
+
+/** Resolve JID de envio (PN preferível; LID se for o único identificador). */
+export async function resolveOutboundJid(empresaId: string, to: string): Promise<{ jid: string; telefone: string }> {
+  const sock = getSocket(empresaId)
+  let digits = to.replace(/\D/g, '')
+  // se conversa ainda é LID, tenta PN no cliente
+  if (isLikelyLid(digits)) {
+    const c = await prisma.cliente.findFirst({
+      where: { empresaId, OR: [{ telefone: digits }, { waLid: digits }] },
+    })
+    if (c && !isLikelyLid(c.telefone)) digits = c.telefone
+  }
+  let jid = resolveSendJid(empresaId, digits)
+  if (jid.endsWith('@lid') || isLikelyLid(digits)) {
+    try {
+      const pn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(
+        jid.endsWith('@lid') ? jid : `${digits}@lid`,
+      )
+      if (pn) {
+        const phone = jidToPhone(pn)
+        const canon = await mergePeerIdentity(empresaId, digits, phone)
+        jid = `${canon}@s.whatsapp.net`
+        digits = canon
+        rememberReplyJid(empresaId, digits, jid)
+        rememberReplyJid(empresaId, phone, jid)
+      } else if (!jid.endsWith('@lid')) {
+        jid = `${digits}@lid`
+      }
+    } catch {
+      if (!jid.endsWith('@lid')) jid = `${digits}@lid`
+    }
+  }
+  return { jid, telefone: digits }
+}
+
+export async function sendBaileysText(empresaId: string, to: string, text: string) {
+  const { assertOutboundAllowed } = await import('../billing.js')
+  await assertOutboundAllowed(empresaId)
+  const sock = getSocket(empresaId)
+  if (!sock) throw new Error('WhatsApp desconectado. Escaneie o QR no painel.')
+  const { jid, telefone } = await resolveOutboundJid(empresaId, to)
+  const sent = await sock.sendMessage(jid, { text })
+  if (!sent?.key?.id) {
+    throw new Error(`Falha ao enviar para ${jid}`)
+  }
+  const id = sent.key.id
+  await prisma.mensagem.create({
+    data: {
+      empresaId,
+      telefone,
+      waMessageId: id,
+      direcao: 'out',
+      tipo: 'text',
+      texto: text,
+      status: 'sent',
+    },
+  })
+  try {
+    const { touchPreview } = await import('../conversa-preview.js')
+    await touchPreview(empresaId, telefone, {
+      preview: text,
+      dir: 'out',
+      status: 'sent',
+      pendente: false,
+    })
+  } catch {
+    /* ignore */
+  }
+  return { id, telefone }
+}
+
+export async function sendBaileysMedia(
+  empresaId: string,
+  to: string,
+  opts: {
+    tipo: 'image' | 'video' | 'audio' | 'document'
+    buffer: Buffer
+    mime: string
+    nome: string
+    caption?: string
+  },
+) {
+  const { assertOutboundAllowed } = await import('../billing.js')
+  await assertOutboundAllowed(empresaId)
+  const sock = getSocket(empresaId)
+  if (!sock) throw new Error('WhatsApp desconectado. Escaneie o QR no painel.')
+  const { jid, telefone } = await resolveOutboundJid(empresaId, to)
+  const content =
+    opts.tipo === 'image'
+      ? { image: opts.buffer, mimetype: opts.mime, caption: opts.caption }
+      : opts.tipo === 'video'
+        ? { video: opts.buffer, mimetype: opts.mime, caption: opts.caption }
+        : opts.tipo === 'audio'
+          ? { audio: opts.buffer, mimetype: opts.mime }
+          : { document: opts.buffer, mimetype: opts.mime, fileName: opts.nome, caption: opts.caption }
+  const sent = await sock.sendMessage(jid, content)
+  if (!sent?.key?.id) throw new Error(`Falha ao enviar mídia para ${jid}`)
+  const id = sent.key.id
+  await prisma.mensagem.create({
+    data: {
+      empresaId,
+      telefone,
+      waMessageId: id,
+      direcao: 'out',
+      tipo: opts.tipo,
+      texto: opts.caption || opts.nome,
+      status: 'sent',
+    },
+  })
+  try {
+    const { touchPreview } = await import('../conversa-preview.js')
+    await touchPreview(empresaId, telefone, {
+      preview: opts.caption || `[${opts.tipo}] ${opts.nome}`,
+      dir: 'out',
+      status: 'sent',
+      pendente: false,
+    })
+  } catch {
+    /* ignore */
+  }
+  return { id, telefone }
+}
+
+export function isBaileysOpen(empresaId: string) {
+  return sessions.get(empresaId)?.status === 'open'
+}

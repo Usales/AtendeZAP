@@ -1,0 +1,1487 @@
+import type { FastifyInstance } from 'fastify'
+import { prisma } from '../db.js'
+import { invalidateTenantCache } from '../tenant-cache.js'
+import { invalidateBlockCache } from '../blocks.js'
+import { sendText } from '../wa-ui.js'
+import { tenantByPhoneNumberId } from '../tenant-cache.js'
+import { sendFromPanel } from '../whatsapp-client.js'
+import { emptyOrderCtx } from '../order-context.js'
+import { hashPassword, requireAuth, requireEmpresa, registerAuthRoutes } from './auth-plugin.js'
+import { getPresence, setWaBlock, subscribePresence } from '../baileys/manager.js'
+import { isLikelyLid, mergePeerIdentity, messageTelefoneFilter } from '../peer-identity.js'
+import { parseTags } from '../conversa-preview.js'
+import { audit, publishEmpresa, subscribeSse } from '../events.js'
+import { addDays, normalizeBase, resolveBilling, type SituacaoBase } from '../billing.js'
+
+const STATUS_MSG: Record<string, string> = {
+  novo: 'Recebemos seu pedido e já vamos preparar!',
+  preparo: 'Seu pedido entrou em preparo.',
+  saiu: 'Seu pedido saiu para entrega!',
+  pronto: 'Seu pedido está pronto para retirada!',
+  entregue: 'Pedido entregue. Bom apetite!',
+  cancelado: 'Seu pedido foi cancelado. Qualquer dúvida, digite *atendente*.',
+}
+
+function formatPhoneBr(raw: string) {
+  const d = raw.replace(/\D/g, '')
+  if (isLikelyLid(d)) return 'Aguardando número…'
+  if (d.length === 13 && d.startsWith('55')) {
+    return `+55 (${d.slice(2, 4)}) ${d.slice(4, 9)}-${d.slice(9)}`
+  }
+  if (d.length === 12 && d.startsWith('55')) {
+    return `+55 (${d.slice(2, 4)}) ${d.slice(4, 8)}-${d.slice(8)}`
+  }
+  if (d.length === 11) return `(${d.slice(0, 2)}) ${d.slice(2, 7)}-${d.slice(7)}`
+  if (d.length === 10) return `(${d.slice(0, 2)}) ${d.slice(2, 6)}-${d.slice(6)}`
+  return raw
+}
+
+function enrichConversa<T extends {
+  empresaId: string
+  telefone: string
+  ultimaMsgClienteAt: Date | null
+  tagsJson?: string
+  naoLidas?: number
+  ultimaPreview?: string | null
+  ultimaPreviewAt?: Date | null
+  ultimaPreviewDir?: string | null
+  ultimaPreviewStatus?: string | null
+  atendenteId?: string | null
+  atendente?: { id: string; nome: string } | null
+  cliente: {
+    nome: string | null
+    telefone: string
+    bloqueado: boolean
+    waLid?: string | null
+    empresaNome?: string | null
+    tipoContato?: string
+    salvo?: boolean
+    fotoUrl?: string | null
+  }
+}>(c: T) {
+  const lastCliente = c.ultimaMsgClienteAt?.getTime() ?? 0
+  const janela24hAberta = lastCliente > 0 && Date.now() - lastCliente < 24 * 60 * 60 * 1000
+  const presence = getPresence(c.empresaId, c.telefone)
+  const recentMs = 2 * 60 * 1000
+  const composing = Boolean(presence?.composing)
+  const online =
+    presence?.online === true ||
+    (presence == null && lastCliente > 0 && Date.now() - lastCliente < recentMs)
+  const lastSeenAt = presence?.lastSeenAt ?? (lastCliente || null)
+  let statusTexto = 'offline'
+  if (c.cliente.bloqueado) statusTexto = 'bloqueado'
+  else if (composing) statusTexto = 'digitando…'
+  else if (online) statusTexto = 'online'
+  else if (lastSeenAt) {
+    const ago = Date.now() - lastSeenAt
+    if (ago < 60_000) statusTexto = 'visto agora'
+    else if (ago < 3_600_000) statusTexto = `visto há ${Math.floor(ago / 60_000)} min`
+    else statusTexto = `visto ${new Date(lastSeenAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`
+  }
+  const lidOnly = isLikelyLid(c.telefone)
+  subscribePresence(c.empresaId, c.telefone)
+  return {
+    ...c,
+    tags: parseTags(c.tagsJson),
+    janela24hAberta,
+    online,
+    composing,
+    lastSeenAt,
+    statusTexto,
+    nomeExibicao: c.cliente.nome?.trim() || (lidOnly ? 'Contato WhatsApp' : formatPhoneBr(c.telefone)),
+    telefoneFmt: formatPhoneBr(c.telefone),
+    isLid: lidOnly,
+    waLid: c.cliente.waLid ?? (lidOnly ? c.telefone : null),
+    empresaNome: c.cliente.empresaNome ?? null,
+    tipoContato: c.cliente.tipoContato ?? 'humano',
+    salvo: Boolean(c.cliente.salvo),
+    bloqueado: c.cliente.bloqueado,
+    fotoUrl: c.cliente.fotoUrl ?? null,
+    atendenteNome: c.atendente?.nome ?? null,
+    prioridade: false as boolean,
+  }
+}
+
+async function encerrarConversa(empresaId: string, id: string, aviso = true) {
+  const conv = await prisma.conversas.findFirst({ where: { id, empresaId } })
+  if (!conv) return null
+  const updated = await prisma.conversas.update({
+    where: { id },
+    data: {
+      atendimentoHumano: false,
+      estado: 'idle',
+      pendentePainel: false,
+      escondidaPainel: true,
+      atendenteId: null,
+      naoLidas: 0,
+      contextoJson: JSON.stringify(emptyOrderCtx()),
+    },
+  })
+  if (aviso) {
+    const conta = await prisma.whatsappConta.findUnique({ where: { empresaId } })
+    if (conta) {
+      const tenant = await tenantByPhoneNumberId(conta.phoneNumberId)
+      if (tenant) {
+        try {
+          await sendFromPanel(
+            tenant,
+            conv.telefone,
+            'Atendimento encerrado. O assistente automático voltou. Digite *menu*.',
+          )
+        } catch {
+          /* ignore */
+        }
+      }
+    }
+  }
+  return updated
+}
+
+export async function registerPanelRoutes(app: FastifyInstance) {
+  await registerAuthRoutes(app)
+
+  app.get('/api/empresas', { preHandler: [requireAuth] }, async (req, reply) => {
+    if (req.user!.perfil !== 'super_admin') {
+      if (!req.user!.empresaId) return []
+      const e = await prisma.empresa.findUnique({ where: { id: req.user!.empresaId } })
+      return e ? [e] : []
+    }
+    const list = await prisma.empresa.findMany({ orderBy: { nome: 'asc' } })
+    const enriched = await Promise.all(
+      list.map(async (e) => {
+        const [usuarios, conversas, wa] = await Promise.all([
+          prisma.usuarioPainel.count({ where: { empresaId: e.id } }),
+          prisma.conversas.count({ where: { empresaId: e.id, escondidaPainel: false } }),
+          prisma.whatsappConta.findUnique({ where: { empresaId: e.id } }),
+        ])
+        const { getLinkStatus } = await import('../baileys/manager.js')
+        const link = getLinkStatus(e.id)
+        return {
+          ...e,
+          usuarios,
+          conversasAbertas: conversas,
+          waStatus: link.status,
+          waPhone: link.phoneE164 || wa?.wabaId || null,
+        }
+      }),
+    )
+    return enriched
+  })
+
+  app.patch('/api/empresas/:id', { preHandler: [requireAuth] }, async (req, reply) => {
+    if (req.user!.perfil !== 'super_admin') return reply.code(403).send({ error: 'Só super_admin' })
+    const { id } = req.params as { id: string }
+    const body = req.body as { ativa?: boolean; plano?: string; nome?: string }
+    const row = await prisma.empresa.findUnique({ where: { id } })
+    if (!row) return reply.code(404).send({ error: 'Empresa não encontrada' })
+    return prisma.empresa.update({
+      where: { id },
+      data: {
+        ...(typeof body.ativa === 'boolean' ? { ativa: body.ativa } : {}),
+        ...(body.plano ? { plano: body.plano } : {}),
+        ...(body.nome ? { nome: body.nome } : {}),
+      },
+    })
+  })
+
+  app.get('/api/clientes', { preHandler: [requireAuth] }, async (req, reply) => {
+    if (req.user!.perfil !== 'super_admin') return reply.code(403).send({ error: 'Só super_admin' })
+    const list = await prisma.empresa.findMany({
+      orderBy: { nome: 'asc' },
+      include: {
+        usuarios: {
+          where: { perfil: { in: ['dono', 'atendente'] } },
+          orderBy: { createdAt: 'asc' },
+          take: 5,
+          select: { id: true, nome: true, email: true, perfil: true },
+        },
+      },
+    })
+    return list.map((e) => {
+      const billing = resolveBilling(e)
+      const dono = e.usuarios.find((u) => u.perfil === 'dono') ?? e.usuarios[0] ?? null
+      return {
+        id: e.id,
+        nome: e.nome,
+        slug: e.slug,
+        ativa: e.ativa,
+        fotoUrl: e.fotoUrl,
+        situacaoBase: billing.situacaoBase,
+        situacao: billing.situacao,
+        podeComunicar: billing.podeComunicar,
+        motivoBloqueio: billing.motivoBloqueio,
+        cicloDiaIni: e.cicloDiaIni,
+        cicloDiaFim: e.cicloDiaFim,
+        pagoAte: e.pagoAte,
+        trialFim: billing.trialFim,
+        disponivelDe: e.disponivelDe,
+        disponivelAte: e.disponivelAte,
+        usuario: dono,
+      }
+    })
+  })
+
+  app.patch('/api/clientes/:id', { preHandler: [requireAuth] }, async (req, reply) => {
+    if (req.user!.perfil !== 'super_admin') return reply.code(403).send({ error: 'Só super_admin' })
+    const { id } = req.params as { id: string }
+    const body = req.body as {
+      situacao?: string
+      fotoUrl?: string | null
+      cicloDiaIni?: number
+      cicloDiaFim?: number
+      pagoAte?: string | null
+      trialFim?: string | null
+      disponivelDe?: string | null
+      disponivelAte?: string | null
+    }
+    const row = await prisma.empresa.findUnique({ where: { id } })
+    if (!row) return reply.code(404).send({ error: 'Cliente não encontrado' })
+
+    const parseDate = (v: string | null | undefined) => {
+      if (v === undefined) return undefined
+      if (v === null || v === '') return null
+      const d = new Date(v)
+      if (Number.isNaN(d.getTime())) throw new Error('Data inválida')
+      return d
+    }
+
+    let situacao: SituacaoBase | undefined
+    if (body.situacao !== undefined) {
+      situacao = normalizeBase(body.situacao)
+    }
+
+    let cicloDiaIni = body.cicloDiaIni
+    let cicloDiaFim = body.cicloDiaFim
+    if (cicloDiaIni !== undefined) cicloDiaIni = Math.min(28, Math.max(1, Math.floor(cicloDiaIni)))
+    if (cicloDiaFim !== undefined) cicloDiaFim = Math.min(28, Math.max(1, Math.floor(cicloDiaFim)))
+    if (cicloDiaIni !== undefined && cicloDiaFim !== undefined && cicloDiaFim < cicloDiaIni) {
+      return reply.code(400).send({ error: 'cicloDiaFim deve ser >= cicloDiaIni' })
+    }
+
+    try {
+      const updated = await prisma.empresa.update({
+        where: { id },
+        data: {
+          ...(situacao ? { situacao } : {}),
+          ...(body.fotoUrl !== undefined ? { fotoUrl: body.fotoUrl || null } : {}),
+          ...(cicloDiaIni !== undefined ? { cicloDiaIni } : {}),
+          ...(cicloDiaFim !== undefined ? { cicloDiaFim } : {}),
+          ...(body.pagoAte !== undefined ? { pagoAte: parseDate(body.pagoAte) } : {}),
+          ...(body.trialFim !== undefined ? { trialFim: parseDate(body.trialFim) } : {}),
+          ...(body.disponivelDe !== undefined ? { disponivelDe: parseDate(body.disponivelDe) } : {}),
+          ...(body.disponivelAte !== undefined ? { disponivelAte: parseDate(body.disponivelAte) } : {}),
+        },
+      })
+      const billing = resolveBilling(updated)
+      return { ...updated, situacaoEfetiva: billing.situacao, podeComunicar: billing.podeComunicar }
+    } catch (err) {
+      return reply.code(400).send({ error: err instanceof Error ? err.message : 'Dados inválidos' })
+    }
+  })
+
+  app.post('/api/empresas', { preHandler: [requireAuth] }, async (req, reply) => {
+    if (req.user!.perfil !== 'super_admin') return reply.code(403).send({ error: 'Só super_admin' })
+    const body = req.body as { nome?: string; slug?: string }
+    if (!body.nome || !body.slug) return reply.code(400).send({ error: 'nome e slug obrigatórios' })
+    const trialFim = addDays(new Date(), 30)
+    const empresa = await prisma.empresa.create({
+      data: {
+        nome: body.nome,
+        slug: body.slug.toLowerCase().replace(/\s+/g, '-'),
+        situacao: 'teste',
+        trialFim,
+        pagoAte: trialFim,
+        config: {
+          create: {
+            enderecoTexto: '',
+            siteCardapioUrl: '',
+            chavePix: '',
+            horariosJson: JSON.stringify({
+              seg: [['18:00', '23:00']],
+              ter: [],
+              qua: [['18:00', '23:00']],
+              qui: [['18:00', '23:00']],
+              sex: [['18:00', '23:00']],
+              sab: [['18:00', '23:00']],
+              dom: [['18:00', '23:00']],
+            }),
+          },
+        },
+        whatsapp: {
+          create: {
+            phoneNumberId: `pending-${Date.now()}`,
+            accessToken: '',
+            appSecret: '',
+            verifyToken: `verify-${body.slug}-${Date.now()}`,
+            wabaId: '',
+          },
+        },
+      },
+    })
+    invalidateTenantCache()
+    return empresa
+  })
+
+  // —— WhatsApp por QR (Baileys) ——
+  app.get('/api/whatsapp', { preHandler: [requireEmpresa] }, async (req) => {
+    const { getLinkStatus } = await import('../baileys/manager.js')
+    const row = await prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } })
+    const link = getLinkStatus(req.empresaId!)
+    return {
+      modo: 'qr',
+      status: link.status,
+      qrDataUrl: link.qrDataUrl ?? null,
+      phoneE164: link.phoneE164 ?? row?.wabaId ?? null,
+      lastError: link.lastError ?? null,
+      msgsEnviadasMes: row?.msgsEnviadasMes ?? 0,
+      msgsMesRef: row?.msgsMesRef ?? '',
+      aviso:
+        'Conexão via QR (estilo WhatsApp Web). Amplia clientes, mas não é a API oficial da Meta — use com responsabilidade.',
+    }
+  })
+
+  app.post('/api/whatsapp/conectar', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    try {
+      const body = (req.body ?? {}) as { force?: boolean }
+      const { startLink, waitForQrOrOpen } = await import('../baileys/manager.js')
+      // clique no painel sempre limpa credenciais → QR novo (evita “conectado fantasma”)
+      await startLink(req.empresaId!, { force: body.force !== false })
+      const link = await waitForQrOrOpen(req.empresaId!)
+      invalidateTenantCache()
+      return link
+    } catch (e) {
+      req.log.error(e, 'whatsapp conectar')
+      return reply.code(500).send({
+        error: e instanceof Error ? e.message : 'Falha ao iniciar conexão WhatsApp',
+      })
+    }
+  })
+
+  app.post('/api/whatsapp/desconectar', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { logoutLink } = await import('../baileys/manager.js')
+    await logoutLink(req.empresaId!)
+    return { ok: true, status: 'idle' }
+  })
+
+  // —— Config loja ——
+  app.get('/api/config', { preHandler: [requireEmpresa] }, async (req) => {
+    return prisma.configuracao.findUnique({ where: { empresaId: req.empresaId! } })
+  })
+
+  app.put('/api/config', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const body = req.body as Record<string, unknown>
+    const allowed = [
+      'lojaAberta',
+      'lojaPausada',
+      'lojaLotada',
+      'entregaAtiva',
+      'retiradaAtiva',
+      'tempoEsperaMin',
+      'chavePix',
+      'enderecoTexto',
+      'siteCardapioUrl',
+      'lat',
+      'lng',
+      'horariosJson',
+      'textosJson',
+      'msgForaHora',
+    ] as const
+    const data: Record<string, unknown> = {}
+    for (const k of allowed) {
+      if (k in body) data[k] = body[k]
+    }
+    return prisma.configuracao.upsert({
+      where: { empresaId: req.empresaId! },
+      create: { empresaId: req.empresaId!, ...(data as object) },
+      update: data,
+    })
+  })
+
+  // —— Pedidos kanban ——
+  app.get('/api/pedidos', { preHandler: [requireEmpresa] }, async (req) => {
+    return prisma.pedido.findMany({
+      where: { empresaId: req.empresaId! },
+      include: { cliente: true, itens: true },
+      orderBy: { createdAt: 'desc' },
+      take: 100,
+    })
+  })
+
+  app.patch('/api/pedidos/:id/status', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const { status } = req.body as { status?: string }
+    if (!status || !STATUS_MSG[status]) return reply.code(400).send({ error: 'Status inválido' })
+    const pedido = await prisma.pedido.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      include: { cliente: true },
+    })
+    if (!pedido) return reply.code(404).send({ error: 'Pedido não encontrado' })
+    const updated = await prisma.pedido.update({ where: { id }, data: { status } })
+
+    const conta = await prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } })
+    if (conta) {
+      const tenant = await tenantByPhoneNumberId(conta.phoneNumberId)
+      if (tenant) {
+        const msg = `Pedido *#${pedido.numero}*: ${STATUS_MSG[status]}`
+        try {
+          await sendText(tenant, pedido.cliente.telefone, msg)
+        } catch (e) {
+          req.log.error(e, 'falha ao notificar cliente')
+        }
+      }
+    }
+    return updated
+  })
+
+  // —— Cardápio ——
+  app.get('/api/cardapio', { preHandler: [requireEmpresa] }, async (req) => {
+    const [categorias, itens, adicionais, bairros] = await Promise.all([
+      prisma.categoria.findMany({ where: { empresaId: req.empresaId! }, orderBy: { ordem: 'asc' } }),
+      prisma.item.findMany({ where: { empresaId: req.empresaId! }, orderBy: { nome: 'asc' } }),
+      prisma.adicional.findMany({ where: { empresaId: req.empresaId! } }),
+      prisma.bairro.findMany({ where: { empresaId: req.empresaId! }, orderBy: { nome: 'asc' } }),
+    ])
+    return { categorias, itens, adicionais, bairros }
+  })
+
+  app.post('/api/itens', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const body = req.body as {
+      categoriaId: string
+      nome: string
+      descricao?: string
+      precosJson?: string
+      ativo?: boolean
+    }
+    return prisma.item.create({
+      data: {
+        empresaId: req.empresaId!,
+        categoriaId: body.categoriaId,
+        nome: body.nome,
+        descricao: body.descricao ?? '',
+        precosJson: body.precosJson ?? '{}',
+        ativo: body.ativo ?? true,
+      },
+    })
+  })
+
+  app.patch('/api/itens/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const body = req.body as Partial<{
+      nome: string
+      descricao: string
+      precosJson: string
+      ativo: boolean
+      categoriaId: string
+    }>
+    const item = await prisma.item.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!item) return reply.code(404).send({ error: 'Item não encontrado' })
+    return prisma.item.update({ where: { id }, data: body })
+  })
+
+  app.post('/api/itens/:id/foto', {
+    preHandler: [requireEmpresa],
+    bodyLimit: 4 * 1024 * 1024,
+  }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const body = req.body as { nome?: string; mime?: string; dataBase64?: string }
+    const item = await prisma.item.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!item) return reply.code(404).send({ error: 'Item não encontrado' })
+    if (!body.nome || !body.mime || !body.dataBase64) {
+      return reply.code(400).send({ error: 'nome, mime e dataBase64 obrigatórios' })
+    }
+    try {
+      const { saveItemFoto } = await import('../item-foto.js')
+      const saved = saveItemFoto(req.empresaId!, id, body.nome, body.mime, body.dataBase64)
+      const updated = await prisma.item.update({
+        where: { id },
+        data: { fotoFile: saved.file, fotoMime: saved.mime },
+      })
+      return { ok: true, item: updated }
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'Falha no upload' })
+    }
+  })
+
+  app.delete('/api/itens/:id/foto', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const item = await prisma.item.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!item) return reply.code(404).send({ error: 'Item não encontrado' })
+    const { deleteItemFoto } = await import('../item-foto.js')
+    deleteItemFoto(req.empresaId!, id, item.fotoFile)
+    return prisma.item.update({ where: { id }, data: { fotoFile: null, fotoMime: null } })
+  })
+
+  app.get('/api/itens/:id/foto', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const item = await prisma.item.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!item?.fotoFile) return reply.code(404).send({ error: 'Sem foto' })
+    const { readItemFoto } = await import('../item-foto.js')
+    const buf = readItemFoto(req.empresaId!, id, item.fotoFile)
+    if (!buf) return reply.code(404).send({ error: 'Arquivo não encontrado' })
+    return reply
+      .type(item.fotoMime || 'image/jpeg')
+      .header('Cache-Control', 'private, max-age=3600')
+      .send(buf)
+  })
+
+  app.post('/api/categorias', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const body = req.body as { nome: string; slug: string; ordem?: number }
+    return prisma.categoria.create({
+      data: {
+        empresaId: req.empresaId!,
+        nome: body.nome,
+        slug: body.slug,
+        ordem: body.ordem ?? 0,
+      },
+    })
+  })
+
+  app.post('/api/bairros', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const body = req.body as {
+      nome: string
+      taxaCentavos?: number
+      tempoMin?: number
+      minimoCentavos?: number
+    }
+    return prisma.bairro.create({
+      data: {
+        empresaId: req.empresaId!,
+        nome: body.nome,
+        taxaCentavos: body.taxaCentavos ?? 0,
+        tempoMin: body.tempoMin ?? 40,
+        minimoCentavos: body.minimoCentavos ?? 0,
+      },
+    })
+  })
+
+  app.patch('/api/bairros/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const body = req.body as Partial<{
+      nome: string
+      taxaCentavos: number
+      tempoMin: number
+      minimoCentavos: number
+      ativo: boolean
+    }>
+    const row = await prisma.bairro.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Bairro não encontrado' })
+    return prisma.bairro.update({ where: { id }, data: body })
+  })
+
+  // —— Blocos automação ——
+  app.get('/api/blocos', { preHandler: [requireEmpresa] }, async (req) => {
+    return prisma.blocoAutomacao.findMany({
+      where: { empresaId: req.empresaId! },
+      orderBy: [{ fase: 'asc' }, { ordem: 'asc' }],
+    })
+  })
+
+  app.put('/api/blocos/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const body = req.body as Partial<{ payloadJson: string; ativo: boolean; ordem: number }>
+    const row = await prisma.blocoAutomacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Bloco não encontrado' })
+    const updated = await prisma.blocoAutomacao.update({ where: { id }, data: body })
+    invalidateBlockCache(req.empresaId!)
+    return updated
+  })
+
+  app.post('/api/blocos/:id/anexos', {
+    preHandler: [requireEmpresa],
+    bodyLimit: 16 * 1024 * 1024,
+  }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const body = req.body as { nome?: string; mime?: string; dataBase64?: string }
+    if (!body.nome || !body.mime || !body.dataBase64) {
+      return reply.code(400).send({ error: 'nome, mime e dataBase64 obrigatórios' })
+    }
+    const row = await prisma.blocoAutomacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Bloco não encontrado' })
+    const { parseAnexos, withAnexos, saveAnexoFile } = await import('../bloco-anexos.js')
+    try {
+      const anexo = saveAnexoFile(req.empresaId!, id, body.nome, body.mime, body.dataBase64)
+      const anexos = [...parseAnexos(row.payloadJson), anexo]
+      const updated = await prisma.blocoAutomacao.update({
+        where: { id },
+        data: { payloadJson: withAnexos(row.payloadJson, anexos) },
+      })
+      invalidateBlockCache(req.empresaId!)
+      return { ok: true, anexo, bloco: updated }
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'Falha no anexo' })
+    }
+  })
+
+  app.delete('/api/blocos/:id/anexos/:anexoId', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id, anexoId } = req.params as { id: string; anexoId: string }
+    const row = await prisma.blocoAutomacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Bloco não encontrado' })
+    const { parseAnexos, withAnexos, deleteAnexoFile } = await import('../bloco-anexos.js')
+    const anexos = parseAnexos(row.payloadJson)
+    const alvo = anexos.find((a) => a.id === anexoId)
+    if (!alvo) return reply.code(404).send({ error: 'Anexo não encontrado' })
+    deleteAnexoFile(req.empresaId!, id, alvo.file)
+    const next = anexos.filter((a) => a.id !== anexoId)
+    const updated = await prisma.blocoAutomacao.update({
+      where: { id },
+      data: { payloadJson: withAnexos(row.payloadJson, next) },
+    })
+    invalidateBlockCache(req.empresaId!)
+    return { ok: true, bloco: updated }
+  })
+
+  app.get('/api/blocos/:id/anexos/:anexoId/file', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id, anexoId } = req.params as { id: string; anexoId: string }
+    const row = await prisma.blocoAutomacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Bloco não encontrado' })
+    const { parseAnexos, readAnexoFile } = await import('../bloco-anexos.js')
+    const anexo = parseAnexos(row.payloadJson).find((a) => a.id === anexoId)
+    if (!anexo) return reply.code(404).send({ error: 'Anexo não encontrado' })
+    const buf = readAnexoFile(req.empresaId!, id, anexo.file)
+    if (!buf) return reply.code(404).send({ error: 'Arquivo ausente' })
+    return reply.type(anexo.mime).header('Content-Disposition', `inline; filename="${anexo.nome}"`).send(buf)
+  })
+
+  // —— SSE tempo real ——
+  app.get('/api/events', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    reply.hijack()
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    })
+    reply.raw.write(`event: hello\ndata: ${JSON.stringify({ ok: true })}\n\n`)
+    const unsub = subscribeSse(req.empresaId!, reply, req.user?.id)
+    const ping = setInterval(() => {
+      try {
+        reply.raw.write(`event: ping\ndata: {}\n\n`)
+      } catch {
+        clearInterval(ping)
+        unsub()
+      }
+    }, 25000)
+    req.raw.on('close', () => {
+      clearInterval(ping)
+      unsub()
+    })
+  })
+
+  // —— Conversas / atendimento humano ——
+  app.get('/api/conversas', { preHandler: [requireEmpresa] }, async (req) => {
+    const q = req.query as {
+      filtro?: string
+      q?: string
+      tag?: string
+      naoLidas?: string
+      modo?: string
+      tipo?: string
+    }
+    const where: Record<string, unknown> = { empresaId: req.empresaId!, escondidaPainel: false }
+    if (q.filtro === 'humano') where.atendimentoHumano = true
+    if (q.filtro === 'aguardando') where.pendentePainel = true
+    if (q.filtro === 'janela24h' || q.filtro === 'fora') where.alertaJanela24h = true
+    if (q.filtro === 'bot') where.atendimentoHumano = false
+    if (q.naoLidas === '1') where.naoLidas = { gt: 0 }
+    if (q.tag) where.tagsJson = { contains: `"${q.tag}"` }
+
+    // atendente só vê as próprias + fila sem dono
+    if (req.user!.perfil === 'atendente') {
+      where.OR = [{ atendenteId: req.user!.id }, { atendenteId: null }, { pendentePainel: true }]
+    }
+
+    let list = await prisma.conversas.findMany({
+      where,
+      include: { cliente: true, atendente: { select: { id: true, nome: true } } },
+      orderBy: [
+        { naoLidas: 'desc' },
+        { pendentePainel: 'desc' },
+        { atendimentoHumano: 'desc' },
+        { ultimaPreviewAt: 'desc' },
+        { updatedAt: 'desc' },
+      ],
+      take: 120,
+    })
+
+    const search = (q.q || '').trim().toLowerCase()
+    if (search) {
+      list = list.filter((c) => {
+        const blob = [
+          c.cliente.nome,
+          c.telefone,
+          c.cliente.waLid,
+          c.cliente.empresaNome,
+          c.ultimaPreview,
+          c.tagsJson,
+        ]
+          .filter(Boolean)
+          .join(' ')
+          .toLowerCase()
+        return blob.includes(search)
+      })
+    }
+    if (q.tipo) {
+      list = list.filter((c) => (c.cliente.tipoContato || 'humano') === q.tipo)
+    }
+
+    return list.map((c) => {
+      const row = enrichConversa(c)
+      row.prioridade = c.atendimentoHumano || c.pendentePainel || c.alertaJanela24h || c.naoLidas > 0
+      return row
+    })
+  })
+
+  app.get('/api/conversas/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      include: { cliente: true, atendente: { select: { id: true, nome: true } } },
+    })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    if (
+      req.user!.perfil === 'atendente' &&
+      conv.atendenteId &&
+      conv.atendenteId !== req.user!.id
+    ) {
+      return reply.code(403).send({ error: 'Conversa de outro atendente' })
+    }
+    const tels = messageTelefoneFilter(conv.telefone, conv.cliente.waLid)
+    const mensagens = await prisma.mensagem.findMany({
+      where: { empresaId: req.empresaId!, telefone: { in: tels } },
+      orderBy: { createdAt: 'asc' },
+      take: 300,
+    })
+    const notas = await prisma.notaInterna.findMany({
+      where: { conversaId: id },
+      include: { autor: { select: { id: true, nome: true } } },
+      orderBy: { createdAt: 'asc' },
+      take: 100,
+    })
+    // marcar lidas ao abrir
+    if (conv.naoLidas > 0) {
+      await prisma.conversas.update({ where: { id }, data: { naoLidas: 0 } })
+    }
+    return {
+      conversa: enrichConversa({ ...conv, naoLidas: 0 }),
+      mensagens,
+      notas: notas.map((n) => ({
+        id: n.id,
+        texto: n.texto,
+        createdAt: n.createdAt,
+        autorNome: n.autor.nome,
+        autorId: n.autorId,
+      })),
+    }
+  })
+
+  app.post('/api/contatos', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const body = req.body as {
+      nome?: string
+      empresaNome?: string
+      tipoContato?: string
+      telefone?: string
+    }
+    const telefone = (body.telefone ?? '').replace(/\D/g, '')
+    const nome = (body.nome ?? '').trim()
+    if (!telefone || telefone.length < 10) {
+      return reply.code(400).send({ error: 'Informe um número de celular válido' })
+    }
+    if (!nome) return reply.code(400).send({ error: 'Nome obrigatório' })
+    if (isLikelyLid(telefone)) {
+      return reply.code(400).send({ error: 'Use o número do celular com DDI (ex.: 5562…)' })
+    }
+    const tipos = new Set(['humano', 'robo', 'lead', 'outro'])
+    const tipoContato = body.tipoContato && tipos.has(body.tipoContato) ? body.tipoContato : 'humano'
+    const empresaNome = (body.empresaNome ?? '').trim() || null
+
+    let cliente = await prisma.cliente.findUnique({
+      where: { empresaId_telefone: { empresaId: req.empresaId!, telefone } },
+    })
+    if (cliente) {
+      cliente = await prisma.cliente.update({
+        where: { id: cliente.id },
+        data: { nome, empresaNome, tipoContato, salvo: true },
+      })
+    } else {
+      cliente = await prisma.cliente.create({
+        data: {
+          empresaId: req.empresaId!,
+          telefone,
+          nome,
+          empresaNome,
+          tipoContato,
+          salvo: true,
+        },
+      })
+    }
+
+    let conv = await prisma.conversas.findUnique({
+      where: { empresaId_telefone: { empresaId: req.empresaId!, telefone } },
+    })
+    if (!conv) {
+      conv = await prisma.conversas.create({
+        data: {
+          empresaId: req.empresaId!,
+          clienteId: cliente.id,
+          telefone,
+          estado: 'humano',
+          atendimentoHumano: true,
+          pendentePainel: false,
+          escondidaPainel: false,
+        },
+      })
+    } else {
+      conv = await prisma.conversas.update({
+        where: { id: conv.id },
+        data: { escondidaPainel: false, atendimentoHumano: true, estado: 'humano' },
+      })
+    }
+
+    const full = await prisma.conversas.findFirst({
+      where: { id: conv.id },
+      include: { cliente: true },
+    })
+    return { ok: true, cliente, conversa: full ? enrichConversa(full) : null }
+  })
+
+  app.post('/api/conversas/:id/contato', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = req.body as {
+      nome?: string
+      empresaNome?: string
+      tipoContato?: string
+      telefone?: string
+    }
+    const conv = await prisma.conversas.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      include: { cliente: true },
+    })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+
+    const tipos = new Set(['humano', 'robo', 'lead', 'outro'])
+    const tipoContato = body.tipoContato && tipos.has(body.tipoContato) ? body.tipoContato : conv.cliente.tipoContato
+    const nome = (body.nome ?? conv.cliente.nome ?? '').trim() || null
+    const empresaNome = (body.empresaNome ?? conv.cliente.empresaNome ?? '').trim() || null
+    let telefoneCanon = conv.telefone
+
+    const telInformado = (body.telefone ?? '').replace(/\D/g, '')
+    if (telInformado && telInformado !== conv.telefone) {
+      if (isLikelyLid(conv.telefone) && !isLikelyLid(telInformado)) {
+        telefoneCanon = await mergePeerIdentity(req.empresaId!, conv.telefone, telInformado)
+      } else if (!isLikelyLid(telInformado)) {
+        // só permite trocar telefone se for PN válido e conversa ainda LID
+        return reply.code(400).send({ error: 'Número só pode ser informado enquanto o contato for LID' })
+      }
+    }
+
+    const cliente = await prisma.cliente.findFirst({
+      where: { empresaId: req.empresaId!, telefone: telefoneCanon },
+    })
+    if (!cliente) return reply.code(404).send({ error: 'Cliente não encontrado após merge' })
+
+    const updated = await prisma.cliente.update({
+      where: { id: cliente.id },
+      data: {
+        nome,
+        empresaNome,
+        tipoContato,
+        salvo: true,
+        waLid: cliente.waLid ?? (isLikelyLid(conv.telefone) ? conv.telefone : cliente.waLid),
+      },
+    })
+
+    const convAtual = await prisma.conversas.findFirst({
+      where: { empresaId: req.empresaId!, telefone: telefoneCanon },
+      include: { cliente: true },
+    })
+    return { ok: true, cliente: updated, conversa: convAtual ? enrichConversa(convAtual) : null }
+  })
+
+  app.post('/api/conversas/:id/encerrar', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const updated = await encerrarConversa(req.empresaId!, id)
+    if (!updated) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    return { ok: true, conversa: updated }
+  })
+
+  app.post('/api/conversas/encerrar-lote', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const body = req.body as { ids?: string[] }
+    const ids = Array.isArray(body.ids) ? body.ids.filter(Boolean) : []
+    if (!ids.length) return reply.code(400).send({ error: 'ids obrigatório' })
+    let ok = 0
+    for (const id of ids.slice(0, 50)) {
+      // ponytail: lote sem aviso WA por chat (spam); só esconde + devolve bot
+      const r = await encerrarConversa(req.empresaId!, id, false)
+      if (r) ok += 1
+    }
+    return { ok: true, encerradas: ok }
+  })
+
+  app.post('/api/conversas/:id/bloquear', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      include: { cliente: true },
+    })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    try {
+      await setWaBlock(req.empresaId!, conv.telefone, true)
+    } catch (e) {
+      req.log.warn(e, 'bloqueio WA (seguindo no banco)')
+    }
+    const cliente = await prisma.cliente.update({
+      where: { id: conv.clienteId },
+      data: { bloqueado: true },
+    })
+    return { ok: true, bloqueado: true, cliente }
+  })
+
+  app.post('/api/conversas/:id/desbloquear', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      include: { cliente: true },
+    })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    try {
+      await setWaBlock(req.empresaId!, conv.telefone, false)
+    } catch (e) {
+      req.log.warn(e, 'desbloqueio WA (seguindo no banco)')
+    }
+    const cliente = await prisma.cliente.update({
+      where: { id: conv.clienteId },
+      data: { bloqueado: false },
+    })
+    return { ok: true, bloqueado: false, cliente }
+  })
+
+  app.post('/api/conversas/:id/assumir', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    const updated = await prisma.conversas.update({
+      where: { id },
+      data: {
+        atendimentoHumano: true,
+        estado: 'humano',
+        pendentePainel: true,
+        atendenteId: req.user!.id,
+      },
+    })
+    await audit(req.empresaId!, req.user!.id, 'assumir', id)
+    publishEmpresa(req.empresaId!, 'inbox', { conversaId: id, atendenteId: req.user!.id })
+    const conta = await prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } })
+    if (conta) {
+      const tenant = await tenantByPhoneNumberId(conta.phoneNumberId)
+      if (tenant) {
+        try {
+          await sendFromPanel(tenant, conv.telefone, 'Um atendente assumiu sua conversa.')
+        } catch (e) {
+          req.log.error(e, 'aviso assumir')
+        }
+      }
+    }
+    return updated
+  })
+
+  app.post('/api/conversas/:id/transferir', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = req.body as { atendenteId?: string | null }
+    const conv = await prisma.conversas.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    let atendenteId = body.atendenteId ?? null
+    if (atendenteId) {
+      const u = await prisma.usuarioPainel.findFirst({
+        where: { id: atendenteId, empresaId: req.empresaId! },
+      })
+      if (!u) return reply.code(404).send({ error: 'Atendente não encontrado' })
+    }
+    const updated = await prisma.conversas.update({
+      where: { id },
+      data: {
+        atendenteId,
+        atendimentoHumano: true,
+        estado: 'humano',
+        pendentePainel: true,
+      },
+      include: { atendente: { select: { id: true, nome: true } }, cliente: true },
+    })
+    await audit(req.empresaId!, req.user!.id, 'transferir', `${id}→${atendenteId || 'fila'}`)
+    publishEmpresa(req.empresaId!, 'inbox', { conversaId: id, atendenteId })
+    return enrichConversa(updated)
+  })
+
+  app.post('/api/conversas/:id/devolver', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    const updated = await prisma.conversas.update({
+      where: { id },
+      data: {
+        atendimentoHumano: false,
+        estado: 'menu',
+        pendentePainel: false,
+        atendenteId: null,
+        contextoJson: JSON.stringify(emptyOrderCtx()),
+      },
+    })
+    await audit(req.empresaId!, req.user!.id, 'devolver', id)
+    const conta = await prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } })
+    if (conta) {
+      const tenant = await tenantByPhoneNumberId(conta.phoneNumberId)
+      if (tenant) {
+        try {
+          await sendFromPanel(
+            tenant,
+            conv.telefone,
+            'Atendimento encerrado. O assistente automático voltou. Digite *menu*.',
+          )
+        } catch (e) {
+          req.log.error(e, 'aviso devolver')
+        }
+      }
+    }
+    return updated
+  })
+
+  app.put('/api/conversas/:id/tags', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = req.body as { tags?: string[] }
+    const conv = await prisma.conversas.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    const tags = (body.tags || [])
+      .map((t) => String(t).trim().toLowerCase().replace(/\s+/g, '_'))
+      .filter(Boolean)
+      .slice(0, 12)
+    const updated = await prisma.conversas.update({
+      where: { id },
+      data: { tagsJson: JSON.stringify(tags) },
+      include: { cliente: true, atendente: { select: { id: true, nome: true } } },
+    })
+    return enrichConversa(updated)
+  })
+
+  app.get('/api/conversas/:id/notas', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    return prisma.notaInterna.findMany({
+      where: { conversaId: id },
+      include: { autor: { select: { id: true, nome: true } } },
+      orderBy: { createdAt: 'asc' },
+    })
+  })
+
+  app.post('/api/conversas/:id/notas', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = req.body as { texto?: string }
+    const texto = (body.texto || '').trim()
+    if (!texto) return reply.code(400).send({ error: 'texto obrigatório' })
+    const conv = await prisma.conversas.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    const nota = await prisma.notaInterna.create({
+      data: {
+        empresaId: req.empresaId!,
+        conversaId: id,
+        autorId: req.user!.id,
+        texto: texto.slice(0, 2000),
+      },
+      include: { autor: { select: { id: true, nome: true } } },
+    })
+    await audit(req.empresaId!, req.user!.id, 'nota', id)
+    return nota
+  })
+
+  app.post('/api/conversas/:id/responder', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = req.body as { texto?: string; atalhoId?: string }
+    const conv = await prisma.conversas.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+
+    let texto = (body.texto ?? '').trim()
+    if (body.atalhoId) {
+      const atalho = await prisma.atalho.findFirst({
+        where: {
+          id: body.atalhoId,
+          empresaId: req.empresaId!,
+          OR: [{ usuarioId: null }, { usuarioId: req.user!.id }],
+        },
+      })
+      if (!atalho) return reply.code(404).send({ error: 'Atalho não encontrado' })
+      texto = atalho.corpo
+    }
+    if (!texto) return reply.code(400).send({ error: 'Texto vazio' })
+
+    if (!conv.atendimentoHumano || !conv.atendenteId) {
+      await prisma.conversas.update({
+        where: { id },
+        data: {
+          atendimentoHumano: true,
+          estado: 'humano',
+          atendenteId: conv.atendenteId || req.user!.id,
+        },
+      })
+    }
+
+    const conta = await prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } })
+    if (!conta) return reply.code(400).send({ error: 'WhatsApp não configurado' })
+    const tenant = await tenantByPhoneNumberId(conta.phoneNumberId)
+    if (!tenant) return reply.code(400).send({ error: 'Conta WhatsApp inválida' })
+
+    try {
+      const result = await sendFromPanel(tenant, conv.telefone, texto)
+      if (!result.blocked24h) {
+        await prisma.conversas.update({
+          where: { id },
+          data: { pendentePainel: false },
+        })
+      }
+      return {
+        ok: true,
+        blocked24h: Boolean(result.blocked24h),
+        message:
+          result.blocked24h
+            ? 'Janela de 24h fechada. Mensagem registrada no painel; use template na Fase 2.'
+            : 'Enviado',
+      }
+    } catch (e) {
+      req.log.error(e, 'responder conversa')
+      return reply.code(502).send({
+        error: e instanceof Error ? e.message : 'Falha ao enviar no WhatsApp',
+      })
+    }
+  })
+
+  app.post(
+    '/api/conversas/:id/midia',
+    { preHandler: [requireEmpresa], bodyLimit: 12 * 1024 * 1024 },
+    async (req, reply) => {
+      const { id } = req.params as { id: string }
+      const body = req.body as {
+        nome?: string
+        mime?: string
+        dataBase64?: string
+        caption?: string
+      }
+      if (!body.nome || !body.mime || !body.dataBase64) {
+        return reply.code(400).send({ error: 'nome, mime e dataBase64 obrigatórios' })
+      }
+      const conv = await prisma.conversas.findFirst({ where: { id, empresaId: req.empresaId! } })
+      if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+      const raw = body.dataBase64.includes(',') ? body.dataBase64.split(',')[1]! : body.dataBase64
+      const buffer = Buffer.from(raw, 'base64')
+      if (buffer.length > 10 * 1024 * 1024) {
+        return reply.code(400).send({ error: 'Arquivo máximo 10MB' })
+      }
+      const mime = body.mime
+      const tipo = mime.startsWith('image/')
+        ? 'image'
+        : mime.startsWith('audio/')
+          ? 'audio'
+          : mime.startsWith('video/')
+            ? 'video'
+            : 'document'
+      try {
+        const { sendBaileysMedia } = await import('../baileys/manager.js')
+        await sendBaileysMedia(req.empresaId!, conv.telefone, {
+          tipo,
+          buffer,
+          mime,
+          nome: body.nome,
+          caption: body.caption,
+        })
+        await prisma.conversas.update({
+          where: { id },
+          data: {
+            atendimentoHumano: true,
+            atendenteId: conv.atendenteId || req.user!.id,
+            pendentePainel: false,
+          },
+        })
+        return { ok: true, tipo }
+      } catch (e) {
+        return reply.code(502).send({
+          error: e instanceof Error ? e.message : 'Falha ao enviar mídia',
+        })
+      }
+    },
+  )
+
+  // —— Atendentes / presença ——
+  app.get('/api/atendentes', { preHandler: [requireEmpresa] }, async (req) => {
+    const since = new Date(Date.now() - 2 * 60 * 1000)
+    return prisma.usuarioPainel.findMany({
+      where: {
+        empresaId: req.empresaId!,
+        perfil: { in: ['dono', 'atendente', 'super_admin'] },
+      },
+      select: { id: true, nome: true, perfil: true, onlineAt: true, email: true },
+      orderBy: { nome: 'asc' },
+    }).then((rows) =>
+      rows.map((u) => ({
+        ...u,
+        online: Boolean(u.onlineAt && u.onlineAt >= since),
+      })),
+    )
+  })
+
+  app.post('/api/presence/ping', { preHandler: [requireEmpresa] }, async (req) => {
+    await prisma.usuarioPainel.update({
+      where: { id: req.user!.id },
+      data: { onlineAt: new Date() },
+    })
+    return { ok: true }
+  })
+
+  // —— Dashboard operacional ——
+  app.get('/api/dashboard', { preHandler: [requireEmpresa] }, async (req) => {
+    const empresaId = req.empresaId!
+    const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000)
+    const [
+      abertas,
+      pendentes,
+      naoLidas,
+      foraHora,
+      msgsIn,
+      msgsOut,
+      pedidos,
+      porAtendente,
+      wa,
+    ] = await Promise.all([
+      prisma.conversas.count({
+        where: { empresaId, escondidaPainel: false, atendimentoHumano: true },
+      }),
+      prisma.conversas.count({
+        where: { empresaId, escondidaPainel: false, pendentePainel: true },
+      }),
+      prisma.conversas.aggregate({
+        where: { empresaId, escondidaPainel: false },
+        _sum: { naoLidas: true },
+      }),
+      prisma.conversas.count({
+        where: { empresaId, escondidaPainel: false, alertaJanela24h: true },
+      }),
+      prisma.mensagem.count({
+        where: { empresaId, direcao: 'in', createdAt: { gte: since24h } },
+      }),
+      prisma.mensagem.count({
+        where: { empresaId, direcao: 'out', createdAt: { gte: since24h } },
+      }),
+      prisma.pedido.count({ where: { empresaId, createdAt: { gte: since24h } } }),
+      prisma.conversas.groupBy({
+        by: ['atendenteId'],
+        where: { empresaId, atendimentoHumano: true, escondidaPainel: false },
+        _count: { _all: true },
+      }),
+      prisma.whatsappConta.findUnique({ where: { empresaId } }),
+    ])
+
+    const atendenteIds = porAtendente.map((p) => p.atendenteId).filter(Boolean) as string[]
+    const users = atendenteIds.length
+      ? await prisma.usuarioPainel.findMany({
+          where: { id: { in: atendenteIds } },
+          select: { id: true, nome: true },
+        })
+      : []
+    const nomeById = Object.fromEntries(users.map((u) => [u.id, u.nome]))
+
+    // TMA aproximado: média (updatedAt - createdAt) das conversas humanas recentes
+    const sample = await prisma.conversas.findMany({
+      where: {
+        empresaId,
+        atendimentoHumano: true,
+        updatedAt: { gte: since24h },
+      },
+      select: { createdAt: true, updatedAt: true },
+      take: 80,
+    })
+    const tmaMin =
+      sample.length === 0
+        ? 0
+        : Math.round(
+            sample.reduce((acc, c) => acc + (c.updatedAt.getTime() - c.createdAt.getTime()), 0) /
+              sample.length /
+              60000,
+          )
+
+    const { getLinkStatus } = await import('../baileys/manager.js')
+    const link = getLinkStatus(empresaId)
+
+    return {
+      abertas,
+      pendentes,
+      naoLidas: naoLidas._sum.naoLidas ?? 0,
+      foraHora,
+      msgsIn24h: msgsIn,
+      msgsOut24h: msgsOut,
+      pedidos24h: pedidos,
+      tmaMinutos: tmaMin,
+      abandono: pendentes, // proxy: fila sem resposta
+      porAtendente: porAtendente.map((p) => ({
+        atendenteId: p.atendenteId,
+        nome: p.atendenteId ? nomeById[p.atendenteId] || '—' : 'Fila',
+        conversas: p._count._all,
+      })),
+      whatsapp: {
+        status: link.status,
+        phoneE164: link.phoneE164,
+        msgsMes: wa?.msgsEnviadasMes ?? 0,
+      },
+    }
+  })
+
+  // —— Campanhas / broadcast ——
+  app.get('/api/campanhas', { preHandler: [requireEmpresa] }, async (req) => {
+    return prisma.campanha.findMany({
+      where: { empresaId: req.empresaId! },
+      orderBy: { createdAt: 'desc' },
+      take: 40,
+    })
+  })
+
+  app.post('/api/campanhas', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const body = req.body as { titulo?: string; corpo?: string; filtroJson?: string }
+    if (!body.titulo || !body.corpo) return reply.code(400).send({ error: 'titulo e corpo' })
+    return prisma.campanha.create({
+      data: {
+        empresaId: req.empresaId!,
+        titulo: body.titulo,
+        corpo: body.corpo,
+        filtroJson: body.filtroJson || '{}',
+      },
+    })
+  })
+
+  app.post('/api/campanhas/:id/enviar', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const camp = await prisma.campanha.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!camp) return reply.code(404).send({ error: 'Campanha não encontrada' })
+    const conta = await prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } })
+    if (!conta) return reply.code(400).send({ error: 'WhatsApp não configurado' })
+    const tenant = await tenantByPhoneNumberId(conta.phoneNumberId)
+    if (!tenant) return reply.code(400).send({ error: 'Conta inválida' })
+
+    await prisma.campanha.update({ where: { id }, data: { status: 'enviando' } })
+    const clientes = await prisma.cliente.findMany({
+      where: { empresaId: req.empresaId!, bloqueado: false, aceitaPromo: true },
+      take: 80,
+    })
+    let enviados = 0
+    let falhas = 0
+    for (const c of clientes) {
+      try {
+        await sendFromPanel(tenant, c.telefone, camp.corpo)
+        enviados += 1
+      } catch {
+        falhas += 1
+      }
+    }
+    const updated = await prisma.campanha.update({
+      where: { id },
+      data: { status: 'concluida', enviados, falhas },
+    })
+    await audit(req.empresaId!, req.user!.id, 'campanha', `${id} e=${enviados} f=${falhas}`)
+    return updated
+  })
+
+  // —— Atalhos ——
+  app.get('/api/atalhos', { preHandler: [requireEmpresa] }, async (req) => {
+    return prisma.atalho.findMany({
+      where: {
+        empresaId: req.empresaId!,
+        OR: [{ usuarioId: null }, { usuarioId: req.user!.id }],
+      },
+      orderBy: [{ pasta: 'asc' }, { fase: 'asc' }, { titulo: 'asc' }],
+    })
+  })
+
+  app.post('/api/atalhos', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const body = req.body as {
+      fase: string
+      titulo: string
+      corpo: string
+      tecla?: string
+      pasta?: string
+      pessoal?: boolean
+    }
+    if (!body.fase || !body.titulo || !body.corpo) {
+      return reply.code(400).send({ error: 'fase, titulo e corpo obrigatórios' })
+    }
+    return prisma.atalho.create({
+      data: {
+        empresaId: req.empresaId!,
+        usuarioId: body.pessoal ? req.user!.id : null,
+        fase: body.fase,
+        pasta: body.pasta || 'geral',
+        titulo: body.titulo,
+        corpo: body.corpo,
+        tecla: body.tecla || null,
+        tipo: 'text',
+      },
+    })
+  })
+
+  app.delete('/api/atalhos/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const row = await prisma.atalho.findFirst({
+      where: {
+        id,
+        empresaId: req.empresaId!,
+        OR: [{ usuarioId: null }, { usuarioId: req.user!.id }],
+      },
+    })
+    if (!row) return reply.code(404).send({ error: 'Atalho não encontrado' })
+    if (row.usuarioId === null && req.user!.perfil === 'atendente') {
+      return reply.code(403).send({ error: 'Sem permissão para apagar atalho da empresa' })
+    }
+    await prisma.atalho.delete({ where: { id } })
+    return { ok: true }
+  })
+
+  // seed helper: criar usuário dono (só super_admin)
+  app.post('/api/usuarios', { preHandler: [requireAuth] }, async (req, reply) => {
+    if (req.user!.perfil !== 'super_admin' && req.user!.perfil !== 'dono') {
+      return reply.code(403).send({ error: 'Sem permissão' })
+    }
+    const body = req.body as {
+      email: string
+      senha: string
+      nome: string
+      perfil: string
+      empresaId?: string
+    }
+    if (!body.senha || body.senha.length < 8) {
+      return reply.code(400).send({ error: 'Senha deve ter pelo menos 8 caracteres' })
+    }
+    const empresaId =
+      req.user!.perfil === 'super_admin' ? body.empresaId ?? req.empresaId : req.user!.empresaId
+    if (!empresaId && body.perfil !== 'super_admin') {
+      return reply.code(400).send({ error: 'empresaId obrigatório' })
+    }
+    return prisma.usuarioPainel.create({
+      data: {
+        email: body.email.toLowerCase(),
+        senhaHash: hashPassword(body.senha),
+        nome: body.nome,
+        perfil: body.perfil,
+        empresaId: body.perfil === 'super_admin' ? null : empresaId!,
+      },
+      select: { id: true, email: true, nome: true, perfil: true, empresaId: true },
+    })
+  })
+}

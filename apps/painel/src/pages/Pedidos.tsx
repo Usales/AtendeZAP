@@ -1,0 +1,208 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import { api } from '../api'
+
+type Pedido = {
+  id: string
+  numero: number
+  status: string
+  tipo: string
+  pagamento: string | null
+  totalCentavos: number
+  enderecoTexto: string | null
+  observacoes: string | null
+  createdAt: string
+  cliente: { nome: string | null; telefone: string }
+  itens: { nome: string; tamanho: string | null; quantidade: number; precoUnitCentavos: number }[]
+}
+
+const COLS: { key: string; title: string }[] = [
+  { key: 'novo', title: 'Novo' },
+  { key: 'preparo', title: 'Em preparo' },
+  { key: 'saiu', title: 'Saiu / Pronto' },
+  { key: 'entregue', title: 'Entregue' },
+  { key: 'cancelado', title: 'Cancelado' },
+]
+
+function brl(c: number) {
+  return (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
+}
+
+function playBeep() {
+  try {
+    const ctx = new AudioContext()
+    const o = ctx.createOscillator()
+    const g = ctx.createGain()
+    o.connect(g)
+    g.connect(ctx.destination)
+    o.frequency.value = 880
+    g.gain.value = 0.05
+    o.start()
+    setTimeout(() => {
+      o.stop()
+      ctx.close()
+    }, 180)
+  } catch {
+    /* ignore */
+  }
+}
+
+export function PedidosPage() {
+  const [pedidos, setPedidos] = useState<Pedido[]>([])
+  const [erro, setErro] = useState('')
+  const [printId, setPrintId] = useState<string | null>(null)
+  const known = useRef<Set<string>>(new Set())
+  const primed = useRef(false)
+
+  async function load(silent = false) {
+    try {
+      const list = await api<Pedido[]>('/api/pedidos')
+      if (primed.current) {
+        for (const p of list) {
+          if (p.status === 'novo' && !known.current.has(p.id)) playBeep()
+        }
+      }
+      known.current = new Set(list.map((p) => p.id))
+      primed.current = true
+      setPedidos(list)
+      setErro('')
+    } catch (e) {
+      if (!silent) setErro(e instanceof Error ? e.message : 'Erro')
+    }
+  }
+
+  useEffect(() => {
+    load()
+    const t = setInterval(() => load(true), 5000)
+    return () => clearInterval(t)
+  }, [])
+
+  async function setStatus(id: string, status: string) {
+    await api(`/api/pedidos/${id}/status`, {
+      method: 'PATCH',
+      body: JSON.stringify({ status }),
+    })
+    await load(true)
+  }
+
+  const byStatus = useMemo(() => {
+    const map: Record<string, Pedido[]> = {}
+    for (const c of COLS) map[c.key] = []
+    for (const p of pedidos) {
+      const key = p.status === 'pronto' ? 'saiu' : p.status
+      if (!map[key]) map[key] = []
+      map[key].push(p)
+    }
+    return map
+  }, [pedidos])
+
+  const printing = pedidos.find((p) => p.id === printId)
+
+  return (
+    <div>
+      <div className="topbar no-print">
+        <div>
+          <h2 style={{ margin: 0 }}>Pedidos</h2>
+          <p className="muted">Atualiza a cada 5s. Som em pedido novo.</p>
+        </div>
+        <button className="btn secondary" type="button" onClick={() => load()}>
+          Atualizar
+        </button>
+      </div>
+      {erro && <p className="error no-print">{erro}</p>}
+
+      <div className="kanban no-print">
+        {COLS.map((col) => (
+          <div className="col" key={col.key}>
+            <h3>
+              {col.title} <span className="badge">{byStatus[col.key]?.length ?? 0}</span>
+            </h3>
+            {(byStatus[col.key] ?? []).map((p) => (
+              <div className="ticket" key={p.id}>
+                <strong>
+                  #{p.numero} — {brl(p.totalCentavos)}
+                </strong>
+                <div className="muted">
+                  {p.cliente.nome || p.cliente.telefone} · {p.tipo}
+                </div>
+                <div className="muted">{p.itens.map((i) => `${i.quantidade}x ${i.nome}`).join(', ')}</div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  {col.key === 'novo' && (
+                    <button className="btn" type="button" onClick={() => setStatus(p.id, 'preparo')}>
+                      Preparar
+                    </button>
+                  )}
+                  {col.key === 'preparo' && (
+                    <>
+                      <button className="btn" type="button" onClick={() => setStatus(p.id, p.tipo === 'entrega' ? 'saiu' : 'pronto')}>
+                        {p.tipo === 'entrega' ? 'Saiu' : 'Pronto'}
+                      </button>
+                    </>
+                  )}
+                  {(col.key === 'saiu' || p.status === 'pronto') && (
+                    <button className="btn" type="button" onClick={() => setStatus(p.id, 'entregue')}>
+                      Entregue
+                    </button>
+                  )}
+                  {p.status !== 'cancelado' && p.status !== 'entregue' && (
+                    <button className="btn danger" type="button" onClick={() => setStatus(p.id, 'cancelado')}>
+                      Cancelar
+                    </button>
+                  )}
+                  <button className="btn secondary" type="button" onClick={() => setPrintId(p.id)}>
+                    Imprimir
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        ))}
+      </div>
+
+      {printing && (
+        <div className="comanda card">
+          <h3>Comanda #{printing.numero}</h3>
+          <p>
+            {new Date(printing.createdAt).toLocaleString('pt-BR')}
+            <br />
+            {printing.cliente.nome || 'Cliente'} — {printing.cliente.telefone}
+            <br />
+            {printing.tipo.toUpperCase()}
+            {printing.enderecoTexto ? ` — ${printing.enderecoTexto}` : ''}
+          </p>
+          <ul>
+            {printing.itens.map((i, idx) => (
+              <li key={idx}>
+                {i.quantidade}x {i.nome} {i.tamanho} — {brl(i.precoUnitCentavos * i.quantidade)}
+              </li>
+            ))}
+          </ul>
+          <p>
+            <strong>Total {brl(printing.totalCentavos)}</strong>
+            <br />
+            Pagamento: {printing.pagamento || '-'}
+            {printing.observacoes ? (
+              <>
+                <br />
+                Obs: {printing.observacoes}
+              </>
+            ) : null}
+          </p>
+          <div className="row no-print">
+            <button
+              className="btn"
+              type="button"
+              onClick={() => {
+                window.print()
+              }}
+            >
+              Imprimir 80 mm
+            </button>
+            <button className="btn secondary" type="button" onClick={() => setPrintId(null)}>
+              Fechar
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

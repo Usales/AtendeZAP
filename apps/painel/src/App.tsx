@@ -1,0 +1,333 @@
+import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
+import { getEmpresaId, getUser, isLoggedIn, logout, setEmpresaId, api, openEvents } from './api'
+import { useEffect, useState, type ReactNode } from 'react'
+import { LoginPage } from './pages/Login'
+import { PedidosPage } from './pages/Pedidos'
+import { WhatsAppPage } from './pages/WhatsApp'
+import { ConfigPage } from './pages/Config'
+import { CardapioPage } from './pages/Cardapio'
+import { AutomacaoPage } from './pages/Automacao'
+import { EmpresasPage } from './pages/Empresas'
+import { ClientesPage } from './pages/Clientes'
+import { ConversasPage } from './pages/Conversas'
+import { DashboardPage } from './pages/Dashboard'
+import { CampanhasPage } from './pages/Campanhas'
+
+type Counts = { andamento: number; foraHora: number }
+type WaBrief = { status: string }
+
+const RAIL_PIN_KEY = 'az_rail_pin'
+
+function Icon({ d, size = 20 }: { d: string; size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+      <path fill="currentColor" d={d} />
+    </svg>
+  )
+}
+
+const I = {
+  inbox:
+    'M20 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V6c0-1.1-.9-2-2-2zm0 4-8 5-8-5V6l8 5 8-5v2z',
+  chart:
+    'M3.5 18.5h2v-6h-2v6zm5 0h2V7h-2v11.5zm5 0h2v-9h-2v9zm5 0h2V4h-2v14.5z',
+  megaphone:
+    'M18 11V6.5L9.5 9H4v6h5.5L18 17.5V13a2 2 0 0 0 0-2zm-2 .9v.2l-6 1.7V9.2l6 1.7zM20 4h-1v16h1V4z',
+  orders:
+    'M19 3H5c-1.1 0-2 .9-2 2v14l4-2 4 2 4-2 4 2V5c0-1.1-.9-2-2-2zm-2 12H7v-2h10v2zm0-4H7V9h10v2z',
+  wa: 'M12 2C6.5 2 2 6.5 2 12c0 1.9.5 3.6 1.4 5.1L2 22l5.1-1.3A9.9 9.9 0 0 0 12 22c5.5 0 10-4.5 10-10S17.5 2 12 2zm5.1 14.3c-.2.6-1.2 1.1-1.9 1.2-.5.1-1.1.2-3.6-.8-3.1-1.2-5.1-4.3-5.3-4.5-.2-.2-1.5-2-1.5-3.8s.9-2.7 1.3-3.1c.3-.3.7-.5 1-.5h.7c.2 0 .5 0 .7.6l1 2.4c.1.2 0 .5-.1.7l-.4.6c-.2.2-.4.4-.2.8.2.4.9 1.5 2 2.4 1.3 1.1 2.4 1.5 2.8 1.7.4.2.6.1.8-.1l.7-.8c.2-.2.4-.2.7-.1l2.1 1c.3.1.5.2.6.4.1.3.1 1.1-.2 1.7z',
+  store:
+    'M20 4H4v2l8 5 8-5V4zM4 8.5V20h16V8.5l-8 5-8-5z',
+  menu:
+    'M3 6h18v2H3V6zm0 5h18v2H3v-2zm0 5h18v2H3v-2z',
+  gear: 'M19.1 12.9a7.5 7.5 0 0 0 .1-1.8l2-1.5-2-3.4-2.4.9a7.4 7.4 0 0 0-1.5-.9L14.8 2h-4l-.5 2.6c-.5.2-1 .5-1.5.9l-2.4-.9-2 3.4 2 1.5a7.5 7.5 0 0 0 0 1.8l-2 1.5 2 3.4 2.4-.9c.5.4 1 .7 1.5.9l.5 2.6h4l.5-2.6c.5-.2 1-.5 1.5-.9l2.4.9 2-3.4-2-1.5zM12 15.5A3.5 3.5 0 1 1 12 8a3.5 3.5 0 0 1 0 7.5z',
+  building:
+    'M12 7V3H2v18h20V7H12zM6 19H4v-2h2v2zm0-4H4v-2h2v2zm0-4H4V9h2v2zm0-4H4V5h2v2zm4 12H8v-2h2v2zm0-4H8v-2h2v2zm0-4H8V9h2v2zm0-4H8V5h2v2zm10 12h-8v-2h2v-2h-2v-2h2v-2h-2V9h8v10zm-2-8h-2v2h2v-2zm0 4h-2v2h2v-2z',
+  users:
+    'M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5s-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5C15 14.17 10.33 13 8 13zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z',
+  pin: 'M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z',
+}
+
+function Shell({ children }: { children: ReactNode }) {
+  const user = getUser()
+  const nav = useNavigate()
+  const loc = useLocation()
+  const [empresas, setEmpresas] = useState<{ id: string; nome: string }[]>([])
+  const [empresaId, setEmp] = useState(getEmpresaId() || '')
+  const [counts, setCounts] = useState<Counts>({ andamento: 0, foraHora: 0 })
+  const [waDown, setWaDown] = useState(false)
+  const [railHover, setRailHover] = useState(false)
+  const [railPinned, setRailPinned] = useState(() => localStorage.getItem(RAIL_PIN_KEY) === '1')
+  const [acctOpen, setAcctOpen] = useState(false)
+  const isAppChat = loc.pathname === '/' || loc.pathname.startsWith('/conversas')
+  const railOpen = railPinned || railHover
+
+  useEffect(() => {
+    api<{ id: string; nome: string }[]>('/api/empresas')
+      .then((list) => {
+        setEmpresas(list)
+        if (!getEmpresaId() && list[0]) {
+          setEmpresaId(list[0].id)
+          setEmp(list[0].id)
+        }
+      })
+      .catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    function onEmp(e: Event) {
+      const id = (e as CustomEvent<string>).detail
+      if (id) setEmp(id)
+    }
+    window.addEventListener('az-empresa', onEmp)
+    return () => window.removeEventListener('az-empresa', onEmp)
+  }, [])
+
+  useEffect(() => {
+    async function loadCounts() {
+      try {
+        const [all, fora, wa] = await Promise.all([
+          api<{ atendimentoHumano: boolean; pendentePainel: boolean; naoLidas?: number }[]>('/api/conversas'),
+          api<{ id: string }[]>('/api/conversas?filtro=janela24h'),
+          api<WaBrief>('/api/whatsapp'),
+        ])
+        setCounts({
+          andamento: all.filter((c) => c.atendimentoHumano || c.pendentePainel || (c.naoLidas ?? 0) > 0)
+            .length,
+          foraHora: fora.length,
+        })
+        setWaDown(wa.status === 'close' || wa.status === 'idle')
+      } catch {
+        /* ignore */
+      }
+    }
+    loadCounts()
+    const t = setInterval(loadCounts, 12000)
+    const unsub = openEvents((name, data) => {
+      if (name === 'inbox') loadCounts()
+      if (name === 'wa') {
+        const d = data as { status?: string }
+        setWaDown(d.status === 'close' || d.status === 'idle')
+      }
+    })
+    return () => {
+      clearInterval(t)
+      unsub()
+    }
+  }, [empresaId])
+
+  const iniciais = (user?.nome || 'A')
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || '')
+    .join('')
+
+  const inboxBadge = counts.andamento + counts.foraHora
+
+  function linkClass({ isActive }: { isActive: boolean }) {
+    return `rail-link ${isActive ? 'active' : ''}`
+  }
+
+  function togglePin() {
+    setRailPinned((v) => {
+      const next = !v
+      localStorage.setItem(RAIL_PIN_KEY, next ? '1' : '0')
+      return next
+    })
+  }
+
+  function trocarEmpresa(id: string) {
+    setEmpresaId(id)
+    setEmp(id)
+    setAcctOpen(false)
+  }
+
+  const contaPanel = (
+    <div className="acct-panel">
+      <div className="acct-panel-head">
+        <strong>Conta</strong>
+        <button type="button" className="btn-ghost" onClick={() => setAcctOpen(false)}>
+          Fechar
+        </button>
+      </div>
+      <div className="acct-panel-user">
+        <span className="nav-avatar">{iniciais || 'AZ'}</span>
+        <div>
+          <div>{user?.nome}</div>
+          <small className="muted">{user?.perfil}</small>
+        </div>
+      </div>
+      {empresas.length > 0 && (
+        <label className="acct-field">
+          Empresa
+          <select value={empresaId} onChange={(e) => trocarEmpresa(e.target.value)}>
+            {empresas.map((e) => (
+              <option key={e.id} value={e.id}>
+                {e.nome}
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <button
+        type="button"
+        className="btn secondary"
+        onClick={() => {
+          logout()
+          nav('/login')
+        }}
+      >
+        Sair
+      </button>
+    </div>
+  )
+
+  return (
+    <div
+      className={`shell ${railOpen ? 'rail-expanded' : ''} ${railPinned ? 'rail-pinned' : ''} ${isAppChat ? 'shell-chat' : ''}`}
+    >
+      {waDown && (
+        <div className="global-banner" role="alert">
+          <span>WhatsApp desconectado</span>
+          <button type="button" onClick={() => nav('/whatsapp')}>
+            Reconectar
+          </button>
+        </div>
+      )}
+
+      <aside
+        className="rail"
+        onMouseEnter={() => setRailHover(true)}
+        onMouseLeave={() => setRailHover(false)}
+      >
+        <div className="rail-brand" title="AtendeZap">
+          <div className="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 32 32" width="22" height="22">
+              <path
+                fill="currentColor"
+                d="M16 3c-1.2 2.8-3.4 5-6.4 6.2 3 1.2 5.2 3.4 6.4 6.3 1.2-2.9 3.4-5.1 6.4-6.3C19.4 8 17.2 5.8 16 3zm-7.5 12.2c-.8 1.8-2.2 3.2-4.1 4 1.9.8 3.3 2.2 4.1 4 .8-1.8 2.2-3.2 4.1-4-1.9-.8-3.3-2.2-4.1-4zm15 0c-.8 1.8-2.2 3.2-4.1 4 1.9.8 3.3 2.2 4.1 4 .8-1.8 2.2-3.2 4.1-4-1.9-.8-3.3-2.2-4.1-4zM9.2 26.5c1.5-.6 2.7-1.7 3.3-3.2.6 1.5 1.8 2.6 3.3 3.2-1.5.6-2.7 1.7-3.3 3.2-.6-1.5-1.8-2.6-3.3-3.2z"
+              />
+            </svg>
+          </div>
+          <div className="brand-text">
+            <strong>AtendeZap</strong>
+            <span>Inbox</span>
+          </div>
+          <button
+            type="button"
+            className={`rail-pin ${railPinned ? 'on' : ''}`}
+            title={railPinned ? 'Desafixar menu' : 'Fixar menu'}
+            aria-pressed={railPinned}
+            onClick={togglePin}
+          >
+            <Icon d={I.pin} size={16} />
+          </button>
+        </div>
+
+        <nav className="rail-nav" aria-label="Principal">
+          <NavLink to="/" end className={linkClass} title="Inbox">
+            <Icon d={I.inbox} />
+            <span className="rail-label">Inbox</span>
+            {inboxBadge > 0 && <span className="rail-badge">{inboxBadge}</span>}
+          </NavLink>
+          <NavLink to="/dashboard" className={linkClass} title="Painel">
+            <Icon d={I.chart} />
+            <span className="rail-label">Painel</span>
+          </NavLink>
+          <NavLink to="/campanhas" className={linkClass} title="Campanhas">
+            <Icon d={I.megaphone} />
+            <span className="rail-label">Campanhas</span>
+          </NavLink>
+          <NavLink to="/pedidos" className={linkClass} title="Pedidos">
+            <Icon d={I.orders} />
+            <span className="rail-label">Pedidos</span>
+          </NavLink>
+          <div className="rail-sep" />
+          <NavLink to="/whatsapp" className={linkClass} title="Conexão">
+            <Icon d={I.wa} />
+            <span className="rail-label">Conexão</span>
+          </NavLink>
+          <NavLink to="/config" className={linkClass} title="Loja">
+            <Icon d={I.store} />
+            <span className="rail-label">Loja</span>
+          </NavLink>
+          <NavLink to="/cardapio" className={linkClass} title="Cardápio">
+            <Icon d={I.menu} />
+            <span className="rail-label">Cardápio</span>
+          </NavLink>
+          <NavLink to="/automacao" className={linkClass} title="Fluxos">
+            <Icon d={I.gear} />
+            <span className="rail-label">Fluxos</span>
+          </NavLink>
+          {user?.perfil === 'super_admin' && (
+            <>
+              <NavLink to="/empresas" className={linkClass} title="Empresas">
+                <Icon d={I.building} />
+                <span className="rail-label">Empresas</span>
+              </NavLink>
+              <NavLink to="/clientes" className={linkClass} title="Clientes">
+                <Icon d={I.users} />
+                <span className="rail-label">Clientes</span>
+              </NavLink>
+            </>
+          )}
+        </nav>
+
+        <div className="rail-foot">
+          <button
+            type="button"
+            className="rail-user"
+            onClick={() => setAcctOpen((v) => !v)}
+            aria-expanded={acctOpen}
+          >
+            <span className="nav-avatar">{iniciais || 'AZ'}</span>
+            <span className="rail-user-meta">
+              <span>{user?.nome}</span>
+              <small>{user?.perfil}</small>
+            </span>
+          </button>
+          {acctOpen && <div className="acct-pop desktop-only">{contaPanel}</div>}
+        </div>
+      </aside>
+
+      {acctOpen && (
+        <div className="acct-drawer-backdrop mobile-only" onClick={() => setAcctOpen(false)}>
+          <div className="acct-drawer" onClick={(e) => e.stopPropagation()} role="dialog" aria-modal="true">
+            {contaPanel}
+          </div>
+        </div>
+      )}
+
+      {/* key remonta páginas ao trocar empresa — sem reload */}
+      <main key={empresaId} className={isAppChat ? 'main appchat-main' : 'main page-main'}>
+        {children}
+      </main>
+    </div>
+  )
+}
+
+function Private({ children }: { children: ReactNode }) {
+  if (!isLoggedIn()) return <Navigate to="/login" replace />
+  return <Shell>{children}</Shell>
+}
+
+export function App() {
+  return (
+    <Routes>
+      <Route path="/login" element={<LoginPage />} />
+      <Route path="/" element={<Private><ConversasPage /></Private>} />
+      <Route path="/fora-hora" element={<Private><Navigate to="/?fila=fora" replace /></Private>} />
+      <Route path="/conversas" element={<Private><Navigate to="/" replace /></Private>} />
+      <Route path="/dashboard" element={<Private><DashboardPage /></Private>} />
+      <Route path="/campanhas" element={<Private><CampanhasPage /></Private>} />
+      <Route path="/pedidos" element={<Private><PedidosPage /></Private>} />
+      <Route path="/whatsapp" element={<Private><WhatsAppPage /></Private>} />
+      <Route path="/config" element={<Private><ConfigPage /></Private>} />
+      <Route path="/cardapio" element={<Private><CardapioPage /></Private>} />
+      <Route path="/automacao" element={<Private><AutomacaoPage /></Private>} />
+      <Route path="/empresas" element={<Private><EmpresasPage /></Private>} />
+      <Route path="/clientes" element={<Private><ClientesPage /></Private>} />
+      <Route path="*" element={<Navigate to="/" replace />} />
+    </Routes>
+  )
+}

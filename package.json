@@ -1,0 +1,18 @@
+{
+  "name": "atendezap",
+  "private": true,
+  "version": "0.1.0",
+  "workspaces": ["apps/*"],
+  "scripts": {
+    "dev": "npm run dev -w @atendezap/api",
+    "dev:painel": "npm run dev -w @atendezap/painel",
+    "dev:all": "npm run dev & npm run dev:painel",
+    "build": "npm run build -w @atendezap/api && npm run build -w @atendezap/painel",
+    "build:painel": "npm run build -w @atendezap/painel",
+    "start:server": "npm run build:painel && npm run start:prod -w @atendezap/api",
+    "test": "npm run test -w @atendezap/api",
+    "db:push": "npm run db:push -w @atendezap/api",
+    "db:seed": "npm run db:seed -w @atendezap/api",
+    "simulate:webhook": "npm run simulate:webhook -w @atendezap/api"
+  }
+}
