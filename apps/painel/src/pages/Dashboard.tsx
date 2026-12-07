@@ -1,5 +1,7 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import { EditableStoreTitle } from '../components/EditableStoreTitle'
+import { UserAvatar } from '../EditPerfilModal'
 
 type Dash = {
   abertas: number
@@ -11,7 +13,12 @@ type Dash = {
   pedidos24h: number
   tmaMinutos: number
   abandono: number
-  porAtendente: { atendenteId: string | null; nome: string; conversas: number }[]
+  porAtendente: {
+    atendenteId: string | null
+    nome: string
+    fotoUrl?: string | null
+    conversas: number
+  }[]
   whatsapp: { status: string; phoneE164: string | null; msgsMes: number }
 }
 
@@ -47,7 +54,7 @@ export function DashboardPage() {
     <div className="page-dash">
       <div className="topbar">
         <div>
-          <h2 style={{ margin: 0 }}>Painel operacional</h2>
+          <EditableStoreTitle field="painelTitulo" defaultLabel="Painel" />
           <p className="muted">
             WhatsApp <strong>{d.whatsapp.status}</strong>
             {d.whatsapp.phoneE164 ? ` · +${d.whatsapp.phoneE164}` : ''} · {d.whatsapp.msgsMes} msgs/mês
@@ -75,7 +82,17 @@ export function DashboardPage() {
           <tbody>
             {d.porAtendente.map((p) => (
               <tr key={p.atendenteId || 'fila'}>
-                <td>{p.nome}</td>
+                <td>
+                  <div className="dash-atendente">
+                    <UserAvatar
+                      userId={p.atendenteId}
+                      nome={p.nome}
+                      fotoUrl={p.fotoUrl}
+                      hasFoto={Boolean(p.fotoUrl)}
+                    />
+                    <span>{p.nome}</span>
+                  </div>
+                </td>
                 <td>{p.conversas}</td>
               </tr>
             ))}

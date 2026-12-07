@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useState } from 'react'
 import { api } from '../api'
+import { EditableStoreTitle } from '../components/EditableStoreTitle'
 
 type Campanha = {
   id: string
@@ -64,7 +65,7 @@ export function CampanhasPage() {
     <div>
       <div className="topbar">
         <div>
-          <h2 style={{ margin: 0 }}>Campanhas</h2>
+          <EditableStoreTitle field="campanhasTitulo" defaultLabel="Campanhas" />
           <p className="muted">Broadcast para quem aceitou promo. Templates Meta oficiais na próxima fase.</p>
         </div>
       </div>

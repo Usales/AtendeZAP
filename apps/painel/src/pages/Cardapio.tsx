@@ -199,6 +199,17 @@ function ItemFoto({
   )
 }
 
+const CATALOGO_DEFAULT = 'Catálogo'
+
+function parseTextos(raw?: string | null): Record<string, unknown> {
+  try {
+    const p = JSON.parse(raw || '{}') as unknown
+    return p && typeof p === 'object' ? (p as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
 export function CardapioPage() {
   const [tab, setTab] = useState<'itens' | 'bairros'>('itens')
   const [categorias, setCategorias] = useState<Cat[]>([])
@@ -207,6 +218,12 @@ export function CardapioPage() {
   const [busca, setBusca] = useState('')
   const [erro, setErro] = useState('')
   const [loading, setLoading] = useState(true)
+  const [catalogoTitulo, setCatalogoTitulo] = useState(CATALOGO_DEFAULT)
+  const [textos, setTextos] = useState<Record<string, unknown>>({})
+  const [editTitulo, setEditTitulo] = useState(false)
+  const [tituloDraft, setTituloDraft] = useState('')
+  const [savingTitulo, setSavingTitulo] = useState(false)
+  const tituloInputRef = useRef<HTMLInputElement>(null)
   const [showNewItem, setShowNewItem] = useState(false)
   const [editing, setEditing] = useState<string | null>(null)
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({})
@@ -265,6 +282,45 @@ export function CardapioPage() {
       .catch((e) => setErro(e.message))
       .finally(() => setLoading(false))
   }, [])
+
+  useEffect(() => {
+    api<{ textosJson?: string }>('/api/config')
+      .then((cfg) => {
+        const t = parseTextos(cfg?.textosJson)
+        setTextos(t)
+        const nome = String(t.catalogoTitulo || '').trim() || CATALOGO_DEFAULT
+        setCatalogoTitulo(nome)
+      })
+      .catch(() => {})
+  }, [])
+
+  useEffect(() => {
+    if (!editTitulo) return
+    tituloInputRef.current?.focus()
+    tituloInputRef.current?.select()
+  }, [editTitulo])
+
+  async function salvarTituloCatalogo() {
+    const nome = tituloDraft.trim() || CATALOGO_DEFAULT
+    setSavingTitulo(true)
+    setErro('')
+    try {
+      const next = { ...textos, catalogoTitulo: nome }
+      const saved = await api<{ textosJson?: string }>('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({ textosJson: JSON.stringify(next) }),
+      })
+      const t = parseTextos(saved?.textosJson)
+      setTextos(t)
+      setCatalogoTitulo(nome)
+      setEditTitulo(false)
+      window.dispatchEvent(new CustomEvent('az-catalogo-titulo', { detail: nome }))
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha ao renomear')
+    } finally {
+      setSavingTitulo(false)
+    }
+  }
 
   useEffect(() => {
     if (!catMenuId) return
@@ -639,7 +695,54 @@ export function CardapioPage() {
     <div className="settings-page">
       <div className="settings-top">
         <div>
-          <h2>Catálogo</h2>
+          {editTitulo ? (
+            <form
+              className="settings-title-form"
+              onSubmit={(e) => {
+                e.preventDefault()
+                void salvarTituloCatalogo()
+              }}
+            >
+              <input
+                ref={tituloInputRef}
+                className="settings-title-input"
+                value={tituloDraft}
+                maxLength={40}
+                disabled={savingTitulo}
+                onChange={(e) => setTituloDraft(e.target.value)}
+                onBlur={() => {
+                  if (!savingTitulo) void salvarTituloCatalogo()
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setEditTitulo(false)
+                    setTituloDraft(catalogoTitulo)
+                  }
+                }}
+              />
+            </form>
+          ) : (
+            <h2 className="settings-title-editable">
+              <span>{catalogoTitulo}</span>
+              <button
+                type="button"
+                className="settings-title-pencil"
+                title="Renomear"
+                aria-label="Renomear catálogo"
+                onClick={() => {
+                  setTituloDraft(catalogoTitulo)
+                  setEditTitulo(true)
+                }}
+              >
+                <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
+                  <path
+                    fill="currentColor"
+                    d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1 1 0 0 0 0-1.41l-2.34-2.34a1 1 0 0 0-1.41 0l-1.83 1.83 3.75 3.75 1.83-1.83z"
+                  />
+                </svg>
+              </button>
+            </h2>
+          )}
           <p className="muted">
             {ativos} item(ns) ativos no bot · {bairros.filter((b) => b.ativo).length} bairro(s) de entrega
           </p>

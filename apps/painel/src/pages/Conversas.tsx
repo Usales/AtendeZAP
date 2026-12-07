@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, getEmpresaId, getToken, openEvents } from '../api'
+import { EditableStoreTitle } from '../components/EditableStoreTitle'
+import { UserAvatar } from '../EditPerfilModal'
 
 const DENSITY_KEY = 'az_density'
 
@@ -78,6 +80,8 @@ type Atendente = {
   nome: string
   perfil: string
   online: boolean
+  hasFoto?: boolean
+  fotoUrl?: string | null
 }
 
 type PopsingState = {
@@ -850,6 +854,9 @@ export function ConversasPage() {
     <div className={`appchat density-${density} ${conv ? 'has-room' : ''}`}>
       <aside className="appchat-list">
         <div className="appchat-list-head">
+          <div className="inbox-title-row">
+            <EditableStoreTitle field="inboxTitulo" defaultLabel="Inbox" className="inbox-title" />
+          </div>
           <div className="list-head-row">
             <div className="fila-tabs" role="tablist" aria-label="Filas">
               <button
@@ -1145,24 +1152,43 @@ export function ConversasPage() {
                   </button>
                   {roomMenuOpen && (
                     <div className="room-menu" onClick={(e) => e.stopPropagation()}>
-                      <label>
-                        Transferir para
-                        <select
-                          className="xfer-select"
-                          value={conv.atendenteId || ''}
-                          onChange={(e) => {
-                            transferir(e.target.value || null).catch((err) => setErro(err.message))
-                            setRoomMenuOpen(false)
-                          }}
-                        >
-                          <option value="">Fila (sem dono)</option>
+                      <div className="xfer-block">
+                        <div className="xfer-label">Transferir para</div>
+                        <div className="xfer-avatars">
+                          <button
+                            type="button"
+                            className={`xfer-ava ${!conv.atendenteId ? 'active' : ''}`}
+                            title="Fila (sem dono)"
+                            onClick={() => {
+                              transferir(null).catch((err) => setErro(err.message))
+                              setRoomMenuOpen(false)
+                            }}
+                          >
+                            <span className="nav-avatar">∅</span>
+                            <span>Fila</span>
+                          </button>
                           {atendentes.map((a) => (
-                            <option key={a.id} value={a.id}>
-                              {a.nome}{a.online ? ' · online' : ''}
-                            </option>
+                            <button
+                              key={a.id}
+                              type="button"
+                              className={`xfer-ava ${conv.atendenteId === a.id ? 'active' : ''}`}
+                              title={`${a.nome}${a.online ? ' · online' : ''}`}
+                              onClick={() => {
+                                transferir(a.id).catch((err) => setErro(err.message))
+                                setRoomMenuOpen(false)
+                              }}
+                            >
+                              <UserAvatar
+                                userId={a.id}
+                                nome={a.nome}
+                                fotoUrl={a.fotoUrl}
+                                hasFoto={Boolean(a.hasFoto || a.fotoUrl)}
+                              />
+                              <span>{a.nome.split(/\s+/)[0]}</span>
+                            </button>
                           ))}
-                        </select>
-                      </label>
+                        </div>
+                      </div>
                       <div style={{ padding: '0.35rem 0.9rem', fontSize: '0.75rem', color: 'var(--muted)' }}>Etiquetas</div>
                       {TAG_PRESETS.map((t) => (
                         <button

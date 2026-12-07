@@ -11,6 +11,12 @@ import {
   verifyToken,
   type AuthUser,
 } from '../auth.js'
+import {
+  deleteUsuarioFoto,
+  readUsuarioFoto,
+  saveUsuarioFoto,
+  usuarioFotoUrl,
+} from '../usuario-foto.js'
 
 declare module 'fastify' {
   interface FastifyRequest {
@@ -65,7 +71,14 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     }
     const token = await signToken(auth)
     setSessionCookie(req, reply, token)
-    return { token, user: auth }
+    return {
+      token,
+      user: {
+        ...auth,
+        hasFoto: Boolean(user.fotoFile),
+        fotoUrl: user.fotoFile ? usuarioFotoUrl(user.id) : null,
+      },
+    }
   })
 
   app.post('/api/auth/logout', async (req, reply) => {
@@ -74,7 +87,85 @@ export async function registerAuthRoutes(app: FastifyInstance) {
   })
 
   app.get('/api/auth/me', { preHandler: [requireAuth] }, async (req) => {
-    return { user: req.user }
+    const row = await prisma.usuarioPainel.findUnique({
+      where: { id: req.user!.id },
+      select: { fotoFile: true },
+    })
+    return {
+      user: {
+        ...req.user!,
+        hasFoto: Boolean(row?.fotoFile),
+        fotoUrl: row?.fotoFile ? usuarioFotoUrl(req.user!.id) : null,
+      },
+    }
+  })
+
+  app.patch('/api/auth/me', { preHandler: [requireAuth] }, async (req, reply) => {
+    const body = req.body as { senhaAtual?: string; senhaNova?: string }
+    const senhaAtual = body.senhaAtual ?? ''
+    const senhaNova = body.senhaNova ?? ''
+    if (!senhaAtual || !senhaNova) {
+      return reply.code(400).send({ error: 'Informe a senha atual e a nova senha' })
+    }
+    if (senhaNova.length < MIN_SENHA) {
+      return reply.code(400).send({ error: `Senha deve ter pelo menos ${MIN_SENHA} caracteres` })
+    }
+    const row = await prisma.usuarioPainel.findUnique({ where: { id: req.user!.id } })
+    if (!row || !verifyPassword(senhaAtual, row.senhaHash)) {
+      return reply.code(400).send({ error: 'Senha atual inválida' })
+    }
+    await prisma.usuarioPainel.update({
+      where: { id: row.id },
+      data: { senhaHash: hashPassword(senhaNova) },
+    })
+    return { ok: true }
+  })
+
+  app.post('/api/auth/me/foto', {
+    preHandler: [requireAuth],
+    bodyLimit: 4 * 1024 * 1024,
+  }, async (req, reply) => {
+    const body = req.body as { nome?: string; mime?: string; dataBase64?: string }
+    if (!body.nome || !body.mime || !body.dataBase64) {
+      return reply.code(400).send({ error: 'nome, mime e dataBase64 obrigatórios' })
+    }
+    try {
+      const saved = saveUsuarioFoto(req.user!.id, body.nome, body.mime, body.dataBase64)
+      await prisma.usuarioPainel.update({
+        where: { id: req.user!.id },
+        data: { fotoFile: saved.file, fotoMime: saved.mime },
+      })
+      return { ok: true, fotoUrl: usuarioFotoUrl(req.user!.id), hasFoto: true }
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'Falha no upload' })
+    }
+  })
+
+  app.delete('/api/auth/me/foto', { preHandler: [requireAuth] }, async (req) => {
+    const row = await prisma.usuarioPainel.findUnique({
+      where: { id: req.user!.id },
+      select: { fotoFile: true },
+    })
+    deleteUsuarioFoto(req.user!.id, row?.fotoFile ?? null)
+    await prisma.usuarioPainel.update({
+      where: { id: req.user!.id },
+      data: { fotoFile: null, fotoMime: null },
+    })
+    return { ok: true, hasFoto: false, fotoUrl: null }
+  })
+
+  app.get('/api/auth/me/foto', { preHandler: [requireAuth] }, async (req, reply) => {
+    const row = await prisma.usuarioPainel.findUnique({
+      where: { id: req.user!.id },
+      select: { fotoFile: true, fotoMime: true },
+    })
+    if (!row?.fotoFile) return reply.code(404).send({ error: 'Sem foto' })
+    const buf = readUsuarioFoto(req.user!.id, row.fotoFile)
+    if (!buf) return reply.code(404).send({ error: 'Arquivo não encontrado' })
+    return reply
+      .type(row.fotoMime || 'image/jpeg')
+      .header('Cache-Control', 'private, max-age=3600')
+      .send(buf)
   })
 }
 

@@ -641,6 +641,20 @@ export async function resolveOutboundJid(empresaId: string, to: string): Promise
   return { jid, telefone: digits }
 }
 
+/** Presence “digitando…” (Baileys). Sem efeito se desconectado. */
+export async function sendBaileysTyping(empresaId: string, to: string, ms: number) {
+  const sock = getSocket(empresaId)
+  if (!sock || ms <= 0) return
+  try {
+    const { jid } = await resolveOutboundJid(empresaId, to)
+    await sock.sendPresenceUpdate('composing', jid)
+    await new Promise((r) => setTimeout(r, Math.min(ms, 20_000)))
+    await sock.sendPresenceUpdate('paused', jid)
+  } catch {
+    /* ignore */
+  }
+}
+
 export async function sendBaileysText(empresaId: string, to: string, text: string) {
   const { assertOutboundAllowed } = await import('../billing.js')
   await assertOutboundAllowed(empresaId)

@@ -7,6 +7,12 @@ import type { TenantSnap } from './tenant-cache.js'
 import { sendText } from './wa-ui.js'
 import { sendWhatsApp } from './whatsapp-client.js'
 import { isLikelyLid } from './peer-identity.js'
+import {
+  handleAutomacaoIncoming,
+  pickPrimaryAutomacao,
+  startAutomacao,
+  tryMatchGlobalIntent,
+} from './automacao-runtime.js'
 
 export type { Incoming } from './incoming.js'
 
@@ -75,6 +81,26 @@ async function sendMainMenu(tenant: TenantSnap, to: string, convId: string) {
   })
   await sendBlock(tenant, to, 'inicio', 'saudacao', { empresa: tenant.nome })
   await sendBlock(tenant, to, 'opcoes', 'menu_principal')
+}
+
+function autoHooks() {
+  return {
+    sendCardapio,
+    sendHorario,
+    startOrder,
+    handoffHuman,
+    sendMainMenu,
+  }
+}
+
+/** Abre automação ativa se existir; senão menu clássico. */
+async function startBotOrMenu(tenant: TenantSnap, to: string, convId: string, contextoJson: string) {
+  const has = await pickPrimaryAutomacao(tenant.empresaId)
+  if (has) {
+    const ok = await startAutomacao(autoHooks(), tenant, to, convId, contextoJson, has.id)
+    if (ok) return
+  }
+  await sendMainMenu(tenant, to, convId)
 }
 
 async function sendCardapio(tenant: TenantSnap, to: string) {
@@ -258,6 +284,7 @@ export async function handleIncoming(
   }
 
   const to = toDigits(telefone)
+  const hooks = autoHooks()
 
   // Comandos globais
   if (incoming.kind === 'text') {
@@ -267,7 +294,7 @@ export async function handleIncoming(
         where: { id: conv.id },
         data: { estado: 'idle', contextoJson: JSON.stringify(emptyOrderCtx()), falhasSeguidas: 0 },
       })
-      await sendMainMenu(tenant, to, conv.id)
+      await startBotOrMenu(tenant, to, conv.id, JSON.stringify(emptyOrderCtx()))
       return
     }
     if (cmd === 'atendente') {
@@ -275,14 +302,14 @@ export async function handleIncoming(
       return
     }
     if (cmd === 'menu' || cmd === 'voltar') {
-      await sendMainMenu(tenant, to, conv.id)
+      await startBotOrMenu(tenant, to, conv.id, JSON.stringify(emptyOrderCtx()))
       return
     }
   }
 
   if (incoming.kind === 'media') {
     await sendText(tenant, to, 'Por aqui só entendo texto e botões. Digite *menu* ou *atendente*.')
-    await sendMainMenu(tenant, to, conv.id)
+    await startBotOrMenu(tenant, to, conv.id, conv.contextoJson)
     return
   }
 
@@ -300,7 +327,34 @@ export async function handleIncoming(
     if (handled) return
   }
 
+  // Automação custom (aguardando intenção / enquete)
+  if (conv.estado === 'auto') {
+    const fresh = await prisma.conversas.findUniqueOrThrow({ where: { id: conv.id } })
+    const handled = await handleAutomacaoIncoming(
+      hooks,
+      tenant,
+      to,
+      conv.id,
+      fresh.contextoJson,
+      incoming,
+    )
+    if (handled) return
+  }
+
   if (incoming.kind === 'button' || incoming.kind === 'list') {
+    // botões da automação (auto_opt_*)
+    if (incoming.id.startsWith('auto_opt_')) {
+      const fresh = await prisma.conversas.findUniqueOrThrow({ where: { id: conv.id } })
+      const handled = await handleAutomacaoIncoming(
+        hooks,
+        tenant,
+        to,
+        conv.id,
+        fresh.contextoJson,
+        incoming,
+      )
+      if (handled) return
+    }
     await handleMenuChoice(tenant, to, incoming.id, conv.id, cliente.id)
     return
   }
@@ -312,8 +366,23 @@ export async function handleIncoming(
 
   if (incoming.kind === 'text') {
     const cmd = normalizeCmd(incoming.text)
+    const fresh = await prisma.conversas.findUniqueOrThrow({ where: { id: conv.id } })
+
+    // Texto livre → intenção global (ex.: “me vê o cardápio”)
+    if (cmd !== 'oi' && cmd !== 'ola') {
+      const matched = await tryMatchGlobalIntent(
+        hooks,
+        tenant,
+        to,
+        conv.id,
+        fresh.contextoJson,
+        incoming.text,
+      )
+      if (matched) return
+    }
+
     if (cmd === 'oi' || cmd === 'ola' || stale) {
-      await sendMainMenu(tenant, to, conv.id)
+      await startBotOrMenu(tenant, to, conv.id, fresh.contextoJson)
       return
     }
   }

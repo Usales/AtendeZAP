@@ -9,6 +9,8 @@ export type User = {
   nome: string
   perfil: 'super_admin' | 'dono' | 'atendente'
   empresaId: string | null
+  hasFoto?: boolean
+  fotoUrl?: string | null
 }
 
 let idleTimer: ReturnType<typeof setTimeout> | null = null
@@ -52,6 +54,15 @@ export function getUser(): User | null {
   } catch {
     return null
   }
+}
+
+export function patchUser(patch: Partial<User>) {
+  const u = getUser()
+  if (!u) return null
+  const next = { ...u, ...patch }
+  localStorage.setItem(USER_KEY, JSON.stringify(next))
+  window.dispatchEvent(new CustomEvent('az-user', { detail: next }))
+  return next
 }
 
 export function getEmpresaId() {

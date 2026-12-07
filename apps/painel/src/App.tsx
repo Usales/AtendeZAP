@@ -1,5 +1,5 @@
 import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { getEmpresaId, getUser, isLoggedIn, logout, setEmpresaId, api, openEvents } from './api'
+import { getEmpresaId, getUser, isLoggedIn, logout, setEmpresaId, api, openEvents, patchUser, type User } from './api'
 import { useEffect, useState, type ReactNode } from 'react'
 import { LoginPage } from './pages/Login'
 import { PedidosPage } from './pages/Pedidos'
@@ -13,6 +13,7 @@ import { ClientesPage } from './pages/Clientes'
 import { ConversasPage } from './pages/Conversas'
 import { DashboardPage } from './pages/Dashboard'
 import { CampanhasPage } from './pages/Campanhas'
+import { AvatarImg, EditPerfilModal } from './EditPerfilModal'
 
 type Counts = { andamento: number; foraHora: number }
 type WaBrief = { status: string }
@@ -50,9 +51,9 @@ const I = {
 }
 
 function Shell({ children }: { children: ReactNode }) {
-  const user = getUser()
   const nav = useNavigate()
   const loc = useLocation()
+  const [user, setUser] = useState<User | null>(() => getUser())
   const [empresas, setEmpresas] = useState<{ id: string; nome: string }[]>([])
   const [empresaId, setEmp] = useState(getEmpresaId() || '')
   const [counts, setCounts] = useState<Counts>({ andamento: 0, foraHora: 0 })
@@ -60,9 +61,36 @@ function Shell({ children }: { children: ReactNode }) {
   const [railHover, setRailHover] = useState(false)
   const [railPinned, setRailPinned] = useState(() => localStorage.getItem(RAIL_PIN_KEY) === '1')
   const [acctOpen, setAcctOpen] = useState(false)
+  const [perfilOpen, setPerfilOpen] = useState(false)
+  const [navLabels, setNavLabels] = useState({
+    inboxTitulo: 'Inbox',
+    painelTitulo: 'Painel',
+    campanhasTitulo: 'Campanhas',
+    lojaTitulo: 'Loja',
+    catalogoTitulo: 'Catálogo',
+  })
   const isAppChat = loc.pathname === '/' || loc.pathname.startsWith('/conversas')
   const isMontar = /^\/automacao\/[^/]+\/montar$/.test(loc.pathname)
   const railOpen = railPinned || railHover
+  const empresaNome = empresas.find((e) => e.id === empresaId)?.nome
+
+  useEffect(() => {
+    function onUser(e: Event) {
+      setUser((e as CustomEvent<User>).detail || getUser())
+    }
+    window.addEventListener('az-user', onUser)
+    return () => window.removeEventListener('az-user', onUser)
+  }, [])
+
+  useEffect(() => {
+    api<{ user: User }>('/api/auth/me')
+      .then((r) => {
+        if (!r.user) return
+        const next = patchUser(r.user)
+        if (next) setUser(next)
+      })
+      .catch(() => {})
+  }, [])
 
   useEffect(() => {
     api<{ id: string; nome: string }[]>('/api/empresas')
@@ -83,6 +111,44 @@ function Shell({ children }: { children: ReactNode }) {
     }
     window.addEventListener('az-empresa', onEmp)
     return () => window.removeEventListener('az-empresa', onEmp)
+  }, [])
+
+  useEffect(() => {
+    if (!empresaId) return
+    api<{ textosJson?: string }>('/api/config')
+      .then((cfg) => {
+        try {
+          const t = JSON.parse(cfg?.textosJson || '{}') as Record<string, string>
+          setNavLabels({
+            inboxTitulo: String(t.inboxTitulo || '').trim() || 'Inbox',
+            painelTitulo: String(t.painelTitulo || '').trim() || 'Painel',
+            campanhasTitulo: String(t.campanhasTitulo || '').trim() || 'Campanhas',
+            lojaTitulo: String(t.lojaTitulo || '').trim() || 'Loja',
+            catalogoTitulo: String(t.catalogoTitulo || '').trim() || 'Catálogo',
+          })
+        } catch {
+          /* mantém defaults */
+        }
+      })
+      .catch(() => {})
+  }, [empresaId])
+
+  useEffect(() => {
+    function onNavLabel(e: Event) {
+      const d = (e as CustomEvent<{ field?: string; label?: string }>).detail
+      if (!d?.field || !d.label) return
+      setNavLabels((prev) => ({ ...prev, [d.field!]: d.label!.trim() || prev[d.field as keyof typeof prev] }))
+    }
+    function onCatalogo(e: Event) {
+      const nome = String((e as CustomEvent<string>).detail || '').trim()
+      setNavLabels((prev) => ({ ...prev, catalogoTitulo: nome || 'Catálogo' }))
+    }
+    window.addEventListener('az-nav-label', onNavLabel)
+    window.addEventListener('az-catalogo-titulo', onCatalogo)
+    return () => {
+      window.removeEventListener('az-nav-label', onNavLabel)
+      window.removeEventListener('az-catalogo-titulo', onCatalogo)
+    }
   }, [])
 
   useEffect(() => {
@@ -118,12 +184,6 @@ function Shell({ children }: { children: ReactNode }) {
     }
   }, [empresaId])
 
-  const iniciais = (user?.nome || 'A')
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() || '')
-    .join('')
-
   const inboxBadge = counts.andamento + counts.foraHora
 
   function linkClass({ isActive }: { isActive: boolean }) {
@@ -139,6 +199,7 @@ function Shell({ children }: { children: ReactNode }) {
   }
 
   function trocarEmpresa(id: string) {
+    if (isMontar) return
     setEmpresaId(id)
     setEmp(id)
     setAcctOpen(false)
@@ -148,12 +209,28 @@ function Shell({ children }: { children: ReactNode }) {
     <div className="acct-panel">
       <div className="acct-panel-head">
         <strong>Conta</strong>
-        <button type="button" className="btn-ghost" onClick={() => setAcctOpen(false)}>
-          Fechar
+        <button type="button" className="btn-icon-x" onClick={() => setAcctOpen(false)} aria-label="Fechar">
+          <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M18.3 5.7a1 1 0 0 0-1.4 0L12 10.6 7.1 5.7a1 1 0 0 0-1.4 1.4l4.9 4.9-4.9 4.9a1 1 0 1 0 1.4 1.4l4.9-4.9 4.9 4.9a1 1 0 0 0 1.4-1.4L13.4 12l4.9-4.9a1 1 0 0 0 0-1.4z"
+            />
+          </svg>
         </button>
       </div>
       <div className="acct-panel-user">
-        <span className="nav-avatar">{iniciais || 'AZ'}</span>
+        <button
+          type="button"
+          className="nav-avatar-btn"
+          onClick={() => {
+            setPerfilOpen(true)
+            setAcctOpen(false)
+          }}
+          title="Editar Perfil"
+        >
+          <AvatarImg user={user} />
+          <span className="nav-avatar-edit">Editar Perfil</span>
+        </button>
         <div>
           <div>{user?.nome}</div>
           <small className="muted">{user?.perfil}</small>
@@ -162,7 +239,7 @@ function Shell({ children }: { children: ReactNode }) {
       {empresas.length > 0 && (
         <label className="acct-field">
           Empresa
-          <select value={empresaId} onChange={(e) => trocarEmpresa(e.target.value)}>
+          <select value={empresaId} onChange={(e) => trocarEmpresa(e.target.value)} disabled={isMontar}>
             {empresas.map((e) => (
               <option key={e.id} value={e.id}>
                 {e.nome}
@@ -235,18 +312,18 @@ function Shell({ children }: { children: ReactNode }) {
         </div>
 
         <nav className="rail-nav" aria-label="Principal">
-          <NavLink to="/" end className={linkClass} title="Inbox">
+          <NavLink to="/" end className={linkClass} title={navLabels.inboxTitulo}>
             <Icon d={I.inbox} />
-            <span className="rail-label">Inbox</span>
+            <span className="rail-label">{navLabels.inboxTitulo}</span>
             {inboxBadge > 0 && <span className="rail-badge">{inboxBadge}</span>}
           </NavLink>
-          <NavLink to="/dashboard" className={linkClass} title="Painel">
+          <NavLink to="/dashboard" className={linkClass} title={navLabels.painelTitulo}>
             <Icon d={I.chart} />
-            <span className="rail-label">Painel</span>
+            <span className="rail-label">{navLabels.painelTitulo}</span>
           </NavLink>
-          <NavLink to="/campanhas" className={linkClass} title="Campanhas">
+          <NavLink to="/campanhas" className={linkClass} title={navLabels.campanhasTitulo}>
             <Icon d={I.megaphone} />
-            <span className="rail-label">Campanhas</span>
+            <span className="rail-label">{navLabels.campanhasTitulo}</span>
           </NavLink>
           <NavLink to="/pedidos" className={linkClass} title="Pedidos">
             <Icon d={I.orders} />
@@ -257,13 +334,13 @@ function Shell({ children }: { children: ReactNode }) {
             <Icon d={I.wa} />
             <span className="rail-label">Conexão</span>
           </NavLink>
-          <NavLink to="/config" className={linkClass} title="Loja">
+          <NavLink to="/config" className={linkClass} title={navLabels.lojaTitulo}>
             <Icon d={I.store} />
-            <span className="rail-label">Loja</span>
+            <span className="rail-label">{navLabels.lojaTitulo}</span>
           </NavLink>
-          <NavLink to="/cardapio" className={linkClass} title="Catálogo">
+          <NavLink to="/cardapio" className={linkClass} title={navLabels.catalogoTitulo}>
             <Icon d={I.menu} />
-            <span className="rail-label">Catálogo</span>
+            <span className="rail-label">{navLabels.catalogoTitulo}</span>
           </NavLink>
           <NavLink to="/automacao" className={linkClass} title="Fluxos">
             <Icon d={I.gear} />
@@ -290,7 +367,7 @@ function Shell({ children }: { children: ReactNode }) {
             onClick={() => setAcctOpen((v) => !v)}
             aria-expanded={acctOpen}
           >
-            <span className="nav-avatar">{iniciais || 'AZ'}</span>
+            <AvatarImg user={user} />
             <span className="rail-user-meta">
               <span>{user?.nome}</span>
               <small>{user?.perfil}</small>
@@ -307,6 +384,15 @@ function Shell({ children }: { children: ReactNode }) {
           </div>
         </div>
       )}
+
+      <EditPerfilModal
+        open={perfilOpen}
+        onClose={() => {
+          setPerfilOpen(false)
+          setUser(getUser())
+        }}
+        empresaNome={empresaNome}
+      />
 
       {/* key remonta páginas ao trocar empresa — sem reload */}
       <main

@@ -13,6 +13,7 @@ import { parseTags } from '../conversa-preview.js'
 import { audit, publishEmpresa, subscribeSse } from '../events.js'
 import { addDays, normalizeBase, resolveBilling, type SituacaoBase } from '../billing.js'
 import { clienteFotoUrl, hasClienteFoto, readClienteFoto } from '../cliente-foto.js'
+import { readUsuarioFoto, usuarioFotoUrl } from '../usuario-foto.js'
 
 const STATUS_MSG: Record<string, string> = {
   novo: 'Recebemos seu pedido e já vamos preparar!',
@@ -1030,7 +1031,55 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     const row = await prisma.automacao.findFirst({ where: { id, empresaId: req.empresaId! } })
     if (!row) return reply.code(404).send({ error: 'Automação não encontrada' })
     await prisma.automacao.delete({ where: { id } })
+    const { clearBlocoAnexosDir } = await import('../bloco-anexos.js')
+    clearBlocoAnexosDir(req.empresaId!, id)
     return { ok: true }
+  })
+
+  app.post('/api/automacoes/:id/anexos', {
+    preHandler: [requireEmpresa],
+    bodyLimit: 16 * 1024 * 1024,
+  }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const body = req.body as { nome?: string; mime?: string; dataBase64?: string }
+    if (!body.nome || !body.mime || !body.dataBase64) {
+      return reply.code(400).send({ error: 'nome, mime e dataBase64 obrigatórios' })
+    }
+    const row = await prisma.automacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Automação não encontrada' })
+    const { saveAnexoFile } = await import('../bloco-anexos.js')
+    try {
+      const anexo = saveAnexoFile(req.empresaId!, id, body.nome, body.mime, body.dataBase64)
+      return { ok: true, anexo }
+    } catch (e) {
+      return reply.code(400).send({ error: e instanceof Error ? e.message : 'Falha no anexo' })
+    }
+  })
+
+  app.delete('/api/automacoes/:id/anexos/:anexoId', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id, anexoId } = req.params as { id: string; anexoId: string }
+    const body = (req.body || {}) as { file?: string }
+    const row = await prisma.automacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Automação não encontrada' })
+    const { deleteAnexoFile } = await import('../bloco-anexos.js')
+    if (body.file) deleteAnexoFile(req.empresaId!, id, body.file)
+    return { ok: true, anexoId }
+  })
+
+  app.get('/api/automacoes/:id/anexos/:anexoId/file', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id, anexoId } = req.params as { id: string; anexoId: string }
+    const q = req.query as { file?: string; mime?: string; nome?: string }
+    if (!q.file) return reply.code(400).send({ error: 'file obrigatório' })
+    const row = await prisma.automacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Automação não encontrada' })
+    const { readAnexoFile } = await import('../bloco-anexos.js')
+    const buf = readAnexoFile(req.empresaId!, id, q.file)
+    if (!buf) return reply.code(404).send({ error: 'Arquivo ausente' })
+    const mime = q.mime || 'application/octet-stream'
+    const nome = q.nome || anexoId
+    return reply.type(mime).header('Content-Disposition', `inline; filename="${nome}"`).send(buf)
   })
 
   // —— Blocos automação ——
@@ -1797,17 +1846,47 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     const since = new Date(Date.now() - 2 * 60 * 1000)
     return prisma.usuarioPainel.findMany({
       where: {
-        empresaId: req.empresaId!,
-        perfil: { in: ['dono', 'atendente', 'super_admin'] },
+        OR: [
+          { empresaId: req.empresaId!, perfil: { in: ['dono', 'atendente'] } },
+          { perfil: 'super_admin' },
+        ],
       },
-      select: { id: true, nome: true, perfil: true, onlineAt: true, email: true },
+      select: { id: true, nome: true, perfil: true, onlineAt: true, email: true, fotoFile: true },
       orderBy: { nome: 'asc' },
     }).then((rows) =>
       rows.map((u) => ({
-        ...u,
+        id: u.id,
+        nome: u.nome,
+        perfil: u.perfil,
+        email: u.email,
+        onlineAt: u.onlineAt,
         online: Boolean(u.onlineAt && u.onlineAt >= since),
+        hasFoto: Boolean(u.fotoFile),
+        fotoUrl: u.fotoFile ? usuarioFotoUrl(u.id) : null,
       })),
     )
+  })
+
+  app.get('/api/usuarios/:id/foto', { preHandler: [requireAuth] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const row = await prisma.usuarioPainel.findUnique({
+      where: { id },
+      select: { id: true, empresaId: true, perfil: true, fotoFile: true, fotoMime: true },
+    })
+    if (!row?.fotoFile) return reply.code(404).send({ error: 'Sem foto' })
+    const me = req.user!
+    const sameUser = me.id === row.id
+    const sameEmpresa = Boolean(
+      row.empresaId && (me.empresaId === row.empresaId || req.empresaId === row.empresaId),
+    )
+    const canSee = sameUser || me.perfil === 'super_admin' || sameEmpresa || row.perfil === 'super_admin'
+    if (!canSee) return reply.code(403).send({ error: 'Sem permissão' })
+    const buf = readUsuarioFoto(row.id, row.fotoFile)
+    if (!buf) return reply.code(404).send({ error: 'Arquivo não encontrado' })
+    return reply
+      .type(row.fotoMime || 'image/jpeg')
+      .header('Cache-Control', 'private, max-age=3600')
+      .send(buf)
   })
 
   app.post('/api/presence/ping', { preHandler: [requireEmpresa] }, async (req) => {
@@ -1865,10 +1944,13 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     const users = atendenteIds.length
       ? await prisma.usuarioPainel.findMany({
           where: { id: { in: atendenteIds } },
-          select: { id: true, nome: true },
+          select: { id: true, nome: true, fotoFile: true },
         })
       : []
     const nomeById = Object.fromEntries(users.map((u) => [u.id, u.nome]))
+    const fotoById = Object.fromEntries(
+      users.map((u) => [u.id, u.fotoFile ? usuarioFotoUrl(u.id) : null]),
+    )
 
     // TMA aproximado: média (updatedAt - createdAt) das conversas humanas recentes
     const sample = await prisma.conversas.findMany({
@@ -1905,6 +1987,7 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       porAtendente: porAtendente.map((p) => ({
         atendenteId: p.atendenteId,
         nome: p.atendenteId ? nomeById[p.atendenteId] || '—' : 'Fila',
+        fotoUrl: p.atendenteId ? fotoById[p.atendenteId] || null : null,
         conversas: p._count._all,
       })),
       whatsapp: {

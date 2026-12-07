@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
+import { EditableStoreTitle } from '../components/EditableStoreTitle'
 
 type Config = {
   lojaAberta: boolean
@@ -99,9 +100,11 @@ export function ConfigPage() {
     setLoading(true)
     api<Config>('/api/config')
       .then((c) => {
+        const h = parseHorarios(c.horariosJson)
         setCfg(c)
-        setHorarios(parseHorarios(c.horariosJson))
-        setBaseline(JSON.stringify({ ...c, horariosJson: c.horariosJson }))
+        setHorarios(h)
+        // mesma serialização do dirty — evita “não salvas” fantasma por JSON do servidor
+        setBaseline(JSON.stringify({ ...c, horariosJson: JSON.stringify(h) }))
       })
       .catch((e) => setErro(e.message))
       .finally(() => setLoading(false))
@@ -143,9 +146,10 @@ export function ConfigPage() {
     try {
       const payload = { ...cfg, horariosJson: JSON.stringify(horarios) }
       const saved = await api<Config>('/api/config', { method: 'PUT', body: JSON.stringify(payload) })
+      const h = parseHorarios(saved.horariosJson)
       setCfg(saved)
-      setHorarios(parseHorarios(saved.horariosJson))
-      setBaseline(JSON.stringify({ ...saved, horariosJson: saved.horariosJson }))
+      setHorarios(h)
+      setBaseline(JSON.stringify({ ...saved, horariosJson: JSON.stringify(h) }))
       setMsg('Loja atualizada.')
     } catch (err) {
       setErro(err instanceof Error ? err.message : 'Erro')
@@ -176,7 +180,7 @@ export function ConfigPage() {
     <div className="settings-page">
       <div className="settings-top">
         <div>
-          <h2>Loja</h2>
+          <EditableStoreTitle field="lojaTitulo" defaultLabel="Loja" />
           <p className="muted">Status, canais, pagamento e horário comercial.</p>
         </div>
         <div className="settings-top-actions">
@@ -384,14 +388,6 @@ export function ConfigPage() {
         )}
       </form>
 
-      {dirty && (
-        <div className="sticky-save">
-          <span>Há alterações não salvas</span>
-          <button className="btn" type="button" disabled={saving} onClick={() => onSave()}>
-            {saving ? 'Salvando…' : 'Salvar loja'}
-          </button>
-        </div>
-      )}
     </div>
   )
 }
