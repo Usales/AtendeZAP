@@ -9,7 +9,7 @@ import makeWASocket, {
 import { Boom } from '@hapi/boom'
 import qrcode from 'qrcode'
 import pino from 'pino'
-import { mkdirSync, rmSync, existsSync } from 'node:fs'
+import { mkdirSync, rmSync, existsSync, readdirSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { prisma } from '../db.js'
@@ -607,6 +607,37 @@ export async function logoutLink(empresaId: string) {
   sessions.set(empresaId, { status: 'idle' })
 }
 
+/**
+ * Após restart da API o socket some da memória, mas credenciais ficam em disco.
+ * Retoma sessões existentes (sem forçar QR) para empresas ativas.
+ */
+export async function resumeSavedLinks() {
+  if (!existsSync(sessionsRoot)) return
+  let dirs: string[] = []
+  try {
+    dirs = readdirSync(sessionsRoot, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => d.name)
+  } catch (e) {
+    console.error('[baileys] falha ao listar sessions', e)
+    return
+  }
+  for (const empresaId of dirs) {
+    if (!existsSync(resolve(sessionsRoot, empresaId, 'creds.json'))) continue
+    const emp = await prisma.empresa.findUnique({
+      where: { id: empresaId },
+      select: { ativa: true },
+    })
+    if (!emp?.ativa) continue
+    const cur = sessions.get(empresaId)
+    if (cur?.status === 'open' || cur?.status === 'connecting' || cur?.status === 'qr') continue
+    console.log(`[baileys] retomando sessão salva ${empresaId}`)
+    startLink(empresaId, { force: false }).catch((e) =>
+      console.error('[baileys] resume', empresaId, e),
+    )
+  }
+}
+
 /** Resolve JID de envio (PN preferível; LID se for o único identificador). */
 export async function resolveOutboundJid(empresaId: string, to: string): Promise<{ jid: string; telefone: string }> {
   const sock = getSocket(empresaId)
@@ -718,6 +749,14 @@ export async function sendBaileysMedia(
   const sent = await sock.sendMessage(jid, content)
   if (!sent?.key?.id) throw new Error(`Falha ao enviar mídia para ${jid}`)
   const id = sent.key.id
+  const { saveMsgMedia } = await import('../msg-media.js')
+  let payloadJson: string | null = null
+  try {
+    const media = saveMsgMedia(empresaId, id, opts.mime, opts.buffer, opts.nome)
+    payloadJson = JSON.stringify({ media })
+  } catch (e) {
+    console.error('[baileys] falha ao guardar mídia no painel', e)
+  }
   await prisma.mensagem.create({
     data: {
       empresaId,
@@ -727,6 +766,7 @@ export async function sendBaileysMedia(
       tipo: opts.tipo,
       texto: opts.caption || opts.nome,
       status: 'sent',
+      payloadJson,
     },
   })
   try {

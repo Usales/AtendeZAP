@@ -186,13 +186,14 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     return enriched
   })
 
+  // Soft-toggle: nunca apaga automações, clientes, pedidos, catálogo etc.
   app.patch('/api/empresas/:id', { preHandler: [requireAuth] }, async (req, reply) => {
     if (req.user!.perfil !== 'super_admin') return reply.code(403).send({ error: 'Só super_admin' })
     const { id } = req.params as { id: string }
     const body = req.body as { ativa?: boolean; plano?: string; nome?: string }
     const row = await prisma.empresa.findUnique({ where: { id } })
     if (!row) return reply.code(404).send({ error: 'Empresa não encontrada' })
-    return prisma.empresa.update({
+    const updated = await prisma.empresa.update({
       where: { id },
       data: {
         ...(typeof body.ativa === 'boolean' ? { ativa: body.ativa } : {}),
@@ -200,6 +201,8 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         ...(body.nome ? { nome: body.nome } : {}),
       },
     })
+    if (typeof body.ativa === 'boolean') invalidateTenantCache()
+    return updated
   })
 
   app.get('/api/clientes', { preHandler: [requireAuth] }, async (req, reply) => {
@@ -683,8 +686,8 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     try {
       const body = (req.body ?? {}) as { force?: boolean }
       const { startLink, waitForQrOrOpen } = await import('../baileys/manager.js')
-      // clique no painel sempre limpa credenciais → QR novo (evita “conectado fantasma”)
-      await startLink(req.empresaId!, { force: body.force !== false })
+      // force=true → apaga credenciais e pede QR novo; default = retomar sessão em disco
+      await startLink(req.empresaId!, { force: body.force === true })
       const link = await waitForQrOrOpen(req.empresaId!)
       invalidateTenantCache()
       return link
@@ -1423,6 +1426,16 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       orderBy: { createdAt: 'asc' },
       take: 300,
     })
+    const { parseMsgMedia, msgMediaUrl } = await import('../msg-media.js')
+    const mensagensDto = mensagens.map((m) => {
+      const media = parseMsgMedia(m.payloadJson)
+      return {
+        ...m,
+        mediaUrl: media ? msgMediaUrl(m.id) : null,
+        mediaMime: media?.mime ?? null,
+        mediaNome: media?.nome ?? null,
+      }
+    })
     const notas = await prisma.notaInterna.findMany({
       where: { conversaId: id },
       include: { autor: { select: { id: true, nome: true } } },
@@ -1435,7 +1448,7 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     }
     return {
       conversa: enrichConversa({ ...conv, naoLidas: 0 }),
-      mensagens,
+      mensagens: mensagensDto,
       notas: notas.map((n) => ({
         id: n.id,
         texto: n.texto,
@@ -1822,6 +1835,26 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         error: e instanceof Error ? e.message : 'Falha ao enviar no WhatsApp',
       })
     }
+  })
+
+  app.get('/api/mensagens/:id/media', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const row = await prisma.mensagem.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      select: { payloadJson: true, tipo: true, texto: true },
+    })
+    if (!row) return reply.code(404).send({ error: 'Mensagem não encontrada' })
+    const { parseMsgMedia, readMsgMedia } = await import('../msg-media.js')
+    const meta = parseMsgMedia(row.payloadJson)
+    if (!meta) return reply.code(404).send({ error: 'Sem mídia nesta mensagem' })
+    const buf = readMsgMedia(req.empresaId!, meta.file)
+    if (!buf) return reply.code(404).send({ error: 'Arquivo não encontrado' })
+    const nome = meta.nome || row.texto || meta.file
+    return reply
+      .type(meta.mime)
+      .header('Cache-Control', 'private, max-age=3600')
+      .header('Content-Disposition', `inline; filename="${nome.replace(/"/g, '')}"`)
+      .send(buf)
   })
 
   app.post(

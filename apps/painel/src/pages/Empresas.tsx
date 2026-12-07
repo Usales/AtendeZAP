@@ -85,11 +85,25 @@ export function EmpresasPage() {
   }
 
   async function toggleAtiva(e: Empresa) {
-    await api(`/api/empresas/${e.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ ativa: !e.ativa }),
-    })
-    await load()
+    setErro('')
+    setMsg('')
+    if (e.ativa) {
+      const ok = window.confirm(
+        `Desativar “${e.nome}”?\n\n` +
+          'Isso só suspende o plano/comunicação. Automações, clientes, pedidos, catálogo e conversas permanecem salvos. Dá para reativar a qualquer momento.',
+      )
+      if (!ok) return
+    }
+    try {
+      await api(`/api/empresas/${e.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ ativa: !e.ativa }),
+      })
+      setMsg(e.ativa ? `“${e.nome}” desativada — dados preservados.` : `“${e.nome}” reativada.`)
+      await load()
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro ao alterar status')
+    }
   }
 
   function abrirEmpresa(id: string) {

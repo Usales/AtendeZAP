@@ -178,5 +178,9 @@ export async function buildApp() {
   }
 
   await warmTenantCache()
+  // Baileys: socket some no restart; credenciais em disco → religa sozinho
+  void import('./baileys/manager.js')
+    .then(({ resumeSavedLinks }) => resumeSavedLinks())
+    .catch((e) => console.error('[baileys] resume boot', e))
   return app
 }

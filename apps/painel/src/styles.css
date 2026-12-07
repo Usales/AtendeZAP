@@ -976,6 +976,21 @@ input, select, textarea {
   display: block; margin-top: 0.15rem; color: #5a6d63;
   font-size: 0.68rem; text-align: right;
 }
+.bubble-media {
+  display: block; margin: 0.1rem 0 0.35rem; border-radius: 8px; overflow: hidden;
+  max-width: 100%;
+}
+.bubble-media img {
+  display: block; max-width: 100%; max-height: 320px; width: auto; height: auto;
+  object-fit: contain; background: rgba(0,0,0,0.04); vertical-align: middle;
+}
+.bubble-media-audio, .bubble-media-video {
+  display: block; width: 100%; max-width: 280px; margin: 0.1rem 0 0.35rem;
+}
+.bubble-media-doc, .bubble-media-fallback {
+  display: inline-block; margin: 0.15rem 0 0.35rem;
+  font-size: 0.88rem; text-decoration: underline; word-break: break-word;
+}
 .tick { letter-spacing: -0.06em; font-size: 0.78rem; margin-left: 0.2rem; }
 .tick.sent { color: var(--tick-sent); }
 .tick.delivered { color: var(--tick-delivered); }

@@ -55,6 +55,9 @@ type Mensagem = {
   texto: string | null
   status: string | null
   createdAt: string
+  mediaUrl?: string | null
+  mediaMime?: string | null
+  mediaNome?: string | null
 }
 
 type Nota = {
@@ -174,32 +177,22 @@ function iniciais(nome: string) {
     .join('')
 }
 
-function ChatAvatar({
-  foto,
-  nome,
-  online,
-  size,
-}: {
-  foto: string | null
-  nome: string
-  online: boolean
-  size?: 'sm'
-}) {
+function useAuthBlobUrl(url: string | null | undefined) {
   const [src, setSrc] = useState<string | null>(null)
   const [failed, setFailed] = useState(false)
 
   useEffect(() => {
     setFailed(false)
     setSrc(null)
-    if (!foto) return
-    if (foto.startsWith('data:') || /^https?:\/\//i.test(foto)) {
-      setSrc(foto)
+    if (!url) return
+    if (url.startsWith('data:') || /^https?:\/\//i.test(url)) {
+      setSrc(url)
       return
     }
     let objectUrl = ''
     let cancelled = false
     ;(async () => {
-      const res = await fetch(foto, { headers: authFetchHeaders(), credentials: 'include' })
+      const res = await fetch(url, { headers: authFetchHeaders(), credentials: 'include' })
       if (!res.ok || cancelled) {
         if (!cancelled) setFailed(true)
         return
@@ -213,14 +206,55 @@ function ChatAvatar({
       cancelled = true
       if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
-  }, [foto])
+  }, [url])
 
+  return { src, failed, setFailed }
+}
+
+function ChatAvatar({
+  foto,
+  nome,
+  online,
+  size,
+}: {
+  foto: string | null
+  nome: string
+  online: boolean
+  size?: 'sm'
+}) {
+  const { src, failed, setFailed } = useAuthBlobUrl(foto)
   const showImg = Boolean(src) && !failed
   return (
     <div className={`appchat-ava ${online ? 'online' : ''} ${size || ''}`}>
       {showImg ? <img src={src!} alt="" onError={() => setFailed(true)} /> : iniciais(nome)}
       {online && <span className="dot-online" />}
     </div>
+  )
+}
+
+function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; nome: string | null }) {
+  const { src, failed, setFailed } = useAuthBlobUrl(url)
+  const isImg = (mime || '').startsWith('image/')
+  if (failed || !src) {
+    return <div className="bubble-media-fallback">{nome || 'Mídia'}</div>
+  }
+  if (isImg) {
+    return (
+      <a className="bubble-media" href={src} target="_blank" rel="noreferrer">
+        <img src={src} alt={nome || ''} onError={() => setFailed(true)} />
+      </a>
+    )
+  }
+  if ((mime || '').startsWith('audio/')) {
+    return <audio className="bubble-media-audio" controls src={src} preload="metadata" />
+  }
+  if ((mime || '').startsWith('video/')) {
+    return <video className="bubble-media-video" controls src={src} preload="metadata" />
+  }
+  return (
+    <a className="bubble-media-doc" href={src} target="_blank" rel="noreferrer" download={nome || undefined}>
+      {nome || 'Documento'}
+    </a>
   )
 }
 
@@ -603,7 +637,11 @@ export function ConversasPage() {
     setQrOpen(true)
     setWaErro('')
     try {
-      await loadWa()
+      const link = await loadWa()
+      // Se caiu no restart da API, tenta retomar credenciais em disco (sem apagar sessão)
+      if (link && link.status !== 'open' && link.status !== 'qr' && link.status !== 'connecting') {
+        await waConectar(false)
+      }
     } catch (e) {
       setWaErro(e instanceof Error ? e.message : 'Falha ao carregar status')
     }
@@ -1260,7 +1298,22 @@ export function ConversasPage() {
                   <div key={m.id} className="msg-block">
                     {showDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
                     <div className={`bubble ${m.direcao === 'out' ? 'out' : 'in'} ${m.tipo === 'blocked_24h' ? 'blocked' : ''} ${m.tipo === 'system' ? 'system' : ''}`}>
-                      <div>{m.texto || `[${m.tipo}]`}</div>
+                      {m.mediaUrl && (
+                        <BubbleMedia url={m.mediaUrl} mime={m.mediaMime || null} nome={m.mediaNome || m.texto} />
+                      )}
+                      {(() => {
+                        const caption = (m.texto || '').trim()
+                        const nome = (m.mediaNome || '').trim()
+                        const hideNameOnly =
+                          Boolean(m.mediaUrl) &&
+                          caption &&
+                          nome &&
+                          caption === nome &&
+                          (m.tipo === 'image' || m.tipo === 'video' || m.tipo === 'document')
+                        if (hideNameOnly) return null
+                        if (!caption && m.mediaUrl) return null
+                        return <div>{caption || `[${m.tipo}]`}</div>
+                      })()}
                       <small>
                         {new Date(m.createdAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
                         {m.direcao === 'out' && <span className={tickClass(m.status)}> {ticks(m.status)}</span>}
@@ -1420,7 +1473,10 @@ export function ConversasPage() {
             ) : wa?.status === 'open' ? (
               <p className="ok">Sessão ativa.</p>
             ) : (
-              <p className="muted">Clique em Conectar para gerar o QR.</p>
+              <p className="muted">
+                Desconectado após restart do servidor? Use <strong>Conectar</strong> (com “Manter ligação”)
+                para retomar. <strong>Reiniciar</strong> apaga a sessão e pede QR novo.
+              </p>
             )}
             <label className="popsing-check">
               <input type="checkbox" checked={manterLigacao} onChange={(e) => toggleManterLigacao(e.target.checked)} />

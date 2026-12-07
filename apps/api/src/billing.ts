@@ -121,6 +121,21 @@ export class OutboundBlockedError extends Error {
 export async function assertOutboundAllowed(empresaId: string) {
   const e = await prisma.empresa.findUnique({ where: { id: empresaId } })
   if (!e) throw new Error('Empresa não encontrada')
+  // Empresa.inativa = plano desligado: bloqueia envio, preserva todos os dados.
+  if (!e.ativa) {
+    throw new OutboundBlockedError({
+      situacao: 'suspensa',
+      situacaoBase: 'suspensa',
+      podeComunicar: false,
+      motivoBloqueio: 'Empresa desativada',
+      trialFim: trialEnd(e),
+      pagoAte: e.pagoAte,
+      cicloDiaIni: e.cicloDiaIni,
+      cicloDiaFim: e.cicloDiaFim,
+      disponivelDe: e.disponivelDe,
+      disponivelAte: e.disponivelAte,
+    })
+  }
   const snap = resolveBilling(e)
   if (!snap.podeComunicar) throw new OutboundBlockedError(snap)
   return snap
