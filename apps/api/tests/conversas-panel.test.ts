@@ -43,13 +43,16 @@ describe('painel conversas etapa 4', () => {
     app = await buildApp()
     await app.ready()
 
+    const senha = process.env.PAINEL_SENHA_INICIAL || 'admin123'
     const login = await app.inject({
       method: 'POST',
       url: '/api/auth/login',
-      payload: { email: 'dono@donsalerno.local', senha: 'admin123' },
+      payload: { email: 'dono@donsalerno.local', senha },
     })
     assert.equal(login.statusCode, 200)
-    token = login.json().token
+    const cookie = login.cookies.find((c) => c.name === 'az_session')
+    assert.ok(cookie?.value, 'cookie az_session')
+    token = cookie!.value
 
     const t = await tenantByPhoneNumberId(env.donSalerno.phoneNumberId)
     assert.ok(t)
@@ -65,7 +68,7 @@ describe('painel conversas etapa 4', () => {
     const list = await app.inject({
       method: 'GET',
       url: '/api/conversas?filtro=humano',
-      headers: { authorization: `Bearer ${token}`, 'x-empresa-id': empresaId },
+      headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
     })
     assert.equal(list.statusCode, 200)
     const rows = list.json() as { id: string; telefone: string; atendimentoHumano: boolean }[]
@@ -76,7 +79,7 @@ describe('painel conversas etapa 4', () => {
     const send = await app.inject({
       method: 'POST',
       url: `/api/conversas/${mine.id}/responder`,
-      headers: { authorization: `Bearer ${token}`, 'x-empresa-id': empresaId },
+      headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
       payload: { texto: 'Olá, sou o atendente' },
     })
     assert.equal(send.statusCode, 200)
@@ -85,7 +88,7 @@ describe('painel conversas etapa 4', () => {
     const back = await app.inject({
       method: 'POST',
       url: `/api/conversas/${mine.id}/devolver`,
-      headers: { authorization: `Bearer ${token}`, 'x-empresa-id': empresaId },
+      headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
       payload: {},
     })
     assert.equal(back.statusCode, 200)
@@ -105,7 +108,7 @@ describe('painel conversas etapa 4', () => {
     const res = await app.inject({
       method: 'POST',
       url: `/api/conversas/${conv.id}/responder`,
-      headers: { authorization: `Bearer ${token}`, 'x-empresa-id': empresaId },
+      headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
       payload: { atalhoId: atalho.id },
     })
     assert.equal(res.statusCode, 200)
@@ -127,7 +130,7 @@ describe('painel conversas etapa 4', () => {
     const block = await app.inject({
       method: 'POST',
       url: `/api/conversas/${conv.id}/bloquear`,
-      headers: { authorization: `Bearer ${token}`, 'x-empresa-id': empresaId },
+      headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
       payload: {},
     })
     assert.equal(block.statusCode, 200)
@@ -137,7 +140,7 @@ describe('painel conversas etapa 4', () => {
     const end = await app.inject({
       method: 'POST',
       url: `/api/conversas/${conv.id}/encerrar`,
-      headers: { authorization: `Bearer ${token}`, 'x-empresa-id': empresaId },
+      headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
       payload: {},
     })
     assert.equal(end.statusCode, 200)
@@ -147,7 +150,7 @@ describe('painel conversas etapa 4', () => {
     const list = await app.inject({
       method: 'GET',
       url: '/api/conversas',
-      headers: { authorization: `Bearer ${token}`, 'x-empresa-id': empresaId },
+      headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
     })
     assert.equal(list.statusCode, 200)
     const rows = list.json() as { id: string }[]
@@ -156,7 +159,7 @@ describe('painel conversas etapa 4', () => {
     await app.inject({
       method: 'POST',
       url: `/api/conversas/${conv.id}/desbloquear`,
-      headers: { authorization: `Bearer ${token}`, 'x-empresa-id': empresaId },
+      headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
       payload: {},
     })
   })

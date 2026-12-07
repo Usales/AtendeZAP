@@ -2,9 +2,7 @@ import { createHash, randomBytes, scryptSync, timingSafeEqual } from 'node:crypt
 import { SignJWT, jwtVerify } from 'jose'
 import { env } from './config.js'
 
-const JWT_SECRET = new TextEncoder().encode(
-  process.env.JWT_SECRET || 'atendezap-dev-secret-change-me',
-)
+const JWT_SECRET = new TextEncoder().encode(env.jwtSecret)
 
 export type AuthUser = {
   id: string
@@ -86,5 +84,3 @@ export function resolveEmpresaId(user: AuthUser, headerEmpresaId?: string): stri
   }
   return user.empresaId
 }
-
-void env // keep config side-effect load

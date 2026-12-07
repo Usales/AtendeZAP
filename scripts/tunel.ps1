@@ -14,7 +14,7 @@ if (-not $cloudflared) {
   if (-not $cloudflared) { throw 'Instale cloudflared e reabra o terminal.' }
 }
 
-Write-Host 'Túnel rápido Cloudflare → http://127.0.0.1:3000' -ForegroundColor Cyan
+Write-Host 'Túnel RÁPIDO (URL muda a cada restart) → http://127.0.0.1:3000' -ForegroundColor Cyan
+Write-Host 'NÃO use trycloudflare com cliente pagante. Para URL fixa: scripts\tunel-nomeado.ps1' -ForegroundColor Red
 Write-Host 'Deixe este terminal aberto. A URL https://….trycloudflare.com aparece abaixo.' -ForegroundColor Yellow
-Write-Host 'Com a API rodando (scripts\servidor.ps1), abra essa URL no celular/fora da rede.' -ForegroundColor Yellow
 cloudflared tunnel --url http://127.0.0.1:3000

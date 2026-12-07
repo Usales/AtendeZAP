@@ -176,36 +176,65 @@ async function main() {
   })
 
   const don = await prisma.empresa.findUniqueOrThrow({ where: { slug: 'don-salerno' } })
-  const senhaPadrao = env('PAINEL_SENHA_INICIAL', 'admin123')
+  const isProd =
+    process.env.ATENDEZAP_PROD === '1' ||
+    process.env.NODE_ENV === 'production' ||
+    process.env.AZ_PROD === '1'
+  const senhaPadrao = process.env.PAINEL_SENHA_INICIAL || (isProd ? '' : 'admin123')
+  if (!senhaPadrao || senhaPadrao.length < 8) {
+    throw new Error(
+      'PAINEL_SENHA_INICIAL obrigatória (≥8) para criar usuários do seed. Em produção não use senha fraca.',
+    )
+  }
+  if (isProd && (senhaPadrao === 'admin123' || senhaPadrao.length < 12)) {
+    throw new Error('Em produção PAINEL_SENHA_INICIAL deve ter ≥12 caracteres e não ser admin123.')
+  }
   const senhaHash = hashPassword(senhaPadrao)
 
-  await prisma.usuarioPainel.upsert({
-    where: { email: 'admin@atendezap.local' },
-    create: {
-      email: 'admin@atendezap.local',
-      nome: 'Super Admin',
-      perfil: 'super_admin',
-      senhaHash,
-      empresaId: null,
-    },
-    update: { senhaHash, perfil: 'super_admin' },
-  })
+  // Não sobrescreve senha de quem já existe (evita reset acidental em prod).
+  const admin = await prisma.usuarioPainel.findUnique({ where: { email: 'admin@atendezap.local' } })
+  if (!admin) {
+    await prisma.usuarioPainel.create({
+      data: {
+        email: 'admin@atendezap.local',
+        nome: 'Super Admin',
+        perfil: 'super_admin',
+        senhaHash,
+        empresaId: null,
+      },
+    })
+  } else {
+    await prisma.usuarioPainel.update({
+      where: { id: admin.id },
+      data: { perfil: 'super_admin' },
+    })
+  }
 
-  await prisma.usuarioPainel.upsert({
-    where: { email: 'dono@donsalerno.local' },
-    create: {
-      email: 'dono@donsalerno.local',
-      nome: 'Dono Don Salerno',
-      perfil: 'dono',
-      senhaHash,
-      empresaId: don.id,
-    },
-    update: { senhaHash, perfil: 'dono', empresaId: don.id },
-  })
+  const dono = await prisma.usuarioPainel.findUnique({ where: { email: 'dono@donsalerno.local' } })
+  if (!dono) {
+    await prisma.usuarioPainel.create({
+      data: {
+        email: 'dono@donsalerno.local',
+        nome: 'Dono Don Salerno',
+        perfil: 'dono',
+        senhaHash,
+        empresaId: don.id,
+      },
+    })
+  } else {
+    await prisma.usuarioPainel.update({
+      where: { id: dono.id },
+      data: { perfil: 'dono', empresaId: don.id },
+    })
+  }
 
   console.log('Seed OK: don-salerno + empresa-demo')
-  console.log(`Painel: admin@atendezap.local / ${senhaPadrao}`)
-  console.log(`Painel: dono@donsalerno.local / ${senhaPadrao}`)
+  if (isProd) {
+    console.log('Usuários seed: admin@atendezap.local / dono@donsalerno.local (senha NÃO exibida)')
+  } else {
+    console.log(`Painel DEV: admin@atendezap.local / (PAINEL_SENHA_INICIAL)`)
+    console.log(`Painel DEV: dono@donsalerno.local / (PAINEL_SENHA_INICIAL)`)
+  }
 }
 
 main()

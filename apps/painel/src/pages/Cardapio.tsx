@@ -1,5 +1,5 @@
 import { FormEvent, PointerEvent, useEffect, useMemo, useRef, useState } from 'react'
-import { api, getEmpresaId, getToken } from '../api'
+import { api, authFetchHeaders } from '../api'
 
 type Cat = { id: string; nome: string; slug: string; ordem: number }
 
@@ -137,12 +137,10 @@ function ItemFoto({
       return
     }
     ;(async () => {
-      const headers = new Headers()
-      const token = getToken()
-      const empresaId = getEmpresaId()
-      if (token) headers.set('Authorization', `Bearer ${token}`)
-      if (empresaId) headers.set('X-Empresa-Id', empresaId)
-      const res = await fetch(`/api/itens/${itemId}/foto`, { headers, credentials: 'include' })
+      const res = await fetch(`/api/itens/${itemId}/foto`, {
+        headers: authFetchHeaders(),
+        credentials: 'include',
+      })
       if (!res.ok || cancelled) return
       const blob = await res.blob()
       objectUrl = URL.createObjectURL(blob)

@@ -1,6 +1,6 @@
 import { FormEvent, useEffect, useId, useState } from 'react'
-import { Navigate, useNavigate } from 'react-router-dom'
-import { api, getUser, setSession, type User } from '../api'
+import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { api, getUser, setSession, type PublicInfo, type User } from '../api'
 
 function envLabel() {
   const host = window.location.hostname
@@ -48,12 +48,16 @@ export function LoginPage() {
   const [loading, setLoading] = useState(false)
   const [ready, setReady] = useState(false)
   const [health, setHealth] = useState<'ok' | 'down' | '…'>('…')
+  const [info, setInfo] = useState<PublicInfo | null>(null)
 
   useEffect(() => {
     const t = requestAnimationFrame(() => setReady(true))
     fetch('/health', { credentials: 'include' })
       .then((r) => setHealth(r.ok ? 'ok' : 'down'))
       .catch(() => setHealth('down'))
+    api<PublicInfo>('/api/public/info')
+      .then(setInfo)
+      .catch(() => {})
     return () => cancelAnimationFrame(t)
   }, [])
 
@@ -67,11 +71,11 @@ export function LoginPage() {
       if (senha.length < 8) {
         throw new Error('A senha deve ter pelo menos 8 caracteres')
       }
-      const res = await api<{ token: string; user: User }>('/api/auth/login', {
+      const res = await api<{ user: User }>('/api/auth/login', {
         method: 'POST',
         body: JSON.stringify({ email: email.trim(), senha }),
       })
-      setSession(res.token, res.user)
+      setSession(res.user)
       nav('/')
     } catch (err) {
       setErro(err instanceof Error ? err.message : 'Falha no login')
@@ -167,6 +171,21 @@ export function LoginPage() {
           </button>
 
           <p className="login-hint">Primeiro acesso? Peça o e-mail ao administrador.</p>
+          <p className="login-legal">
+            <Link to="/termos">Termos</Link>
+            {' · '}
+            <Link to="/privacidade">Privacidade</Link>
+            {' · '}
+            <Link to="/aviso-whatsapp">Aviso WhatsApp</Link>
+            {' · '}
+            <Link to="/suporte">Suporte</Link>
+          </p>
+          {info?.supportWhatsapp && (
+            <p className="login-hint">
+              Suporte: WhatsApp {info.supportWhatsapp}
+              {info.supportHours ? ` · ${info.supportHours}` : ''}
+            </p>
+          )}
         </form>
 
         <footer className="login-foot">

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react'
-import { api, getToken, getUser, patchUser, type User } from './api'
+import { api, authFetchHeaders, getUser, patchUser, type User } from './api'
 
 const CROP = 280
 const OUT = 512
@@ -57,11 +57,8 @@ function AvatarImg({ user, className }: { user: User | null; className?: string 
       return
     }
     ;(async () => {
-      const headers = new Headers()
-      const token = getToken()
-      if (token) headers.set('Authorization', `Bearer ${token}`)
       const res = await fetch(user.fotoUrl || `/api/usuarios/${user.id}/foto`, {
-        headers,
+        headers: authFetchHeaders(),
         credentials: 'include',
       })
       if (!res.ok || cancelled) return
@@ -107,11 +104,8 @@ export function UserAvatar({
       return
     }
     ;(async () => {
-      const headers = new Headers()
-      const token = getToken()
-      if (token) headers.set('Authorization', `Bearer ${token}`)
       const res = await fetch(fotoUrl || `/api/usuarios/${userId}/foto`, {
-        headers,
+        headers: authFetchHeaders(),
         credentials: 'include',
       })
       if (!res.ok || cancelled) return

@@ -71,6 +71,8 @@ model UsuarioPainel {
   perfil       String // super_admin | dono | atendente
   fotoFile     String?
   fotoMime     String?
+  aceiteTermosAt  DateTime?
+  aceiteBaileysAt DateTime?
   onlineAt     DateTime?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt

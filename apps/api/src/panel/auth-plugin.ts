@@ -71,12 +71,16 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     }
     const token = await signToken(auth)
     setSessionCookie(req, reply, token)
+    // Sessão = cookie httpOnly. Não devolve JWT no body (XSS).
     return {
-      token,
+      ok: true,
       user: {
         ...auth,
         hasFoto: Boolean(user.fotoFile),
         fotoUrl: user.fotoFile ? usuarioFotoUrl(user.id) : null,
+        precisaAceite: !user.aceiteTermosAt || !user.aceiteBaileysAt,
+        aceiteTermosAt: user.aceiteTermosAt,
+        aceiteBaileysAt: user.aceiteBaileysAt,
       },
     }
   })
@@ -89,15 +93,32 @@ export async function registerAuthRoutes(app: FastifyInstance) {
   app.get('/api/auth/me', { preHandler: [requireAuth] }, async (req) => {
     const row = await prisma.usuarioPainel.findUnique({
       where: { id: req.user!.id },
-      select: { fotoFile: true },
+      select: { fotoFile: true, aceiteTermosAt: true, aceiteBaileysAt: true },
     })
     return {
       user: {
         ...req.user!,
         hasFoto: Boolean(row?.fotoFile),
         fotoUrl: row?.fotoFile ? usuarioFotoUrl(req.user!.id) : null,
+        precisaAceite: !row?.aceiteTermosAt || !row?.aceiteBaileysAt,
+        aceiteTermosAt: row?.aceiteTermosAt ?? null,
+        aceiteBaileysAt: row?.aceiteBaileysAt ?? null,
       },
     }
+  })
+
+  app.post('/api/auth/me/aceite', { preHandler: [requireAuth] }, async (req, reply) => {
+    const body = req.body as { termos?: boolean; baileys?: boolean }
+    if (!body.termos || !body.baileys) {
+      return reply.code(400).send({ error: 'Aceite os Termos e o aviso do WhatsApp (Baileys)' })
+    }
+    const now = new Date()
+    const row = await prisma.usuarioPainel.update({
+      where: { id: req.user!.id },
+      data: { aceiteTermosAt: now, aceiteBaileysAt: now },
+      select: { aceiteTermosAt: true, aceiteBaileysAt: true },
+    })
+    return { ok: true, user: { precisaAceite: false, ...row } }
   })
 
   app.patch('/api/auth/me', { preHandler: [requireAuth] }, async (req, reply) => {
@@ -171,12 +192,11 @@ export async function registerAuthRoutes(app: FastifyInstance) {
 
 export async function requireAuth(req: FastifyRequest, reply: { code: (n: number) => { send: (b: unknown) => unknown } }) {
   const header = req.headers.authorization
-  const q = req.query as { token?: string }
   const cookieTok = (req as FastifyRequest & { cookies?: Record<string, string> }).cookies?.[COOKIE]
+  // Preferência: cookie httpOnly. Bearer só como fallback (dev/legado). Query ?token= removido (vaza em logs).
   const raw =
     (typeof cookieTok === 'string' && cookieTok) ||
-    (header?.startsWith('Bearer ') ? header.slice(7) : '') ||
-    (typeof q.token === 'string' ? q.token : '')
+    (header?.startsWith('Bearer ') ? header.slice(7) : '')
   if (!raw) {
     return reply.code(401).send({ error: 'Não autenticado' })
   }

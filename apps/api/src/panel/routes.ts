@@ -2108,7 +2108,7 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     return { ok: true }
   })
 
-  // seed helper: criar usuário dono (só super_admin)
+  // Criar usuário do painel (dono → só atendente; super_admin → dono|atendente|super_admin)
   app.post('/api/usuarios', { preHandler: [requireAuth] }, async (req, reply) => {
     if (req.user!.perfil !== 'super_admin' && req.user!.perfil !== 'dono') {
       return reply.code(403).send({ error: 'Sem permissão' })
@@ -2123,9 +2123,22 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     if (!body.senha || body.senha.length < 8) {
       return reply.code(400).send({ error: 'Senha deve ter pelo menos 8 caracteres' })
     }
+    const perfil = String(body.perfil || '').trim()
+    const allowed =
+      req.user!.perfil === 'super_admin'
+        ? (['super_admin', 'dono', 'atendente'] as const)
+        : (['atendente'] as const)
+    if (!(allowed as readonly string[]).includes(perfil)) {
+      return reply.code(403).send({
+        error:
+          req.user!.perfil === 'dono'
+            ? 'Dono só pode criar atendente'
+            : 'Perfil inválido',
+      })
+    }
     const empresaId =
       req.user!.perfil === 'super_admin' ? body.empresaId ?? req.empresaId : req.user!.empresaId
-    if (!empresaId && body.perfil !== 'super_admin') {
+    if (!empresaId && perfil !== 'super_admin') {
       return reply.code(400).send({ error: 'empresaId obrigatório' })
     }
     return prisma.usuarioPainel.create({
@@ -2133,10 +2146,82 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         email: body.email.toLowerCase(),
         senhaHash: hashPassword(body.senha),
         nome: body.nome,
-        perfil: body.perfil,
-        empresaId: body.perfil === 'super_admin' ? null : empresaId!,
+        perfil,
+        empresaId: perfil === 'super_admin' ? null : empresaId!,
       },
       select: { id: true, email: true, nome: true, perfil: true, empresaId: true },
     })
+  })
+
+  // LGPD: export JSON da empresa (super_admin ou dono da própria empresa)
+  app.get('/api/lgpd/export', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const empresaId = req.empresaId!
+    if (req.user!.perfil === 'atendente') {
+      return reply.code(403).send({ error: 'Sem permissão' })
+    }
+    if (req.user!.perfil === 'dono' && req.user!.empresaId !== empresaId) {
+      return reply.code(403).send({ error: 'Sem permissão' })
+    }
+    const [empresa, clientes, conversas, pedidos, usuarios] = await Promise.all([
+      prisma.empresa.findUnique({
+        where: { id: empresaId },
+        select: {
+          id: true,
+          nome: true,
+          slug: true,
+          telefone: true,
+          createdAt: true,
+          situacao: true,
+        },
+      }),
+      prisma.cliente.findMany({
+        where: { empresaId },
+        select: {
+          id: true,
+          telefone: true,
+          nome: true,
+          empresaNome: true,
+          tipoContato: true,
+          bloqueado: true,
+          aceitaPromo: true,
+          createdAt: true,
+        },
+      }),
+      prisma.conversas.findMany({
+        where: { empresaId },
+        select: {
+          id: true,
+          telefone: true,
+          estado: true,
+          createdAt: true,
+          updatedAt: true,
+        },
+        take: 5000,
+      }),
+      prisma.pedido.findMany({
+        where: { empresaId },
+        select: {
+          id: true,
+          status: true,
+          totalCentavos: true,
+          createdAt: true,
+          clienteId: true,
+        },
+        take: 5000,
+      }),
+      prisma.usuarioPainel.findMany({
+        where: { empresaId },
+        select: { id: true, email: true, nome: true, perfil: true, createdAt: true },
+      }),
+    ])
+    return {
+      exportadoEm: new Date().toISOString(),
+      aviso: 'Export operacional para atendimento a pedidos LGPD. Guarde com acesso restrito.',
+      empresa,
+      clientes,
+      conversas,
+      pedidos,
+      usuarios,
+    }
   })
 }

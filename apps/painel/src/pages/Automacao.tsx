@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, getToken, getEmpresaId } from '../api'
+import { api, authFetchHeaders } from '../api'
 
 type BlocoAnexo = {
   id: string
@@ -127,13 +127,8 @@ function AnexoThumb({ blocoId, anexo }: { blocoId: string; anexo: BlocoAnexo }) 
     let objectUrl = ''
     let cancelled = false
     ;(async () => {
-      const headers = new Headers()
-      const token = getToken()
-      const empresaId = getEmpresaId()
-      if (token) headers.set('Authorization', `Bearer ${token}`)
-      if (empresaId) headers.set('X-Empresa-Id', empresaId)
       const res = await fetch(`/api/blocos/${blocoId}/anexos/${anexo.id}/file`, {
-        headers,
+        headers: authFetchHeaders(),
         credentials: 'include',
       })
       if (!res.ok || cancelled) return

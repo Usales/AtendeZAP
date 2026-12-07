@@ -8,9 +8,10 @@ import { fileURLToPath } from 'node:url'
 import { tenantByVerifyToken, warmTenantCache } from './tenant-cache.js'
 import { assertSignatureForPayload, processWebhookBody, type WebhookBody } from './webhook-process.js'
 import { registerPanelRoutes } from './panel/routes.js'
+import { env, originAllowed } from './config.js'
+import { checkRateLimit, clientIp } from './rate-limit.js'
 
 function painelDistPath() {
-  // src/ → ../../painel/dist | dist/ → ../../../painel/dist
   const here = dirname(fileURLToPath(import.meta.url))
   const candidates = [
     resolve(here, '../../painel/dist'),
@@ -20,27 +21,42 @@ function painelDistPath() {
 }
 
 export async function buildApp() {
-  const app = Fastify({ logger: true })
+  const app = Fastify({
+    logger: {
+      redact: {
+        paths: [
+          'req.headers.authorization',
+          'req.headers.cookie',
+          'req.query.token',
+          'req.body.senha',
+          'req.body.senhaAtual',
+          'req.body.senhaNova',
+          'req.body.dataBase64',
+          'req.body.accessToken',
+        ],
+        censor: '[Redacted]',
+      },
+    },
+  })
 
   await app.register(cookie)
   await app.register(cors, {
-    // painel servido na mesma origem; libera localhost (Vite) e túneis Cloudflare
     origin: (origin, cb) => {
       if (!origin) return cb(null, true)
-      try {
-        const u = new URL(origin)
-        const ok =
-          u.hostname === 'localhost' ||
-          u.hostname === '127.0.0.1' ||
-          u.hostname.endsWith('.trycloudflare.com') ||
-          u.hostname.endsWith('.atendezap.local')
-        cb(null, ok)
-      } catch {
-        cb(null, false)
-      }
+      cb(null, originAllowed(origin))
     },
     credentials: true,
     allowedHeaders: ['Content-Type', 'Authorization', 'X-Empresa-Id', 'X-Hub-Signature-256'],
+  })
+
+  app.addHook('onRequest', async (req, reply) => {
+    const path = req.url.split('?')[0] ?? ''
+    if (!path.startsWith('/api')) return
+    if (path === '/api/public/info') return
+    const ip = clientIp(req as { ip?: string; headers: Record<string, unknown> })
+    if (!checkRateLimit(`api:${ip}`, env.rateLimitPerMin)) {
+      return reply.code(429).send({ error: 'Muitas requisições. Aguarde um minuto.' })
+    }
   })
 
   app.addHook('onSend', async (_req, reply, payload) => {
@@ -48,6 +64,9 @@ export async function buildApp() {
     reply.header('X-Frame-Options', 'DENY')
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin')
     reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+    if (env.isProd) {
+      reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
+    }
     reply.header(
       'Content-Security-Policy',
       "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
@@ -55,7 +74,6 @@ export async function buildApp() {
     return payload
   })
 
-  // JSON: body parseado; rawBody guardado para HMAC do webhook.
   app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (req, body, done) => {
     ;(req as { rawBody?: Buffer }).rawBody = body as Buffer
     const url = req.url?.split('?')[0] ?? ''
@@ -71,7 +89,23 @@ export async function buildApp() {
     }
   })
 
-  app.get('/health', async () => ({ ok: true, service: 'atendezap-api' }))
+  app.get('/health', async () => ({
+    ok: true,
+    service: 'atendezap-api',
+    prod: env.isProd,
+  }))
+
+  app.get('/api/public/info', async () => ({
+    companyName: env.companyName,
+    publicUrl: env.publicUrl || null,
+    supportWhatsapp: env.supportWhatsapp || null,
+    supportTelegram: env.supportTelegram || null,
+    supportHours: env.supportHours,
+    priceLabel: env.priceLabel,
+    maxAtendentes: env.maxAtendentes,
+    maxNumeros: env.maxNumeros,
+    baileysAviso: true,
+  }))
 
   app.get('/webhook', async (req, reply) => {
     const q = req.query as Record<string, string | undefined>
@@ -124,7 +158,6 @@ export async function buildApp() {
     await app.register(fastifyStatic, {
       root: painelRoot,
       prefix: '/',
-      // precisa servir /assets/*; false só registra a raiz e o SPA vira tela branca
       wildcard: true,
     })
     app.setNotFoundHandler((req, reply) => {

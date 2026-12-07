@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { api, getEmpresaId, getToken, openEvents } from '../api'
+import { api, authFetchHeaders, openEvents } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
 import { UserAvatar } from '../EditPerfilModal'
 
@@ -199,12 +199,7 @@ function ChatAvatar({
     let objectUrl = ''
     let cancelled = false
     ;(async () => {
-      const headers = new Headers()
-      const token = getToken()
-      const empresaId = getEmpresaId()
-      if (token) headers.set('Authorization', `Bearer ${token}`)
-      if (empresaId) headers.set('X-Empresa-Id', empresaId)
-      const res = await fetch(foto, { headers, credentials: 'include' })
+      const res = await fetch(foto, { headers: authFetchHeaders(), credentials: 'include' })
       if (!res.ok || cancelled) {
         if (!cancelled) setFailed(true)
         return

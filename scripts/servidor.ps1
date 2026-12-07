@@ -11,6 +11,10 @@ powercfg /change standby-timeout-ac 0 2>$null
 powercfg /change hibernate-timeout-ac 0 2>$null
 powercfg /change standby-timeout-dc 0 2>$null
 
+# Endurece runtime (JWT obrigatório forte, HSTS, CORS prod)
+$env:ATENDEZAP_PROD = '1'
+$env:NODE_ENV = 'production'
+
 Write-Host 'Build do painel...' -ForegroundColor Yellow
 npm run build:painel
 if ($LASTEXITCODE -ne 0) { throw 'Falha no build do painel' }

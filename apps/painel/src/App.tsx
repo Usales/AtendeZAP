@@ -14,6 +14,14 @@ import { ConversasPage } from './pages/Conversas'
 import { DashboardPage } from './pages/Dashboard'
 import { CampanhasPage } from './pages/Campanhas'
 import { AvatarImg, EditPerfilModal } from './EditPerfilModal'
+import { AceiteModal } from './AceiteModal'
+import {
+  TermosPage,
+  PrivacidadePage,
+  DpaPage,
+  AvisoWhatsappPage,
+  SuportePage,
+} from './pages/Legal'
 
 type Counts = { andamento: number; foraHora: number }
 type WaBrief = { status: string }
@@ -394,6 +402,11 @@ function Shell({ children }: { children: ReactNode }) {
         empresaNome={empresaNome}
       />
 
+      <AceiteModal
+        open={Boolean(user?.precisaAceite)}
+        onDone={() => setUser(getUser())}
+      />
+
       {/* key remonta páginas ao trocar empresa — sem reload */}
       <main
         key={empresaId}
@@ -416,6 +429,11 @@ export function App() {
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
+      <Route path="/termos" element={<TermosPage />} />
+      <Route path="/privacidade" element={<PrivacidadePage />} />
+      <Route path="/dpa" element={<DpaPage />} />
+      <Route path="/aviso-whatsapp" element={<AvisoWhatsappPage />} />
+      <Route path="/suporte" element={<SuportePage />} />
       <Route path="/" element={<Private><ConversasPage /></Private>} />
       <Route path="/fora-hora" element={<Private><Navigate to="/?fila=fora" replace /></Private>} />
       <Route path="/conversas" element={<Private><Navigate to="/" replace /></Private>} />

@@ -55,10 +55,15 @@ Instale como serviço Windows: `cloudflared service install` (depois de ter o co
 - Autostart do app: rode `scripts\instalar-autostart.ps1` **como Administrador**
 - Deixe o túnel (passo 2 ou 3) também sempre aberto / como serviço
 
-## 5) Segurança
+## 5) Segurança e go-live
 
-- `JWT_SECRET` e `PAINEL_SENHA_INICIAL` já devem estar fortes no `.env` (rode `npx tsx prisma/seed.ts` após mudar a senha)
-- Sessão: cookie `httpOnly` + JWT 12h + logout por ociosidade no painel
-- Backup do banco: `powershell -File .\scripts\backup-db.ps1`
-- Não compartilhe a URL trycloudflare com quem não deve entrar no painel
-- Ainda pendente de infra: URL fixa (Cloudflare nomeado), PC sem suspender, MFA, e-mail de reset
+Guia completo: [`docs/GOLIVE.md`](docs/GOLIVE.md)
+
+- `ATENDEZAP_PROD=1` (o `servidor.ps1` já define) + `JWT_SECRET` ≥32 chars
+- Sessão só em cookie `httpOnly` (sem JWT no `localStorage` / sem `?token=` no SSE)
+- `ALLOW_TRYCLOUDFLARE=0` + `PUBLIC_URL` / `ALLOWED_ORIGINS` no domínio fixo
+- Backup: `scripts\backup-all.ps1` (+ `instalar-backup.ps1`) — inclui DB, `sessions/`, `uploads/`
+- Restore testado: `scripts\restore-backup.ps1 -Stamp …`
+- Monitor: UptimeRobot em `/health` ou `scripts\health-watch.ps1`
+- Túnel fixo: `scripts\tunel-nomeado.ps1` (não use trycloudflare com cliente real)
+- Aceite Termos + Baileys no primeiro login; páginas `/termos` `/privacidade` `/dpa`

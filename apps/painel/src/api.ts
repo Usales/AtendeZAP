@@ -1,4 +1,3 @@
-const TOKEN_KEY = 'az_token'
 const USER_KEY = 'az_user'
 const EMPRESA_KEY = 'az_empresa'
 const IDLE_MS = 8 * 60 * 60 * 1000 // 8h sem interação → logout
@@ -11,6 +10,21 @@ export type User = {
   empresaId: string | null
   hasFoto?: boolean
   fotoUrl?: string | null
+  precisaAceite?: boolean
+  aceiteTermosAt?: string | null
+  aceiteBaileysAt?: string | null
+}
+
+export type PublicInfo = {
+  companyName: string
+  publicUrl: string | null
+  supportWhatsapp: string | null
+  supportTelegram: string | null
+  supportHours: string
+  priceLabel: string
+  maxAtendentes: number
+  maxNumeros: number
+  baileysAviso: boolean
 }
 
 let idleTimer: ReturnType<typeof setTimeout> | null = null
@@ -31,16 +45,11 @@ if (typeof window !== 'undefined') {
       bumpIdle()
     })
   }
+  // limpa JWT legado no localStorage (sessão agora é cookie httpOnly)
+  localStorage.removeItem('az_token')
 }
 
-/** Token em memória/local só como fallback; preferência: cookie httpOnly. */
-export function getToken() {
-  return localStorage.getItem(TOKEN_KEY)
-}
-
-export function setSession(token: string, user: User) {
-  // mantém token local só para fetches que ainda montam Authorization (ex.: blob de foto)
-  localStorage.setItem(TOKEN_KEY, token)
+export function setSession(user: User) {
   localStorage.setItem(USER_KEY, JSON.stringify(user))
   if (user.empresaId) localStorage.setItem(EMPRESA_KEY, user.empresaId)
   bumpIdle()
@@ -76,9 +85,9 @@ export function setEmpresaId(id: string) {
 
 export function logout() {
   if (idleTimer) clearTimeout(idleTimer)
-  localStorage.removeItem(TOKEN_KEY)
   localStorage.removeItem(USER_KEY)
   localStorage.removeItem(EMPRESA_KEY)
+  localStorage.removeItem('az_token')
   void fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {})
 }
 
@@ -86,13 +95,19 @@ export function isLoggedIn() {
   return Boolean(getUser())
 }
 
+/** Headers para fetch de blob/foto — auth via cookie httpOnly. */
+export function authFetchHeaders(): Headers {
+  const headers = new Headers()
+  const empresaId = getEmpresaId()
+  if (empresaId) headers.set('X-Empresa-Id', empresaId)
+  return headers
+}
+
 export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   const headers = new Headers(init.headers)
   if (!(init.body instanceof FormData) && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
-  const token = getToken()
-  if (token) headers.set('Authorization', `Bearer ${token}`)
   const empresaId = getEmpresaId()
   if (empresaId) headers.set('X-Empresa-Id', empresaId)
 
@@ -108,14 +123,12 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T
 }
 
-/** SSE: cookie httpOnly cobre auth; empresaId na query. */
+/** SSE: cookie httpOnly + empresaId na query (sem token na URL). */
 export function openEvents(onEvent: (name: string, data: unknown) => void): () => void {
   const empresaId = getEmpresaId()
-  const token = getToken()
   if (!empresaId) return () => {}
   const q = new URLSearchParams({ empresaId })
-  // fallback se cookie ainda não estiver disponível no EventSource
-  if (token) q.set('token', token)
+  // same-origin (ou proxy Vite) envia cookie httpOnly automaticamente
   const es = new EventSource(`/api/events?${q}`)
   for (const name of ['inbox', 'presence', 'receipt', 'wa', 'hello', 'ping']) {
     es.addEventListener(name, (ev) => {
