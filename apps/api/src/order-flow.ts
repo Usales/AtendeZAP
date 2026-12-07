@@ -9,11 +9,51 @@ import {
   totalPedido,
   type CartItem,
   type OrderCtx,
+  type SmartQuizOpcao,
+  type SmartQuizPergunta,
 } from './order-context.js'
+import { matchCatalogFromText, parseTamanhoFromText, tamanhoLabels } from './catalog-match.js'
+import { matchEnqueteOption } from './automacao-fluxo.js'
 import { statusLoja } from './store-status.js'
 import type { TenantSnap } from './tenant-cache.js'
 import { sendButtons, sendList, sendText } from './wa-ui.js'
 import type { Incoming } from './incoming.js'
+
+const DEFAULT_SMART_PROMPT =
+  'Perfeito! Pode me dizer o *sabor* e o *tamanho*?\n' +
+  'Ex.: Calabresa G · Margherita M · Pepperoni P\n' +
+  'Se preferir, mande só o sabor que eu pergunto o tamanho.'
+
+/** Callback p/ ramificar opção do quiz → nó da automação (sem import circular). */
+type QuizBranchFn = (convId: string, stepId: string, ctx: OrderCtx) => Promise<void>
+let quizBranchHandler: QuizBranchFn | null = null
+
+export function setQuizBranchHandler(fn: QuizBranchFn | null) {
+  quizBranchHandler = fn
+}
+
+function normalizeQuizOpcoes(raw: unknown): SmartQuizOpcao[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item, i) => {
+      if (typeof item === 'string') {
+        const texto = item.trim()
+        if (!texto) return null
+        return { id: `o${i}`, texto, nextStepId: null as string | null }
+      }
+      if (!item || typeof item !== 'object') return null
+      const o = item as Record<string, unknown>
+      const texto = String(o.texto ?? '').trim()
+      if (!texto) return null
+      return {
+        id: String(o.id || `o${i}`),
+        texto,
+        nextStepId: o.nextStepId ? String(o.nextStepId) : null,
+      }
+    })
+    .filter((x): x is SmartQuizOpcao => Boolean(x))
+    .slice(0, 24)
+}
 
 const PAGE = 8 // deixa 2 slots p/ "Ver mais" / navegação dentro do limite 10
 
@@ -88,6 +128,261 @@ export async function startOrder(tenant: TenantSnap, to: string, convId: string)
   if (retirada) buttons.push({ id: 'tipo_retirada', title: 'Retirada' })
   await save(convId, 'pedido_tipo', ctx)
   await sendButtons(tenant, to, 'Seu pedido é para entrega ou retirada?', buttons)
+}
+
+function draftPronto(ctx: OrderCtx) {
+  return Boolean(
+    ctx.fromSmartPedido &&
+      ctx.draft.itemId &&
+      ctx.draft.nome &&
+      ctx.draft.tamanho &&
+      ctx.draft.precoUnitCentavos != null,
+  )
+}
+
+async function afterEnderecoOrTipo(tenant: TenantSnap, to: string, convId: string, ctx: OrderCtx) {
+  if (draftPronto(ctx)) {
+    await askAdicionais(tenant, to, convId, ctx)
+    return
+  }
+  await askCategorias(tenant, to, convId, ctx)
+}
+
+async function askTipoPedido(tenant: TenantSnap, to: string, convId: string, ctx: OrderCtx) {
+  const cfg = await getConfig(tenant.empresaId)
+  const entrega = cfg?.entregaAtiva !== false
+  const retirada = cfg?.retiradaAtiva !== false
+  const buttons = []
+  if (entrega) buttons.push({ id: 'tipo_entrega', title: 'Entrega' })
+  if (retirada) buttons.push({ id: 'tipo_retirada', title: 'Retirada' })
+  if (!buttons.length) {
+    await sendText(tenant, to, 'Pedidos desativados no momento. Digite *menu*.')
+    return
+  }
+  await save(convId, 'pedido_tipo', ctx)
+  await sendButtons(tenant, to, 'Seu pedido é para entrega ou retirada?', buttons)
+}
+
+async function askSmartConfirm(tenant: TenantSnap, to: string, convId: string, ctx: OrderCtx) {
+  const nome = ctx.draft.nome || 'item'
+  const tam = ctx.draft.tamanho || '?'
+  const preco =
+    ctx.draft.precoUnitCentavos != null ? ` — ${formatBRL(ctx.draft.precoUnitCentavos)}` : ''
+  await save(convId, 'pedido_smart_confirm', ctx)
+  await sendButtons(tenant, to, `Confirma *${nome}* tamanho *${tam}*${preco}?`, [
+    { id: 'smart_ok', title: 'Sim, confirmar' },
+    { id: 'smart_no', title: 'Não, outro' },
+  ])
+}
+
+async function askSmartTamanho(tenant: TenantSnap, to: string, convId: string, ctx: OrderCtx) {
+  const item = await prisma.item.findFirst({
+    where: { id: ctx.draft.itemId, empresaId: tenant.empresaId, ativo: true },
+  })
+  if (!item) {
+    await beginSmartPedido(tenant, to, convId, 'Me diga o que deseja pedir:')
+    return
+  }
+  let precos: Record<string, number> = {}
+  try {
+    precos = JSON.parse(item.precosJson) as Record<string, number>
+  } catch {
+    precos = {}
+  }
+  const tams = tamanhoLabels(precos)
+  const buttons = tams
+    .slice(0, 3)
+    .map((t) => ({
+      id: `smart_tam_${t}`,
+      title: `${t} ${formatBRL(precos[t]!)}`.slice(0, 20),
+    }))
+  if (!buttons.length) {
+    ctx.draft.tamanho = 'U'
+    ctx.draft.precoUnitCentavos = Object.values(precos)[0] ?? 0
+    await askSmartConfirm(tenant, to, convId, ctx)
+    return
+  }
+  await save(convId, 'pedido_smart_tamanho', ctx)
+  await sendButtons(tenant, to, `Qual o tamanho de *${item.nome}*?`, buttons)
+}
+
+async function applyCatalogHit(
+  tenant: TenantSnap,
+  to: string,
+  convId: string,
+  ctx: OrderCtx,
+  hit: NonNullable<Awaited<ReturnType<typeof matchCatalogFromText>>>,
+) {
+  ctx.fromSmartPedido = true
+  ctx.draft = {
+    categoriaId: hit.categoriaId,
+    itemId: hit.itemId,
+    nome: hit.nome,
+    tamanho: hit.tamanho || undefined,
+    precoUnitCentavos: hit.precoUnitCentavos ?? undefined,
+    adicionais: [],
+  }
+  if (hit.tamanho && hit.precoUnitCentavos != null) {
+    await askSmartConfirm(tenant, to, convId, ctx)
+    return
+  }
+  await askSmartTamanho(tenant, to, convId, ctx)
+}
+
+async function askSmartQuiz(
+  tenant: TenantSnap,
+  to: string,
+  convId: string,
+  ctx: OrderCtx,
+  idx: number,
+) {
+  const perguntas = ctx.smartQuiz || []
+  const q = perguntas[idx]
+  if (!q) {
+    await askSmartTextoLivre(tenant, to, convId, ctx)
+    return
+  }
+  ctx.smartQuizIdx = idx
+  await save(convId, 'pedido_smart_quiz', ctx)
+  const opts = q.opcoes.length
+    ? q.opcoes
+    : [
+        { id: 'o0', texto: 'Opção 1', nextStepId: null },
+        { id: 'o1', texto: 'Opção 2', nextStepId: null },
+      ]
+  const head = q.texto || 'Escolha uma opção:'
+  const longTitle = opts.some((o) => o.texto.length > 24)
+  // WhatsApp: botão ≤3, lista ≤10 e título ≤24 — acima disso, menu numerado.
+  if (opts.length <= 3 && !longTitle) {
+    await sendButtons(
+      tenant,
+      to,
+      head,
+      opts.map((o, i) => ({ id: `smart_quiz_${idx}_${i}`, title: o.texto.slice(0, 20) })),
+    )
+  } else if (opts.length <= 10 && !longTitle) {
+    await sendList(
+      tenant,
+      to,
+      head,
+      'Ver opções',
+      opts.map((o, i) => ({ id: `smart_quiz_${idx}_${i}`, title: o.texto.slice(0, 24) })),
+    )
+  } else {
+    const lines = opts.map((o, i) => `${i + 1}) ${o.texto}`).join('\n')
+    await sendText(tenant, to, `${head}\n\n${lines}\n\n_Responda com o *número* ou o nome._`)
+  }
+}
+
+async function advanceSmartQuiz(
+  tenant: TenantSnap,
+  to: string,
+  convId: string,
+  ctx: OrderCtx,
+  qi: number,
+  oi: number,
+) {
+  const perguntas = ctx.smartQuiz || []
+  const q = perguntas[qi]
+  const opt = q?.opcoes[oi]
+  if (!q || !opt) {
+    await sendText(tenant, to, 'Opção inválida. Escolha um dos botões.')
+    return
+  }
+  ctx.smartQuizRespostas = [
+    ...(ctx.smartQuizRespostas || []),
+    { pergunta: q.texto, resposta: opt.texto },
+  ]
+  if (opt.nextStepId && quizBranchHandler) {
+    await save(convId, 'pedido_smart_quiz', ctx)
+    await quizBranchHandler(convId, opt.nextStepId, ctx)
+    return
+  }
+  const next = qi + 1
+  if (next < perguntas.length) {
+    await askSmartQuiz(tenant, to, convId, ctx, next)
+  } else {
+    await askSmartTextoLivre(tenant, to, convId, ctx)
+  }
+}
+
+async function askSmartTextoLivre(
+  tenant: TenantSnap,
+  to: string,
+  convId: string,
+  ctx: OrderCtx,
+) {
+  const respostas = ctx.smartQuizRespostas || []
+  const quizHint =
+    respostas.length > 0
+      ? '\n\n_Já anotado:_\n' + respostas.map((r) => `• ${r.pergunta}: *${r.resposta}*`).join('\n')
+      : ''
+  const body = ((ctx.smartPrompt || '').trim() || DEFAULT_SMART_PROMPT) + quizHint
+  await save(convId, 'pedido_smart_texto', ctx)
+  await sendText(tenant, to, body)
+}
+
+/**
+ * Pedido pela automação: quiz opcional → casa texto com o cardápio → confirma → tamanho.
+ * `seedText` = última fala do cliente (ex.: veio de uma intenção).
+ */
+export async function beginSmartPedido(
+  tenant: TenantSnap,
+  to: string,
+  convId: string,
+  prompt?: string,
+  seedText?: string,
+  perguntas?: SmartQuizPergunta[],
+  carry?: OrderCtx,
+  automacaoId?: string,
+) {
+  const cfg = await getConfig(tenant.empresaId)
+  const st = statusLoja(cfg)
+  if (!st.ok) {
+    await sendText(tenant, to, st.msg)
+    return
+  }
+  const base =
+    carry?.fromSmartPedido
+      ? {
+          ...emptyOrderCtx(),
+          ...carry,
+          draft: { ...(carry.draft ?? {}), adicionais: carry.draft?.adicionais ?? [] },
+          itens: Array.isArray(carry.itens) ? carry.itens : [],
+          smartQuizRespostas: carry.smartQuizRespostas || [],
+        }
+      : emptyOrderCtx()
+  base.fromSmartPedido = true
+  base.smartPrompt = (prompt || '').trim() || base.smartPrompt || DEFAULT_SMART_PROMPT
+  if (automacaoId) base.smartAutomacaoId = automacaoId
+
+  const seed = (seedText || '').trim()
+  if (seed && !(carry?.smartQuizRespostas?.length)) {
+    const hit = await matchCatalogFromText(tenant.empresaId, seed)
+    if (hit) {
+      await applyCatalogHit(tenant, to, convId, base, hit)
+      return
+    }
+  }
+
+  const quiz = (perguntas || [])
+    .map((p) => ({
+      id: String(p.id || ''),
+      texto: String(p.texto || '').trim(),
+      opcoes: normalizeQuizOpcoes(p.opcoes),
+    }))
+    .filter((p) => p.texto && p.opcoes.length >= 2)
+    .slice(0, 8)
+
+  if (quiz.length) {
+    base.smartQuiz = quiz
+    base.smartQuizIdx = 0
+    if (!carry?.fromSmartPedido) base.smartQuizRespostas = []
+    await askSmartQuiz(tenant, to, convId, base, 0)
+    return
+  }
+
+  await askSmartTextoLivre(tenant, to, convId, base)
 }
 
 async function askEndereco(tenant: TenantSnap, to: string, convId: string, ctx: OrderCtx) {
@@ -256,12 +551,101 @@ async function askResumo(tenant: TenantSnap, to: string, convId: string, ctx: Or
   ])
 }
 
+function priceFromAnswer(text: string): number | null {
+  const m = text.match(/R\$\s*([\d.]+,\d{2}|\d+,\d{2}|\d+)/i)
+  if (!m) return null
+  return parseBRLToCentavos(m[1]!)
+}
+
+function tamanhoFromAnswers(ctx: OrderCtx): string {
+  for (const r of ctx.smartQuizRespostas || []) {
+    const m = r.resposta.match(/(\d+)\s*cm/i)
+    if (m) return `${m[1]}CM`
+    if (/^(35|25|30|40)(cm)?$/i.test(r.resposta.trim())) {
+      return r.resposta.trim().toUpperCase().replace(/CM$/i, '') + 'CM'
+    }
+  }
+  return ctx.draft.tamanho || 'U'
+}
+
+/** Monta itens a partir do carrinho / draft / respostas do quiz da automação. */
+function itensFromAutoCtx(ctx: OrderCtx): CartItem[] {
+  if (ctx.itens.length) return ctx.itens
+  if (ctx.draft.nome && (ctx.draft.itemId || ctx.draft.precoUnitCentavos != null)) {
+    return [
+      {
+        itemId: ctx.draft.itemId || 'draft',
+        nome: ctx.draft.nome,
+        tamanho: ctx.draft.tamanho || tamanhoFromAnswers(ctx),
+        quantidade: 1,
+        precoUnitCentavos: ctx.draft.precoUnitCentavos ?? 0,
+        adicionais: ctx.draft.adicionais || [],
+      },
+    ]
+  }
+  const out: CartItem[] = []
+  const tam = tamanhoFromAnswers(ctx)
+  for (const r of ctx.smartQuizRespostas || []) {
+    const preco = priceFromAnswer(r.resposta)
+    const looksProduct =
+      preco != null || /pizza|sabor|mussarela|calabresa|marguerita|portuguesa/i.test(r.resposta)
+    if (!looksProduct) continue
+    const nome = r.resposta.replace(/\s*[—–-]\s*R\$.*$/i, '').trim() || r.resposta
+    out.push({
+      itemId: 'quiz',
+      nome: nome.slice(0, 120),
+      tamanho: tam,
+      quantidade: 1,
+      precoUnitCentavos: preco ?? 0,
+      adicionais: [],
+    })
+  }
+  if (!out.length && (ctx.smartQuizRespostas || []).length) {
+    out.push({
+      itemId: 'quiz',
+      nome: (ctx.smartQuizRespostas || []).map((r) => r.resposta).join(' · ').slice(0, 120),
+      tamanho: tam,
+      quantidade: 1,
+      precoUnitCentavos: 0,
+      adicionais: [],
+    })
+  }
+  return out
+}
+
+function quizObs(ctx: OrderCtx): string | null {
+  const quiz = (ctx.smartQuizRespostas || [])
+    .map((r) => `${r.pergunta}: ${r.resposta}`)
+    .join('\n')
+  const parts = [quiz, ctx.observacoes?.trim()].filter(Boolean)
+  return parts.length ? parts.join('\n\n').slice(0, 2000) : null
+}
+
+function renderPedidoMsg(
+  template: string,
+  vars: { numero: number; total: string; pix?: string; tempoMin?: number; tipo?: string },
+) {
+  let body = template
+    .replace(/#\{numero\}/gi, String(vars.numero))
+    .replace(/#\{total\}/gi, vars.total)
+    .replace(/#\{tempo\}/gi, vars.tempoMin != null ? String(vars.tempoMin) : '')
+    .replace(/#\{tipo\}/gi, vars.tipo || '')
+  if (vars.pix && !body.includes(vars.pix)) {
+    // placeholder opcional
+    body = body.replace(/#\{pix\}/gi, vars.pix)
+  } else {
+    body = body.replace(/#\{pix\}/gi, vars.pix || '')
+  }
+  return body.trim()
+}
+
 async function commitPedido(
   tenant: TenantSnap,
   to: string,
   convId: string,
   clienteId: string,
   ctx: OrderCtx,
+  confirmMsg?: string,
 ) {
   const cfg = await getConfig(tenant.empresaId)
   const last = await prisma.pedido.findFirst({
@@ -286,6 +670,7 @@ async function commitPedido(
       enderecoTexto: ctx.endereco ?? null,
       bairroNome: ctx.bairroNome ?? null,
       tempoMin: ctx.tempoMin ?? cfg?.tempoEsperaMin ?? null,
+      lidoEm: null,
       itens: {
         create: ctx.itens.map((i) => ({
           itemId: i.itemId,
@@ -308,6 +693,22 @@ async function commitPedido(
 
   await save(convId, 'idle', emptyOrderCtx())
 
+  const custom = (confirmMsg || '').trim()
+  if (custom) {
+    let body = renderPedidoMsg(custom, {
+      numero: pedido.numero,
+      total: formatBRL(total),
+      pix: ctx.pagamento === 'pix' ? cfg?.chavePix || undefined : undefined,
+      tempoMin: ctx.tipo === 'entrega' ? ctx.tempoMin ?? undefined : undefined,
+      tipo: ctx.tipo ?? 'retirada',
+    })
+    if (ctx.pagamento === 'pix' && cfg?.chavePix && !body.includes(cfg.chavePix)) {
+      body += `\nPix copia e cola:\n${cfg.chavePix}`
+    }
+    await sendText(tenant, to, body)
+    return
+  }
+
   let body = `Pedido *#${pedido.numero}* recebido! Total ${formatBRL(total)}.`
   if (ctx.pagamento === 'pix' && cfg?.chavePix) {
     body += `\nPix copia e cola:\n${cfg.chavePix}`
@@ -317,6 +718,44 @@ async function commitPedido(
   }
   body += '\nDigite *menu* se precisar de algo.'
   await sendText(tenant, to, body)
+}
+
+/**
+ * Ação Finalizar pedido: grava no kanban (Novo) com escolhas do quiz / carrinho.
+ * @returns true se o pedido foi gravado (fluxo pode seguir aos próximos nós).
+ */
+export async function finalizePedidoFromAuto(
+  tenant: TenantSnap,
+  to: string,
+  convId: string,
+  confirmMsg?: string,
+): Promise<boolean> {
+  const conv = await prisma.conversas.findUnique({ where: { id: convId } })
+  if (!conv) {
+    await sendText(tenant, to, 'Não consegui finalizar o pedido. Digite *menu*.')
+    return false
+  }
+  const ctx = parseCtx(conv.contextoJson)
+  const itens = itensFromAutoCtx(ctx)
+  if (!itens.length) {
+    await sendText(
+      tenant,
+      to,
+      'Ainda não tenho os itens do pedido. Volte e escolha o produto, ou digite *menu*.',
+    )
+    return false
+  }
+  const obs = quizObs(ctx)
+  const next: OrderCtx = {
+    ...ctx,
+    fromSmartPedido: true,
+    itens,
+    tipo: ctx.tipo ?? 'retirada',
+    ...(obs ? { observacoes: obs } : {}),
+    taxaCentavos: ctx.taxaCentavos ?? 0,
+  }
+  await commitPedido(tenant, to, convId, conv.clienteId, next, confirmMsg)
+  return true
 }
 
 async function matchBairro(empresaId: string, text: string) {
@@ -346,7 +785,7 @@ async function applyBairro(
     to,
     `${bairro.nome}: taxa ${formatBRL(bairro.taxaCentavos)}, ~${bairro.tempoMin} min, mínimo ${formatBRL(bairro.minimoCentavos)}.`,
   )
-  await askCategorias(tenant, to, convId, ctx)
+  await afterEnderecoOrTipo(tenant, to, convId, ctx)
 }
 
 export async function handleOrderStep(
@@ -365,6 +804,60 @@ export async function handleOrderStep(
   if (incoming.kind === 'button' || incoming.kind === 'list') {
     const id = incoming.id
 
+    if (estado === 'pedido_smart_quiz' && id.startsWith('smart_quiz_')) {
+      const parts = id.split('_')
+      const qi = Number(parts[2])
+      const oi = Number(parts[3])
+      if (Number.isNaN(qi) || Number.isNaN(oi)) {
+        await sendText(tenant, to, 'Opção inválida. Escolha um dos botões.')
+        return true
+      }
+      await advanceSmartQuiz(tenant, to, convId, ctx, qi, oi)
+      return true
+    }
+
+    if (estado === 'pedido_smart_confirm') {
+      if (id === 'smart_ok') {
+        await askTipoPedido(tenant, to, convId, ctx)
+        return true
+      }
+      if (id === 'smart_no') {
+        ctx.draft = { adicionais: [] }
+        await save(convId, 'pedido_smart_texto', ctx)
+        await sendText(
+          tenant,
+          to,
+          'Sem problema. Me diga outro item (ex.: *Margherita M* ou só o sabor).',
+        )
+        return true
+      }
+    }
+
+    if (estado === 'pedido_smart_tamanho' && id.startsWith('smart_tam_')) {
+      const tam = id.slice('smart_tam_'.length)
+      const item = await prisma.item.findFirst({
+        where: { id: ctx.draft.itemId, empresaId: tenant.empresaId, ativo: true },
+      })
+      if (!item) {
+        await beginSmartPedido(tenant, to, convId)
+        return true
+      }
+      let precos: Record<string, number> = {}
+      try {
+        precos = JSON.parse(item.precosJson) as Record<string, number>
+      } catch {
+        precos = {}
+      }
+      if (precos[tam] == null) {
+        await sendText(tenant, to, 'Tamanho inválido. Escolha um dos botões.')
+        return true
+      }
+      ctx.draft.tamanho = tam
+      ctx.draft.precoUnitCentavos = precos[tam]
+      await askSmartConfirm(tenant, to, convId, ctx)
+      return true
+    }
+
     if (estado === 'pedido_tipo') {
       if (id === 'tipo_entrega') {
         ctx.tipo = 'entrega'
@@ -376,7 +869,7 @@ export async function handleOrderStep(
         ctx.taxaCentavos = 0
         const cfg = await getConfig(tenant.empresaId)
         ctx.tempoMin = cfg?.tempoEsperaMin ?? 30
-        await askCategorias(tenant, to, convId, ctx)
+        await afterEnderecoOrTipo(tenant, to, convId, ctx)
         return true
       }
     }
@@ -544,7 +1037,7 @@ export async function handleOrderStep(
         ctx.endereco = undefined
         const cfg = await getConfig(tenant.empresaId)
         ctx.tempoMin = cfg?.tempoEsperaMin ?? 30
-        await askCategorias(tenant, to, convId, ctx)
+        await afterEnderecoOrTipo(tenant, to, convId, ctx)
         return true
       }
       if (id === 'fora_menu') {
@@ -564,6 +1057,69 @@ export async function handleOrderStep(
         return true
       }
     }
+  }
+
+  // Quiz do Iniciar pedido (texto em vez de botão)
+  if (estado === 'pedido_smart_quiz' && incoming.kind === 'text') {
+    const idx = ctx.smartQuizIdx ?? 0
+    const perguntas = ctx.smartQuiz || []
+    const q = perguntas[idx]
+    if (!q) {
+      await askSmartTextoLivre(tenant, to, convId, ctx)
+      return true
+    }
+    const oi = matchEnqueteOption(
+      incoming.text,
+      q.opcoes.map((o) => o.texto),
+    )
+    if (oi < 0) {
+      await sendText(tenant, to, 'Não entendi. Escolha uma das opções ou toque no botão.')
+      return true
+    }
+    await advanceSmartQuiz(tenant, to, convId, ctx, idx, oi)
+    return true
+  }
+
+  // Pedido inteligente (texto livre → cardápio)
+  if (estado === 'pedido_smart_texto' && incoming.kind === 'text') {
+    const hit = await matchCatalogFromText(tenant.empresaId, incoming.text)
+    if (!hit) {
+      await sendText(
+        tenant,
+        to,
+        'Não achei esse item no cardápio. Tente o nome do sabor (ex.: *Calabresa*) ou digite *cardapio* / *menu*.',
+      )
+      return true
+    }
+    await applyCatalogHit(tenant, to, convId, ctx, hit)
+    return true
+  }
+
+  if (estado === 'pedido_smart_tamanho' && incoming.kind === 'text') {
+    const item = await prisma.item.findFirst({
+      where: { id: ctx.draft.itemId, empresaId: tenant.empresaId, ativo: true },
+    })
+    if (!item) {
+      await beginSmartPedido(tenant, to, convId)
+      return true
+    }
+    let precos: Record<string, number> = {}
+    try {
+      precos = JSON.parse(item.precosJson) as Record<string, number>
+    } catch {
+      precos = {}
+    }
+    const tam = Object.keys(precos).length
+      ? parseTamanhoFromText(incoming.text, tamanhoLabels(precos))
+      : null
+    if (!tam || precos[tam] == null) {
+      await sendText(tenant, to, 'Não entendi o tamanho. Use um dos botões (P, M ou G).')
+      return true
+    }
+    ctx.draft.tamanho = tam
+    ctx.draft.precoUnitCentavos = precos[tam]
+    await askSmartConfirm(tenant, to, convId, ctx)
+    return true
   }
 
   // Texto / localização

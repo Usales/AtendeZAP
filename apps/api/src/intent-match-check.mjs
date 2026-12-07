@@ -9,13 +9,18 @@ function normalizeIntentText(s) {
     .trim()
 }
 
+function containsAsWords(haystack, needle) {
+  if (!haystack || !needle) return false
+  return ` ${haystack} `.includes(` ${needle} `)
+}
+
 function scoreIntentPhrase(userRaw, phraseRaw) {
   const user = normalizeIntentText(userRaw)
   const phrase = normalizeIntentText(phraseRaw)
   if (!user || !phrase) return 0
   if (user === phrase) return 1
-  if (user.includes(phrase)) return phrase.length >= 4 ? 0.92 : 0.75
-  if (phrase.includes(user) && user.length >= 4) return 0.8
+  if (containsAsWords(user, phrase)) return phrase.length >= 4 ? 0.92 : 0.75
+  if (containsAsWords(phrase, user) && user.length >= 4) return 0.8
   const ut = new Set(user.split(' ').filter((t) => t.length > 1))
   const pt = phrase.split(' ').filter((t) => t.length > 1)
   if (!pt.length || !ut.size) return 0
@@ -38,4 +43,7 @@ console.assert(match('Opa, beleza? Gostaria do cardápio por favor.', frases) >=
 console.assert(match('Bom dia! Me vê o cardápio por favor.', frases) >= 0.55, 'variant2')
 console.assert(match('quero o cardapio', frases) >= 0.55, 'simple')
 console.assert(match('quanto custa o frete?', frases) < 0.55, 'negative')
+console.assert(match('boa noite', ['oi', 'ola', 'cardapio']) < 0.55, 'boa-noite-not-oi')
+console.assert(match('oi', ['oi', 'ola']) >= 0.55, 'oi-still-matches')
+console.assert(match('oi tudo bem', ['oi']) >= 0.55, 'oi-as-word')
 console.log('intent-match-check ok')

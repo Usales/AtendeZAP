@@ -1,5 +1,6 @@
 import { prisma } from './db.js'
 import {
+  entryStepId,
   matchEnqueteOption,
   matchIntentRamos,
   nextLinearStep,
@@ -8,10 +9,13 @@ import {
   writeAutoCtx,
   type AutoCtx,
   type FluxoStep,
+  type PedidoPergunta,
 } from './automacao-fluxo.js'
 import { isBaileysOpen, sendBaileysMedia, sendBaileysTyping } from './baileys/manager.js'
 import { readAnexoFile } from './bloco-anexos.js'
 import type { Incoming } from './incoming.js'
+import { parseCtx, type OrderCtx } from './order-context.js'
+import { setQuizBranchHandler } from './order-flow.js'
 import type { TenantSnap } from './tenant-cache.js'
 import { sendButtons, sendList, sendText } from './wa-ui.js'
 
@@ -19,6 +23,22 @@ type RuntimeHooks = {
   sendCardapio: (tenant: TenantSnap, to: string) => Promise<void>
   sendHorario: (tenant: TenantSnap, to: string) => Promise<void>
   startOrder: (tenant: TenantSnap, to: string, convId: string) => Promise<void>
+  beginSmartPedido: (
+    tenant: TenantSnap,
+    to: string,
+    convId: string,
+    prompt?: string,
+    seedText?: string,
+    perguntas?: PedidoPergunta[],
+    carry?: OrderCtx,
+    automacaoId?: string,
+  ) => Promise<void>
+  finalizePedidoFromAuto: (
+    tenant: TenantSnap,
+    to: string,
+    convId: string,
+    confirmMsg?: string,
+  ) => Promise<boolean>
   handoffHuman: (tenant: TenantSnap, to: string, convId: string) => Promise<void>
   sendMainMenu: (tenant: TenantSnap, to: string, convId: string) => Promise<void>
 }
@@ -66,6 +86,7 @@ async function humanPause(tenant: TenantSnap, to: string, step: FluxoStep) {
   if (ms > 0) await sleep(ms)
 }
 
+/** false = encerra o fluxo aqui (pedido/humano/menu ou finalizar falhou). */
 async function runAcao(
   hooks: RuntimeHooks,
   tenant: TenantSnap,
@@ -73,18 +94,42 @@ async function runAcao(
   convId: string,
   step: FluxoStep,
   automacaoId: string,
-) {
+  seedText?: string,
+): Promise<boolean> {
   const acao = step.acao
-  if (!acao) return
+  if (!acao) return true
   if (acao === 'cardapio') await hooks.sendCardapio(tenant, to)
   else if (acao === 'horario') await hooks.sendHorario(tenant, to)
-  else if (acao === 'pedido') await hooks.startOrder(tenant, to, convId)
-  else if (acao === 'atendente') await hooks.handoffHuman(tenant, to, convId)
-  else if (acao === 'menu') await hooks.sendMainMenu(tenant, to, convId)
-  else if (acao === 'arquivo') {
+  else if (acao === 'pedido') {
+    setQuizBranchHandler(async (cid, branchStepId, orderCtx) => {
+      const ctxJson = JSON.stringify(orderCtx)
+      await resumeAutomacaoFromStep(hooks, tenant, to, cid, ctxJson, automacaoId, branchStepId)
+    })
+    const cur = await prisma.conversas.findUnique({ where: { id: convId } })
+    const carry = parseCtx(cur?.contextoJson)
+    await hooks.beginSmartPedido(
+      tenant,
+      to,
+      convId,
+      step.texto || undefined,
+      seedText,
+      step.perguntas,
+      carry.fromSmartPedido ? carry : undefined,
+      automacaoId,
+    )
+    return false
+  } else if (acao === 'finalizar_pedido') {
+    return hooks.finalizePedidoFromAuto(tenant, to, convId, step.texto || undefined)
+  } else if (acao === 'atendente') {
+    await hooks.handoffHuman(tenant, to, convId)
+    return false
+  } else if (acao === 'menu') {
+    await hooks.sendMainMenu(tenant, to, convId)
+    return false
+  } else if (acao === 'arquivo') {
     if (!isBaileysOpen(tenant.empresaId)) {
       if (step.texto.trim()) await sendText(tenant, to, step.texto)
-      return
+      return true
     }
     const caption = step.texto.trim() || undefined
     for (const a of step.anexos) {
@@ -103,6 +148,7 @@ async function runAcao(
       }
     }
   }
+  return true
 }
 
 /** Executa a partir de um passo até precisar de resposta do cliente ou encerrar. */
@@ -132,8 +178,15 @@ export async function resumeAutomacaoFromStep(
     (startStepId ? steps.find((s) => s.id === startStepId) : null) ?? steps[0] ?? null
   let guard = 0
   let ctxJson = contextoJson
+  const seedFromAuto = readAutoCtx(contextoJson)?.lastUserText
 
   while (step && guard++ < 24) {
+    // Gatilho WhatsApp: só aponta a entrada — avança sem efeito.
+    if (step.tipo === 'whatsapp') {
+      step = nextLinearStep(steps, step.id)
+      continue
+    }
+
     if (step.tipo === 'digitando' || step.tipo === 'espera') {
       await humanPause(tenant, to, step)
       step = nextLinearStep(steps, step.id)
@@ -158,9 +211,9 @@ export async function resumeAutomacaoFromStep(
     if (step.tipo === 'acao') {
       if (step.digitando) await sendBaileysTyping(tenant.empresaId, to, step.delayMs || 700)
       else if (step.delayMs > 0) await sleep(step.delayMs)
-      await runAcao(hooks, tenant, to, convId, step, automacaoId)
-      // pedido/atendente/menu assumem o estado da conversa
-      if (step.acao === 'pedido' || step.acao === 'atendente' || step.acao === 'menu') {
+      const cont = await runAcao(hooks, tenant, to, convId, step, automacaoId, seedFromAuto)
+      // pedido / atendente / menu (e finalizar falho) assumem o estado — param o fluxo
+      if (!cont) {
         const cur = await prisma.conversas.findUnique({ where: { id: convId } })
         if (cur) {
           await prisma.conversas.update({
@@ -225,7 +278,9 @@ export async function startAutomacao(
   if (!row) return false
   const { steps } = parseFluxoDoc(row.fluxoJson)
   if (!steps.length) return false
-  await resumeAutomacaoFromStep(hooks, tenant, to, convId, contextoJson, row.id, steps[0]!.id)
+  const startId = entryStepId(steps)
+  if (!startId) return false
+  await resumeAutomacaoFromStep(hooks, tenant, to, convId, contextoJson, row.id, startId)
   return true
 }
 
@@ -260,7 +315,12 @@ export async function tryMatchGlobalIntent(
     tenant,
     to,
     convId,
-    contextoJson,
+    writeAutoCtx(contextoJson, {
+      automacaoId: best.automacaoId,
+      waitingStepId: null,
+      falhas: 0,
+      lastUserText: userText.slice(0, 500),
+    }),
     best.automacaoId,
     best.nextStepId,
   )
@@ -341,10 +401,20 @@ export async function handleAutomacaoIncoming(
         tenant,
         to,
         convId,
-        writeAutoCtx(contextoJson, { ...auto, waitingStepId: null, falhas: 0 }),
+        writeAutoCtx(contextoJson, {
+          ...auto,
+          waitingStepId: null,
+          falhas: 0,
+          lastUserText: userText.slice(0, 500),
+        }),
         auto.automacaoId,
         hit.ramo.nextStepId,
       )
+      return true
+    }
+    // Frase de outro nó Intenção do fluxo (ex.: "quero pedir minha pizza").
+    const cleared = writeAutoCtx(contextoJson, { ...auto, waitingStepId: null, falhas: 0 })
+    if (await tryMatchGlobalIntent(hooks, tenant, to, convId, cleared, userText)) {
       return true
     }
     const falhas = auto.falhas + 1
@@ -367,12 +437,19 @@ export async function handleAutomacaoIncoming(
       'auto',
       falhas,
     )
+    const exemplos = waiting.ramos
+      .flatMap((r) => r.frases)
+      .filter(Boolean)
+      .slice(0, 2)
+    const dica = exemplos.length
+      ? ` (ex.: “${exemplos[0]}”${exemplos[1] ? ` / “${exemplos[1]}”` : ''})`
+      : ' (ex.: “quero o cardápio”)'
     await sendText(
       tenant,
       to,
       falhas >= 2
         ? 'Ainda não entendi. Pode repetir de outro jeito? Ou digite *menu* / *atendente*.'
-        : 'Não entendi bem. Pode falar de outra forma? (ex.: “quero o cardápio”)',
+        : `Não entendi bem. Pode falar de outra forma?${dica}`,
     )
     return true
   }

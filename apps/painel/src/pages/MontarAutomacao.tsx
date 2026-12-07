@@ -3,6 +3,7 @@ import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import { api } from '../api'
 
 type StepTipo =
+  | 'whatsapp'
   | 'mensagem'
   | 'enquete'
   | 'digitando'
@@ -11,7 +12,14 @@ type StepTipo =
   | 'intencao'
   | 'acao'
 
-type AcaoBuiltIn = 'cardapio' | 'horario' | 'pedido' | 'atendente' | 'menu' | 'arquivo'
+type AcaoBuiltIn =
+  | 'cardapio'
+  | 'horario'
+  | 'pedido'
+  | 'finalizar_pedido'
+  | 'atendente'
+  | 'menu'
+  | 'arquivo'
 
 type FluxoAnexo = {
   id: string
@@ -26,6 +34,18 @@ type IntentRamo = {
   rotulo: string
   frases: string[]
   nextStepId: string | null
+}
+
+type PedidoOpcao = {
+  id: string
+  texto: string
+  nextStepId: string | null
+}
+
+type PedidoPergunta = {
+  id: string
+  texto: string
+  opcoes: PedidoOpcao[]
 }
 
 type PortSide = 't' | 'r' | 'b' | 'l'
@@ -43,13 +63,17 @@ type Step = {
   fallbackNextId: string | null
   acao: AcaoBuiltIn | null
   anexos: FluxoAnexo[]
+  perguntas: PedidoPergunta[]
   x: number
   y: number
   outPort: OutPort
 }
 
 const NODE_W = 260
+const WA_NODE = 72
 const DEFAULT_PORT: OutPort = { side: 'r', t: 0.4 }
+const WA_ICON =
+  'M12 2C6.5 2 2 6.5 2 12c0 1.9.5 3.6 1.4 5.1L2 22l5.1-1.3A9.9 9.9 0 0 0 12 22c5.5 0 10-4.5 10-10S17.5 2 12 2zm5.1 14.3c-.2.6-1.2 1.1-1.9 1.2-.5.1-1.1.2-3.6-.8-3.1-1.2-5.1-4.3-5.3-4.5-.2-.2-1.5-2-1.5-3.8s.9-2.7 1.3-3.1c.3-.3.7-.5 1-.5h.7c.2 0 .5 0 .7.6l1 2.4c.1.2 0 .5-.1.7l-.4.6c-.2.2-.4.4-.2.8.2.4.9 1.5 2 2.4 1.3 1.1 2.4 1.5 2.8 1.7.4.2.6.1.8-.1l.7-.8c.2-.2.4-.2.7-.1l2.1 1c.3.1.5.2.6.4.1.3.1 1.1-.2 1.7z'
 
 function parseOutPort(raw: unknown): OutPort {
   if (raw && typeof raw === 'object') {
@@ -87,6 +111,13 @@ type Automacao = {
 }
 
 const TOOLS: { tipo: StepTipo; label: string; hint: string; color: string; icon: string }[] = [
+  {
+    tipo: 'whatsapp',
+    label: 'WhatsApp',
+    hint: 'Entrada da automação',
+    color: '#25D366',
+    icon: WA_ICON,
+  },
   {
     tipo: 'mensagem',
     label: 'Mensagem',
@@ -152,10 +183,66 @@ const ACOES: { id: AcaoBuiltIn; label: string }[] = [
   { id: 'cardapio', label: 'Enviar cardápio' },
   { id: 'arquivo', label: 'Enviar arquivo' },
   { id: 'horario', label: 'Horário / endereço' },
-  { id: 'pedido', label: 'Iniciar pedido' },
+  { id: 'pedido', label: 'Iniciar pedido (cardápio)' },
+  { id: 'finalizar_pedido', label: 'Finalizar pedido' },
   { id: 'atendente', label: 'Passar para humano' },
   { id: 'menu', label: 'Menu clássico' },
 ]
+
+/** Prompt padrão do nó "Iniciar pedido (cardápio)" — ideia de tom e formato. */
+const PEDIDO_PROMPT_EXEMPLO =
+  'Perfeito! Pode me dizer o *sabor* e o *tamanho*?\n' +
+  'Ex.: Calabresa G · Margherita M · Pepperoni P\n' +
+  'Se preferir, mande só o sabor que eu pergunto o tamanho.'
+
+const FINALIZAR_MSG_EXEMPLO =
+  'Pedido *#{numero}* recebido! Total #{total}.\nDigite *menu* se precisar de algo.'
+
+function emptyOpcao(texto = ''): PedidoOpcao {
+  return { id: uid(), texto, nextStepId: null }
+}
+
+const PEDIDO_PERGUNTA_DEFAULT = (): PedidoPergunta => ({
+  id: uid(),
+  texto: 'Quantos sabores?',
+  opcoes: [emptyOpcao('1 sabor'), emptyOpcao('2 sabores (meia a meia)')],
+})
+
+function parseOpcao(raw: unknown): PedidoOpcao | null {
+  if (typeof raw === 'string') {
+    const texto = raw.trim()
+    if (!texto) return null
+    return { id: uid(), texto, nextStepId: null }
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  const texto = String(o.texto ?? '')
+  return {
+    id: String(o.id || uid()),
+    texto,
+    nextStepId: o.nextStepId ? String(o.nextStepId) : null,
+  }
+}
+
+function parsePerguntas(raw: unknown): PedidoPergunta[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const p = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>
+      const texto = String(p.texto ?? '')
+      const opcoes = Array.isArray(p.opcoes)
+        ? p.opcoes.map(parseOpcao).filter((x): x is PedidoOpcao => Boolean(x)).slice(0, 24)
+        : []
+      if (!texto.trim() && !opcoes.some((o) => o.texto.trim())) return null
+      return {
+        id: String(p.id || uid()),
+        texto,
+        opcoes: opcoes.length >= 2 ? opcoes : [...opcoes, emptyOpcao(), emptyOpcao()].slice(0, 24),
+      }
+    })
+    .filter((x): x is PedidoPergunta => Boolean(x))
+    .slice(0, 8)
+}
 
 function parseAnexos(raw: unknown): FluxoAnexo[] {
   if (!Array.isArray(raw)) return []
@@ -218,15 +305,24 @@ function parseFluxo(raw: string): Step[] {
           fallbackNextId: s.fallbackNextId ? String(s.fallbackNextId) : null,
           acao: (ACOES.some((a) => a.id === s.acao) ? s.acao : null) as AcaoBuiltIn | null,
           anexos: parseAnexos(s.anexos),
+          perguntas: parsePerguntas(s.perguntas),
           x: Number.isFinite(Number(s.x)) ? Number(s.x) : 120 + (i % 3) * 280,
           y: Number.isFinite(Number(s.y)) ? Number(s.y) : 100 + Math.floor(i / 3) * 180,
           outPort: parseOutPort(s.outPort),
         }))
       : []
-    return steps
+    return ensureWhatsapp(steps)
   } catch {
     return []
   }
+}
+
+/** Gatilho único: se faltar, injeta e liga ao primeiro passo. */
+function ensureWhatsapp(steps: Step[]): Step[] {
+  if (steps.some((s) => s.tipo === 'whatsapp')) return steps
+  const wa = defaultStep('whatsapp', 40, 140)
+  if (steps[0]) wa.nextStepId = steps[0].id
+  return [wa, ...steps]
 }
 
 function defaultStep(tipo: StepTipo, x: number, y: number): Step {
@@ -242,11 +338,14 @@ function defaultStep(tipo: StepTipo, x: number, y: number): Step {
     fallbackNextId: null,
     acao: null,
     anexos: [],
+    perguntas: [],
     x,
     y,
     outPort: { ...DEFAULT_PORT },
   }
   switch (tipo) {
+    case 'whatsapp':
+      return { ...base, delayMs: 0, digitando: false }
     case 'mensagem':
       return { ...base, texto: 'Olá! Como posso ajudar?', digitando: true }
     case 'enquete':
@@ -284,6 +383,8 @@ function defaultStep(tipo: StepTipo, x: number, y: number): Step {
       }
     case 'acao':
       return { ...base, acao: 'cardapio', delayMs: 500, digitando: true }
+    default:
+      return base
   }
 }
 
@@ -292,8 +393,10 @@ type Edge = {
   fromId: string
   toId: string
   label?: string
-  kind: 'next' | 'ramo'
+  kind: 'next' | 'ramo' | 'quiz'
   ramoId?: string
+  perguntaId?: string
+  opcaoId?: string
 }
 
 function buildEdges(steps: Step[]): Edge[] {
@@ -315,12 +418,29 @@ function buildEdges(steps: Step[]): Edge[] {
         })
       }
     }
+    if (s.tipo === 'acao' && s.acao === 'pedido') {
+      for (const pg of s.perguntas) {
+        for (const op of pg.opcoes) {
+          if (op.nextStepId && ids.has(op.nextStepId)) {
+            edges.push({
+              key: `${s.id}:q:${pg.id}:${op.id}>${op.nextStepId}`,
+              fromId: s.id,
+              toId: op.nextStepId,
+              label: op.texto.slice(0, 24),
+              kind: 'quiz',
+              perguntaId: pg.id,
+              opcaoId: op.id,
+            })
+          }
+        }
+      }
+    }
   }
   return edges
 }
 
 function headerPortY(s: Step) {
-  return s.y + 26
+  return s.tipo === 'whatsapp' ? s.y + WA_NODE / 2 : s.y + 26
 }
 
 function edgeFrom(
@@ -328,14 +448,20 @@ function edgeFrom(
   kind: Edge['kind'],
   portPos: Record<string, { x: number; y: number }>,
   ramoId?: string,
+  quizKey?: string,
 ) {
   if (kind === 'ramo' && ramoId) {
     const hit = portPos[`${s.id}:ramo:${ramoId}`]
     if (hit) return hit
   }
+  if (kind === 'quiz' && quizKey) {
+    const hit = portPos[`${s.id}:quiz:${quizKey}`]
+    if (hit) return hit
+  }
   const hit = portPos[`${s.id}:out`]
   if (hit) return hit
-  return { x: s.x + NODE_W, y: headerPortY(s) }
+  const w = s.tipo === 'whatsapp' ? WA_NODE : NODE_W
+  return { x: s.x + w, y: headerPortY(s) }
 }
 
 function edgeTo(s: Step, portPos: Record<string, { x: number; y: number }>) {
@@ -381,7 +507,13 @@ export function MontarAutomacaoPage() {
   const [portPos, setPortPos] = useState<Record<string, { x: number; y: number }>>({})
   const [exOpen, setExOpen] = useState<Record<string, boolean>>({})
   const [uploading, setUploading] = useState(false)
-  const [linking, setLinking] = useState<{ fromId: string; ramoId?: string; kind: 'next' | 'ramo' } | null>(null)
+  const [linking, setLinking] = useState<{
+    fromId: string
+    ramoId?: string
+    perguntaId?: string
+    opcaoId?: string
+    kind: 'next' | 'ramo' | 'quiz'
+  } | null>(null)
   const dragRef = useRef<{
     mode: 'node' | 'pan'
     id?: string
@@ -403,6 +535,8 @@ export function MontarAutomacaoPage() {
 
   function openNode(id: string) {
     setSel(id)
+    const step = stepsRef.current.find((s) => s.id === id)
+    if (step?.tipo === 'whatsapp') return
     setExpanded((prev) => ({ ...prev, [id]: true }))
   }
 
@@ -529,11 +663,19 @@ export function MontarAutomacaoPage() {
   }
 
   function addNode(tipo: StepTipo) {
+    if (tipo === 'whatsapp') {
+      const existing = stepsRef.current.find((s) => s.tipo === 'whatsapp')
+      if (existing) {
+        setSel(existing.id)
+        setMsg('O nó WhatsApp já está no fluxo — é a entrada da automação.')
+        return
+      }
+    }
     const rect = boardRef.current?.getBoundingClientRect()
     const cx = rect ? rect.width / 2 : 400
     const cy = rect ? rect.height / 2 : 300
-    const x = (cx - pan.x) / zoom - 130
-    const y = (cy - pan.y) / zoom - 40
+    const x = (cx - pan.x) / zoom - (tipo === 'whatsapp' ? WA_NODE / 2 : 130)
+    const y = (cy - pan.y) / zoom - (tipo === 'whatsapp' ? WA_NODE / 2 : 40)
     const step = defaultStep(tipo, Math.round(x), Math.round(y))
     setSteps((prev) => [...prev, step])
     openNode(step.id)
@@ -552,6 +694,13 @@ export function MontarAutomacaoPage() {
             ...r,
             nextStepId: r.nextStepId === stepId ? null : r.nextStepId,
           })),
+          perguntas: s.perguntas.map((p) => ({
+            ...p,
+            opcoes: p.opcoes.map((o) => ({
+              ...o,
+              nextStepId: o.nextStepId === stepId ? null : o.nextStepId,
+            })),
+          })),
         })),
     )
     if (sel === stepId) setSel(null)
@@ -560,10 +709,27 @@ export function MontarAutomacaoPage() {
 
   function connectTo(toId: string) {
     if (!linking || linking.fromId === toId) return
+    const target = stepsRef.current.find((s) => s.id === toId)
+    if (target?.tipo === 'whatsapp') return
     setSteps((prev) =>
       prev.map((s) => {
         if (s.id !== linking.fromId) return s
         if (linking.kind === 'next') return { ...s, nextStepId: toId }
+        if (linking.kind === 'quiz') {
+          return {
+            ...s,
+            perguntas: s.perguntas.map((p) =>
+              p.id !== linking.perguntaId
+                ? p
+                : {
+                    ...p,
+                    opcoes: p.opcoes.map((o) =>
+                      o.id === linking.opcaoId ? { ...o, nextStepId: toId } : o,
+                    ),
+                  },
+            ),
+          }
+        }
         return {
           ...s,
           ramos: s.ramos.map((r) => (r.id === linking.ramoId ? { ...r, nextStepId: toId } : r)),
@@ -578,6 +744,21 @@ export function MontarAutomacaoPage() {
       prev.map((s) => {
         if (s.id !== edge.fromId) return s
         if (edge.kind === 'next') return { ...s, nextStepId: null }
+        if (edge.kind === 'quiz') {
+          return {
+            ...s,
+            perguntas: s.perguntas.map((p) =>
+              p.id !== edge.perguntaId
+                ? p
+                : {
+                    ...p,
+                    opcoes: p.opcoes.map((o) =>
+                      o.id === edge.opcaoId ? { ...o, nextStepId: null } : o,
+                    ),
+                  },
+            ),
+          }
+        }
         return {
           ...s,
           ramos: s.ramos.map((r) => (r.id === edge.ramoId ? { ...r, nextStepId: null } : r)),
@@ -673,8 +854,14 @@ export function MontarAutomacaoPage() {
     boardRef.current?.setPointerCapture(e.pointerId)
   }
 
-  function beginLink(fromId: string, kind: 'next' | 'ramo', ramoId?: string) {
-    setLinking({ fromId, kind, ramoId })
+  function beginLink(
+    fromId: string,
+    kind: 'next' | 'ramo' | 'quiz',
+    ramoId?: string,
+    perguntaId?: string,
+    opcaoId?: string,
+  ) {
+    setLinking({ fromId, kind, ramoId, perguntaId, opcaoId })
     openNode(fromId)
   }
 
@@ -734,7 +921,28 @@ export function MontarAutomacaoPage() {
     setErro('')
     setMsg('')
     try {
-      const snapshot = structuredClone(steps)
+      const snapshot = structuredClone(steps).map((st) => {
+        if (st.tipo === 'enquete') {
+          return { ...st, opcoes: st.opcoes.map((o) => o.trim()).filter(Boolean).slice(0, 10) }
+        }
+        if (st.tipo === 'acao' && st.acao === 'pedido') {
+          return {
+            ...st,
+            perguntas: st.perguntas
+              .map((p) => ({
+                ...p,
+                texto: p.texto.trim(),
+                opcoes: p.opcoes
+                  .map((o) => ({ ...o, texto: o.texto.trim() }))
+                  .filter((o) => o.texto)
+                  .slice(0, 24),
+              }))
+              .filter((p) => p.texto && p.opcoes.length >= 2)
+              .slice(0, 8),
+          }
+        }
+        return st
+      })
       const updated = await api<Automacao>(`/api/automacoes/${auto.id}`, {
         method: 'PUT',
         body: JSON.stringify({ fluxoJson: JSON.stringify({ steps: snapshot }) }),
@@ -797,12 +1005,11 @@ export function MontarAutomacaoPage() {
       ) : (
         <div className="n8n-body">
           <aside className="n8n-palette" aria-label="Nós">
-            <p className="montar-rail-label">Nós</p>
             {TOOLS.map((t) => (
               <button
                 key={t.tipo}
                 type="button"
-                className="n8n-palette-item"
+                className={`n8n-palette-item${t.tipo === 'whatsapp' ? ' n8n-palette-wa' : ''}`}
                 style={{ ['--node-accent' as string]: t.color }}
                 title={t.hint}
                 onClick={() => addNode(t.tipo)}
@@ -815,7 +1022,7 @@ export function MontarAutomacaoPage() {
               </button>
             ))}
             <p className="n8n-hint muted">
-              Ponto da esquerda recebe; o da direita liga a resposta/ação. Em Intenção, cada ramo tem o seu.
+              WhatsApp é a entrada: ligue a saída dele ao primeiro passo. Ponto da esquerda recebe; o da direita liga.
             </p>
           </aside>
 
@@ -836,7 +1043,11 @@ export function MontarAutomacaoPage() {
                   const a = byId[e.fromId]
                   const b = byId[e.toId]
                   if (!a || !b) return null
-                  const p1 = edgeFrom(a, e.kind, portPos, e.ramoId)
+                  const quizKey =
+                    e.kind === 'quiz' && e.perguntaId && e.opcaoId
+                      ? `${e.perguntaId}:${e.opcaoId}`
+                      : undefined
+                  const p1 = edgeFrom(a, e.kind, portPos, e.ramoId, quizKey)
                   const p2 = edgeTo(b, portPos)
                   const mid = edgeMid(p1, p2)
                   return (
@@ -856,7 +1067,14 @@ export function MontarAutomacaoPage() {
                 const a = byId[e.fromId]
                 const b = byId[e.toId]
                 if (!a || !b) return null
-                const mid = edgeMid(edgeFrom(a, e.kind, portPos, e.ramoId), edgeTo(b, portPos))
+                const quizKey =
+                  e.kind === 'quiz' && e.perguntaId && e.opcaoId
+                    ? `${e.perguntaId}:${e.opcaoId}`
+                    : undefined
+                const mid = edgeMid(
+                  edgeFrom(a, e.kind, portPos, e.ramoId, quizKey),
+                  edgeTo(b, portPos),
+                )
                 return (
                   <button
                     key={`del-${e.key}`}
@@ -881,6 +1099,7 @@ export function MontarAutomacaoPage() {
                 const t = toolOf(s.tipo)
                 const isSel = sel === s.id
                 const open = Boolean(expanded[s.id])
+                const isWa = s.tipo === 'whatsapp'
                 return (
                   <article
                     key={s.id}
@@ -905,60 +1124,87 @@ export function MontarAutomacaoPage() {
                       else openNode(s.id)
                     }}
                   >
-                    <button
-                      type="button"
-                      className="n8n-port n8n-in-port"
-                      data-port-id={`${s.id}:in`}
-                      title="Entrada"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        if (linking) connectTo(s.id)
-                        else openNode(s.id)
-                      }}
-                    />
+                    {!isWa && (
+                      <button
+                        type="button"
+                        className="n8n-port n8n-in-port"
+                        data-port-id={`${s.id}:in`}
+                        title="Entrada"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          if (linking) connectTo(s.id)
+                          else openNode(s.id)
+                        }}
+                      />
+                    )}
 
-                    <header className="n8n-node-head">
-                      <span className="n8n-node-accent" />
-                      <button
-                        type="button"
-                        className="n8n-node-btn n8n-node-trash"
-                        title="Excluir nó"
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          removeStep(s.id)
-                        }}
-                      >
-                        <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
-                          <path fill="currentColor" d={TRASH_PATH} />
-                        </svg>
-                      </button>
-                      <div className="n8n-node-title">
-                        <strong>{t.label}</strong>
-                        <small>
-                          {s.tipo === 'acao'
-                            ? ACOES.find((a) => a.id === s.acao)?.label
-                            : s.tipo === 'intencao'
-                              ? `${s.ramos.length} ramo(s)`
-                              : s.texto
-                                ? s.texto.slice(0, 42)
-                                : t.hint}
-                        </small>
-                      </div>
-                      <button
-                        type="button"
-                        className={`n8n-node-btn n8n-node-chevron ${open ? 'open' : ''}`}
-                        title={open ? 'Recolher' : 'Expandir'}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          setSel(s.id)
-                          toggleExpand(s.id)
-                        }}
-                      >
-                        <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
-                          <path fill="currentColor" d="M7.4 9.2 12 13.8l4.6-4.6 1.4 1.4L12 16.6 6 10.6z" />
-                        </svg>
-                      </button>
-                    </header>
+                    {isWa ? (
+                      <header className="n8n-node-head n8n-wa-head">
+                        <button
+                          type="button"
+                          className="n8n-node-btn n8n-node-trash"
+                          title="Excluir nó"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            removeStep(s.id)
+                          }}
+                        >
+                          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden>
+                            <path fill="currentColor" d={TRASH_PATH} />
+                          </svg>
+                        </button>
+                        <span className="n8n-wa-ico" aria-label="WhatsApp">
+                          <svg viewBox="0 0 24 24" width="36" height="36" aria-hidden>
+                            <path fill="currentColor" d={WA_ICON} />
+                          </svg>
+                        </span>
+                      </header>
+                    ) : (
+                      <header className="n8n-node-head">
+                        <span className="n8n-node-accent" />
+                        <button
+                          type="button"
+                          className="n8n-node-btn n8n-node-trash"
+                          title="Excluir nó"
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            removeStep(s.id)
+                          }}
+                        >
+                          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
+                            <path fill="currentColor" d={TRASH_PATH} />
+                          </svg>
+                        </button>
+                        <div className="n8n-node-title">
+                          <strong>{t.label}</strong>
+                          <small>
+                            {s.tipo === 'acao'
+                              ? s.acao === 'finalizar_pedido' && s.texto.trim()
+                                ? s.texto.trim().slice(0, 42)
+                                : ACOES.find((a) => a.id === s.acao)?.label
+                              : s.tipo === 'intencao'
+                                ? `${s.ramos.length} ramo(s)`
+                                : s.texto
+                                  ? s.texto.slice(0, 42)
+                                  : t.hint}
+                          </small>
+                        </div>
+                        <button
+                          type="button"
+                          className={`n8n-node-btn n8n-node-chevron ${open ? 'open' : ''}`}
+                          title={open ? 'Recolher' : 'Expandir'}
+                          onClick={(e) => {
+                            e.stopPropagation()
+                            setSel(s.id)
+                            toggleExpand(s.id)
+                          }}
+                        >
+                          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
+                            <path fill="currentColor" d="M7.4 9.2 12 13.8l4.6-4.6 1.4 1.4L12 16.6 6 10.6z" />
+                          </svg>
+                        </button>
+                      </header>
+                    )}
 
                     {s.tipo !== 'encerrar' && s.tipo !== 'intencao' && (
                       <button
@@ -987,22 +1233,52 @@ export function MontarAutomacaoPage() {
                         )}
 
                         {s.tipo === 'enquete' && (
-                          <label>
-                            Opções (uma por linha)
-                            <textarea
-                              rows={3}
-                              value={s.opcoes.join('\n')}
-                              onChange={(e) =>
-                                patchStep(s.id, {
-                                  opcoes: e.target.value
-                                    .split('\n')
-                                    .map((x) => x.trim())
-                                    .filter(Boolean)
-                                    .slice(0, 10),
-                                })
-                              }
-                            />
-                          </label>
+                          <div className="n8n-opcoes">
+                            <div className="n8n-opcoes-head">
+                              <strong>Opções</strong>
+                              <button
+                                type="button"
+                                className="btn secondary"
+                                disabled={s.opcoes.length >= 10}
+                                onClick={() =>
+                                  patchStep(s.id, { opcoes: [...s.opcoes, ''].slice(0, 10) })
+                                }
+                              >
+                                + Opção
+                              </button>
+                            </div>
+                            {s.opcoes.map((opt, oi) => (
+                              <div key={oi} className="n8n-opcao">
+                                <label>
+                                  Opção {oi + 1}
+                                  <textarea
+                                    rows={2}
+                                    value={opt}
+                                    onChange={(e) => {
+                                      const next = s.opcoes.slice()
+                                      next[oi] = e.target.value
+                                      patchStep(s.id, { opcoes: next })
+                                    }}
+                                  />
+                                </label>
+                                <button
+                                  type="button"
+                                  className="n8n-node-btn n8n-node-trash"
+                                  title="Remover opção"
+                                  disabled={s.opcoes.length <= 1}
+                                  onClick={() =>
+                                    patchStep(s.id, {
+                                      opcoes: s.opcoes.filter((_, i) => i !== oi),
+                                    })
+                                  }
+                                >
+                                  <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden>
+                                    <path fill="currentColor" d={TRASH_PATH} />
+                                  </svg>
+                                </button>
+                              </div>
+                            ))}
+                          </div>
                         )}
 
                         {s.tipo === 'acao' && (
@@ -1011,7 +1287,18 @@ export function MontarAutomacaoPage() {
                               Ação
                               <select
                                 value={s.acao || 'cardapio'}
-                                onChange={(e) => patchStep(s.id, { acao: e.target.value as AcaoBuiltIn })}
+                                onChange={(e) => {
+                                  const acao = e.target.value as AcaoBuiltIn
+                                  const patch: Partial<Step> = { acao }
+                                  if (acao === 'pedido') {
+                                    if (!s.texto.trim()) patch.texto = PEDIDO_PROMPT_EXEMPLO
+                                    if (!s.perguntas.length) patch.perguntas = [PEDIDO_PERGUNTA_DEFAULT()]
+                                  }
+                                  if (acao === 'finalizar_pedido' && !s.texto.trim()) {
+                                    patch.texto = FINALIZAR_MSG_EXEMPLO
+                                  }
+                                  patchStep(s.id, patch)
+                                }}
                               >
                                 {ACOES.map((a) => (
                                   <option key={a.id} value={a.id}>
@@ -1020,6 +1307,167 @@ export function MontarAutomacaoPage() {
                                 ))}
                               </select>
                             </label>
+                            {s.acao === 'finalizar_pedido' && (
+                              <label>
+                                Mensagem ao cliente
+                                <textarea
+                                  rows={4}
+                                  value={s.texto}
+                                  placeholder={FINALIZAR_MSG_EXEMPLO}
+                                  onChange={(e) => patchStep(s.id, { texto: e.target.value })}
+                                  onFocus={() => {
+                                    if (!s.texto.trim()) {
+                                      patchStep(s.id, { texto: FINALIZAR_MSG_EXEMPLO })
+                                    }
+                                  }}
+                                />
+                                <small className="muted">
+                                  Placeholders: {'#{numero}'} {'#{total}'} {'#{tipo}'} {'#{tempo}'}{' '}
+                                  {'#{pix}'}. Clique no campo para carregar o texto padrão e editar.
+                                </small>
+                              </label>
+                            )}
+                            {s.acao === 'pedido' && (
+                              <>
+                                <div className="n8n-perguntas">
+                                  <div className="n8n-opcoes-head">
+                                    <strong>Perguntas (enquetes)</strong>
+                                    <button
+                                      type="button"
+                                      className="btn secondary"
+                                      disabled={s.perguntas.length >= 8}
+                                      onClick={() =>
+                                        patchStep(s.id, {
+                                          perguntas: [
+                                            ...s.perguntas,
+                                            { id: uid(), texto: '', opcoes: [emptyOpcao(), emptyOpcao()] },
+                                          ].slice(0, 8),
+                                        })
+                                      }
+                                    >
+                                      + Pergunta
+                                    </button>
+                                  </div>
+                                  <small className="muted">
+                                    Cada opção tem um ponto à direita: ligue ao próximo nó. A resposta
+                                    fica salva no pedido.
+                                  </small>
+                                  {s.perguntas.map((pg, pi) => (
+                                    <div key={pg.id} className="n8n-pergunta">
+                                      <div className="n8n-opcoes-head">
+                                        <strong>Pergunta {pi + 1}</strong>
+                                        <button
+                                          type="button"
+                                          className="n8n-node-btn n8n-node-trash"
+                                          title="Remover pergunta"
+                                          onClick={() =>
+                                            patchStep(s.id, {
+                                              perguntas: s.perguntas.filter((_, i) => i !== pi),
+                                            })
+                                          }
+                                        >
+                                          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden>
+                                            <path fill="currentColor" d={TRASH_PATH} />
+                                          </svg>
+                                        </button>
+                                      </div>
+                                      <label>
+                                        Texto
+                                        <textarea
+                                          rows={2}
+                                          value={pg.texto}
+                                          placeholder="Ex.: Quantos sabores?"
+                                          onChange={(e) => {
+                                            const next = s.perguntas.slice()
+                                            next[pi] = { ...pg, texto: e.target.value }
+                                            patchStep(s.id, { perguntas: next })
+                                          }}
+                                        />
+                                      </label>
+                                      <div className="n8n-opcoes">
+                                        <div className="n8n-opcoes-head">
+                                          <strong>Opções</strong>
+                                          <button
+                                            type="button"
+                                            className="btn secondary"
+                                            disabled={pg.opcoes.length >= 24}
+                                            onClick={() => {
+                                              const next = s.perguntas.slice()
+                                              next[pi] = {
+                                                ...pg,
+                                                opcoes: [...pg.opcoes, emptyOpcao()].slice(0, 24),
+                                              }
+                                              patchStep(s.id, { perguntas: next })
+                                            }}
+                                          >
+                                            + Opção
+                                          </button>
+                                        </div>
+                                        {pg.opcoes.map((opt, oi) => (
+                                          <div key={opt.id} className="n8n-opcao">
+                                            <label>
+                                              Opção {oi + 1}
+                                              <textarea
+                                                rows={2}
+                                                value={opt.texto}
+                                                onChange={(e) => {
+                                                  const opts = pg.opcoes.slice()
+                                                  opts[oi] = { ...opt, texto: e.target.value }
+                                                  const next = s.perguntas.slice()
+                                                  next[pi] = { ...pg, opcoes: opts }
+                                                  patchStep(s.id, { perguntas: next })
+                                                }}
+                                              />
+                                            </label>
+                                            <button
+                                              type="button"
+                                              className="n8n-node-btn n8n-node-trash"
+                                              title="Remover opção"
+                                              disabled={pg.opcoes.length <= 2}
+                                              onClick={() => {
+                                                const next = s.perguntas.slice()
+                                                next[pi] = {
+                                                  ...pg,
+                                                  opcoes: pg.opcoes.filter((_, i) => i !== oi),
+                                                }
+                                                patchStep(s.id, { perguntas: next })
+                                              }}
+                                            >
+                                              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden>
+                                                <path fill="currentColor" d={TRASH_PATH} />
+                                              </svg>
+                                            </button>
+                                            <button
+                                              type="button"
+                                              className="n8n-port n8n-quiz-port"
+                                              data-port-id={`${s.id}:quiz:${pg.id}:${opt.id}`}
+                                              title="Ligar esta resposta ao próximo nó"
+                                              onClick={(e) => {
+                                                e.stopPropagation()
+                                                beginLink(s.id, 'quiz', undefined, pg.id, opt.id)
+                                              }}
+                                            />
+                                          </div>
+                                        ))}
+                                      </div>
+                                    </div>
+                                  ))}
+                                </div>
+                                <label>
+                                  Prompt após perguntas (opcional)
+                                  <textarea
+                                    rows={3}
+                                    value={s.texto}
+                                    placeholder={PEDIDO_PROMPT_EXEMPLO}
+                                    onChange={(e) => patchStep(s.id, { texto: e.target.value })}
+                                  />
+                                  <small className="muted">
+                                    Depois do quiz (ou se não houver perguntas), pede o item do cardápio.
+                                    Vazio = usa o texto de exemplo.
+                                  </small>
+                                </label>
+                              </>
+                            )}
                             {s.acao === 'arquivo' && (
                               <>
                                 <label>

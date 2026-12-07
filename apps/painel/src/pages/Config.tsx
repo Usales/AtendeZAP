@@ -13,9 +13,53 @@ type Config = {
   enderecoTexto: string
   siteCardapioUrl: string
   horariosJson: string
+  textosJson?: string
   msgForaHora?: string
   lat?: number | null
   lng?: number | null
+}
+
+type StatusKey = 'novo' | 'preparo' | 'saiu' | 'pronto' | 'entregue' | 'cancelado'
+type StatusMsgs = Record<StatusKey, string>
+
+const STATUS_MSG_DEFAULT: StatusMsgs = {
+  novo: 'Recebemos seu pedido e já vamos preparar!',
+  preparo: 'Seu pedido entrou em preparo.',
+  saiu: 'Seu pedido saiu para entrega!',
+  pronto: 'Seu pedido está pronto para retirada!',
+  entregue: 'Pedido entregue. Bom apetite!',
+  cancelado: 'Seu pedido foi cancelado. Qualquer dúvida, digite *atendente*.',
+}
+
+const STATUS_FIELDS: { key: StatusKey; label: string }[] = [
+  { key: 'novo', label: 'Novo' },
+  { key: 'preparo', label: 'Em preparo' },
+  { key: 'saiu', label: 'Saiu para entrega' },
+  { key: 'pronto', label: 'Pronto (retirada)' },
+  { key: 'entregue', label: 'Entregue' },
+  { key: 'cancelado', label: 'Cancelado' },
+]
+
+function parseTextos(raw?: string | null): Record<string, unknown> {
+  try {
+    const p = JSON.parse(raw || '{}') as unknown
+    return p && typeof p === 'object' ? (p as Record<string, unknown>) : {}
+  } catch {
+    return {}
+  }
+}
+
+function parseStatusMsgs(textosJson?: string | null): StatusMsgs {
+  const t = parseTextos(textosJson)
+  const raw = t.pedidoStatusMsgs
+  const src =
+    raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : {}
+  const out = { ...STATUS_MSG_DEFAULT }
+  for (const { key } of STATUS_FIELDS) {
+    const v = src[key]
+    if (typeof v === 'string' && v.trim()) out[key] = v.trim().slice(0, 500)
+  }
+  return out
 }
 
 type DiaKey = 'dom' | 'seg' | 'ter' | 'qua' | 'qui' | 'sex' | 'sab'
@@ -91,6 +135,10 @@ export function ConfigPage() {
   const [cfg, setCfg] = useState<Config | null>(null)
   const [baseline, setBaseline] = useState('')
   const [horarios, setHorarios] = useState<HorariosMap>(EMPTY)
+  const [statusMsgs, setStatusMsgs] = useState<StatusMsgs>(STATUS_MSG_DEFAULT)
+  const [statusPop, setStatusPop] = useState(false)
+  const [statusDraft, setStatusDraft] = useState<StatusMsgs>(STATUS_MSG_DEFAULT)
+  const [statusSaving, setStatusSaving] = useState(false)
   const [msg, setMsg] = useState('')
   const [erro, setErro] = useState('')
   const [loading, setLoading] = useState(true)
@@ -101,8 +149,10 @@ export function ConfigPage() {
     api<Config>('/api/config')
       .then((c) => {
         const h = parseHorarios(c.horariosJson)
+        const sm = parseStatusMsgs(c.textosJson)
         setCfg(c)
         setHorarios(h)
+        setStatusMsgs(sm)
         // mesma serialização do dirty — evita “não salvas” fantasma por JSON do servidor
         setBaseline(JSON.stringify({ ...c, horariosJson: JSON.stringify(h) }))
       })
@@ -131,6 +181,40 @@ export function ConfigPage() {
       lojaAberta: mode !== 'fechada',
       lojaPausada: mode === 'pausada',
     })
+  }
+
+  function openStatusPop() {
+    setStatusDraft({ ...statusMsgs })
+    setStatusPop(true)
+    setErro('')
+  }
+
+  async function saveStatusMsgs() {
+    setStatusSaving(true)
+    setErro('')
+    try {
+      // re-lê textos pra não sobrescrever lojaTitulo editado em paralelo
+      const fresh = await api<{ textosJson?: string }>('/api/config')
+      const base = parseTextos(fresh.textosJson)
+      const cleaned: StatusMsgs = { ...STATUS_MSG_DEFAULT }
+      for (const { key } of STATUS_FIELDS) {
+        const v = statusDraft[key].trim()
+        cleaned[key] = (v || STATUS_MSG_DEFAULT[key]).slice(0, 500)
+      }
+      const next = { ...base, pedidoStatusMsgs: cleaned }
+      const saved = await api<Config>('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({ textosJson: JSON.stringify(next) }),
+      })
+      setStatusMsgs(cleaned)
+      setCfg((c) => (c ? { ...c, textosJson: saved.textosJson } : c))
+      setStatusPop(false)
+      setMsg('Mensagens de status do pedido salvas.')
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro ao salvar mensagens')
+    } finally {
+      setStatusSaving(false)
+    }
   }
 
   async function onSave(e?: FormEvent) {
@@ -232,9 +316,19 @@ export function ConfigPage() {
         </section>
 
         <section className="settings-card">
-          <header>
-            <h3>Canais de pedido</h3>
-            <p>O que o bot oferece no menu.</p>
+          <header className="settings-card-head">
+            <div>
+              <h3>Canais de pedido</h3>
+              <p>O que o bot oferece no menu.</p>
+            </div>
+            <button
+              type="button"
+              className="btn secondary settings-card-corner"
+              onClick={openStatusPop}
+              title="Mensagens enviadas ao mudar o status no kanban"
+            >
+              Msgs do pedido
+            </button>
           </header>
           <div className="toggle-grid">
             <label className="toggle-row">
@@ -388,6 +482,59 @@ export function ConfigPage() {
         )}
       </form>
 
+      {statusPop && (
+        <div
+          className="popsing-backdrop"
+          role="presentation"
+          onClick={() => !statusSaving && setStatusPop(false)}
+        >
+          <div
+            className="popsing popsing-status-msgs"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Mensagens de status do pedido"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3>Mensagens de status do pedido</h3>
+            <p className="muted" style={{ marginTop: '-0.35rem', marginBottom: '0.85rem', fontSize: '0.85rem' }}>
+              Enviadas no WhatsApp ao mover o card no kanban. Prefixo automático:{' '}
+              <code>Pedido #N:</code>
+            </p>
+            {STATUS_FIELDS.map(({ key, label }) => (
+              <label key={key} className="popsing-field">
+                {label}
+                <textarea
+                  rows={2}
+                  value={statusDraft[key]}
+                  maxLength={500}
+                  onChange={(e) => setStatusDraft({ ...statusDraft, [key]: e.target.value })}
+                />
+              </label>
+            ))}
+            <div className="popsing-actions">
+              <button
+                type="button"
+                className="btn secondary"
+                disabled={statusSaving}
+                onClick={() => setStatusDraft({ ...STATUS_MSG_DEFAULT })}
+              >
+                Restaurar padrão
+              </button>
+              <button
+                type="button"
+                className="btn-ghost"
+                disabled={statusSaving}
+                onClick={() => setStatusPop(false)}
+              >
+                Cancelar
+              </button>
+              <button type="button" className="btn" disabled={statusSaving} onClick={() => void saveStatusMsgs()}>
+                {statusSaving ? 'Salvando…' : 'Salvar'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

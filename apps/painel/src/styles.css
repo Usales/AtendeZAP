@@ -633,8 +633,51 @@ input, select, textarea {
 .col { background: #e4ebe6; border-radius: 12px; padding: 0.6rem; min-height: 320px; }
 .col h3 { margin: 0.2rem 0 0.6rem; font-size: 0.95rem; }
 .ticket {
+  position: relative;
   background: #fff; border: 1px solid var(--line); border-radius: 10px;
   padding: 0.7rem; margin-bottom: 0.55rem;
+  cursor: pointer;
+}
+.ticket:focus-visible {
+  outline: 2px solid var(--brand);
+  outline-offset: 2px;
+}
+.ticket-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.45rem;
+}
+.ticket-obs {
+  margin-top: 0.25rem;
+  font-size: 0.78rem;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.ticket-neon-dot {
+  width: 11px; height: 11px; border-radius: 50%; flex-shrink: 0;
+  background: #39ff14;
+  box-shadow:
+    0 0 4px #39ff14,
+    0 0 10px #39ff14,
+    0 0 18px rgba(57, 255, 20, 0.75);
+  animation: ticket-neon-pulse 1.35s ease-in-out infinite;
+}
+.ticket-unread {
+  border-color: color-mix(in srgb, #39ff14 45%, var(--line));
+  box-shadow: 0 0 0 1px color-mix(in srgb, #39ff14 22%, transparent);
+}
+@keyframes ticket-neon-pulse {
+  0%, 100% {
+    opacity: 1;
+    box-shadow:
+      0 0 4px #39ff14,
+      0 0 10px #39ff14,
+      0 0 18px rgba(57, 255, 20, 0.75);
+  }
+  50% {
+    opacity: 0.65;
+    box-shadow:
+      0 0 2px #39ff14,
+      0 0 6px #39ff14,
+      0 0 10px rgba(57, 255, 20, 0.45);
+  }
 }
 .badge {
   display: inline-block; font-size: 0.72rem; padding: 0.12rem 0.4rem;
@@ -1228,11 +1271,30 @@ input, select, textarea {
   background: #fff; border: 1px solid var(--line); border-radius: 14px;
   padding: 1rem 1.1rem; box-shadow: var(--shadow);
 }
-.settings-card header h3 {
+.settings-card header h3,
+.settings-card-head h3 {
   margin: 0; font-family: var(--font-display); font-size: 1.05rem;
 }
-.settings-card header p {
+.settings-card header p,
+.settings-card-head p {
   margin: 0.2rem 0 0.85rem; color: var(--muted); font-size: 0.85rem;
+}
+.settings-card-head {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 0.75rem;
+}
+.settings-card-head > div { min-width: 0; flex: 1; }
+.settings-card-corner {
+  flex-shrink: 0; white-space: nowrap; font-size: 0.8rem; padding: 0.35rem 0.7rem;
+}
+.popsing-status-msgs {
+  width: min(520px, 100%);
+  max-height: min(90dvh, 820px);
+  overflow: auto;
+}
+.popsing-status-msgs textarea {
+  border: 1px solid var(--line); border-radius: 8px;
+  padding: 0.55rem 0.7rem; font-size: 0.92rem; color: var(--ink);
+  resize: vertical; min-height: 2.6rem; font-family: inherit;
 }
 .settings-grid2 {
   display: grid; grid-template-columns: 1fr 1fr; gap: 0.75rem;
@@ -1863,6 +1925,14 @@ input, select, textarea {
 .n8n-palette-ico svg { display: block; }
 .n8n-palette-item strong { display: block; font-size: 0.86rem; }
 .n8n-palette-item small { display: block; color: var(--muted); font-size: 0.72rem; }
+.n8n-palette-wa {
+  border-color: color-mix(in srgb, #25D366 35%, transparent);
+  background: color-mix(in srgb, #25D366 8%, #fff);
+}
+.n8n-palette-wa:hover {
+  background: color-mix(in srgb, #25D366 14%, #fff);
+  border-color: color-mix(in srgb, #25D366 45%, transparent);
+}
 .n8n-hint { margin: 0.5rem 0.35rem 0; font-size: 0.75rem; line-height: 1.35; }
 .n8n-board {
   position: relative; min-width: 0; min-height: 0; overflow: hidden;
@@ -1923,6 +1993,44 @@ input, select, textarea {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--node-accent, var(--brand)) 18%, transparent),
     0 14px 34px rgba(11, 20, 26, 0.1);
   z-index: 3;
+}
+.n8n-node.n8n-tipo-whatsapp {
+  width: 72px;
+  height: 72px;
+  border-radius: 16px;
+}
+.n8n-node.n8n-tipo-whatsapp .n8n-wa-head {
+  display: grid;
+  place-items: center;
+  grid-template-columns: 1fr;
+  min-height: 72px;
+  height: 72px;
+  padding: 0;
+  border-radius: 15px;
+  border-bottom: 0;
+  position: relative;
+}
+.n8n-node.n8n-tipo-whatsapp .n8n-wa-ico {
+  color: #25D366;
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+}
+.n8n-node.n8n-tipo-whatsapp .n8n-node-trash {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 22px;
+  height: 22px;
+  opacity: 0;
+  z-index: 2;
+}
+.n8n-node.n8n-tipo-whatsapp:hover .n8n-node-trash,
+.n8n-node.n8n-tipo-whatsapp.on .n8n-node-trash {
+  opacity: 1;
+}
+.n8n-node.n8n-tipo-whatsapp .n8n-out-port {
+  top: 50%;
 }
 .n8n-node-head {
   display: grid;
@@ -2037,16 +2145,31 @@ input, select, textarea {
   background: rgba(255, 255, 255, 0.94);
   border-radius: 0 0 14px 14px;
   overflow: visible;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
 }
 .n8n-node-body label {
   display: grid; gap: 0.25rem; font-size: 0.75rem; color: var(--muted); font-weight: 650;
+  min-width: 0; max-width: 100%;
 }
 .n8n-node-body input,
 .n8n-node-body textarea,
 .n8n-node-body select {
-  width: 100%; box-sizing: border-box;
+  width: 100%;
+  box-sizing: border-box;
   border: 1px solid var(--line); border-radius: 8px;
   padding: 0.45rem 0.55rem; font: inherit; color: var(--ink); background: #fff;
+}
+.n8n-node-body textarea {
+  /* cresce p/ direita e vertical; não encolhe abaixo do tamanho do slot */
+  resize: both;
+  width: 100%;
+  min-width: 100%;
+  max-width: none;
+  min-height: 2.6em;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .n8n-check {
   display: flex !important;
@@ -2068,6 +2191,56 @@ input, select, textarea {
   accent-color: var(--node-accent, var(--brand));
 }
 .n8n-check span { line-height: 1.2; }
+.n8n-opcoes { display: grid; gap: 0.45rem; min-width: 0; max-width: 100%; }
+.n8n-opcoes-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 0.35rem;
+  min-width: 0;
+}
+.n8n-opcoes-head strong {
+  font-size: 0.75rem; color: var(--muted); font-weight: 700;
+}
+.n8n-opcoes-head .btn {
+  padding: 0.25rem 0.55rem; font-size: 0.72rem; min-height: 0;
+  flex-shrink: 0;
+}
+.n8n-opcao {
+  /* relative só p/ ancorar o porto na altura da row; largura do row não segue a textarea */
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 28px;
+  gap: 0.25rem;
+  align-items: start;
+  min-width: 0;
+  width: 100%;
+  box-sizing: border-box;
+}
+.n8n-opcao label {
+  min-width: 0;
+  max-width: 100%;
+  overflow: visible;
+}
+.n8n-opcao .n8n-node-trash { margin-top: 1.35rem; flex-shrink: 0; z-index: 2; }
+/* Porto na borda direita do card (body 0.65 + pergunta 0.55), altura = meio da opção */
+.n8n-quiz-port {
+  position: absolute;
+  top: 50%;
+  left: auto;
+  right: calc(-1 * (0.65rem + 0.55rem));
+  transform: translate(50%, -50%);
+  z-index: 4;
+}
+.n8n-perguntas { display: grid; gap: 0.55rem; min-width: 0; max-width: 100%; }
+.n8n-pergunta {
+  display: grid; gap: 0.4rem;
+  padding: 0.5rem 0.55rem;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: #f7faf8;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow: visible;
+}
 .n8n-ramos { display: grid; gap: 0.45rem; }
 .n8n-ramo {
   position: relative;

@@ -19,6 +19,18 @@ export type DraftItem = {
   page?: number
 }
 
+export type SmartQuizOpcao = {
+  id: string
+  texto: string
+  nextStepId: string | null
+}
+
+export type SmartQuizPergunta = {
+  id: string
+  texto: string
+  opcoes: SmartQuizOpcao[]
+}
+
 export type OrderCtx = {
   tipo?: 'entrega' | 'retirada'
   endereco?: string
@@ -33,6 +45,15 @@ export type OrderCtx = {
   trocoCentavos?: number | null
   observacoes?: string
   catsPage?: number
+  /** Pedido veio do matcher de cardápio (pula categoria/sabor/tamanho). */
+  fromSmartPedido?: boolean
+  /** Quiz embutido no Iniciar pedido (perguntas + progresso). */
+  smartQuiz?: SmartQuizPergunta[]
+  smartQuizIdx?: number
+  smartQuizRespostas?: { pergunta: string; resposta: string }[]
+  smartPrompt?: string
+  /** Automação dona do quiz (para ramificar opção → nó). */
+  smartAutomacaoId?: string
 }
 
 export function emptyOrderCtx(): OrderCtx {

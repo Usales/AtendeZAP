@@ -15,13 +15,26 @@ import { addDays, normalizeBase, resolveBilling, type SituacaoBase } from '../bi
 import { clienteFotoUrl, hasClienteFoto, readClienteFoto } from '../cliente-foto.js'
 import { readUsuarioFoto, usuarioFotoUrl } from '../usuario-foto.js'
 
-const STATUS_MSG: Record<string, string> = {
+const STATUS_MSG_DEFAULT: Record<string, string> = {
   novo: 'Recebemos seu pedido e já vamos preparar!',
   preparo: 'Seu pedido entrou em preparo.',
   saiu: 'Seu pedido saiu para entrega!',
   pronto: 'Seu pedido está pronto para retirada!',
   entregue: 'Pedido entregue. Bom apetite!',
   cancelado: 'Seu pedido foi cancelado. Qualquer dúvida, digite *atendente*.',
+}
+
+/** Lê textos custom em textosJson.pedidoStatusMsgs; senão o default. */
+function resolveStatusMsg(textosJson: string | null | undefined, status: string): string | null {
+  if (!STATUS_MSG_DEFAULT[status]) return null
+  try {
+    const t = JSON.parse(textosJson || '{}') as { pedidoStatusMsgs?: Record<string, unknown> }
+    const custom = t.pedidoStatusMsgs?.[status]
+    if (typeof custom === 'string' && custom.trim()) return custom.trim().slice(0, 500)
+  } catch {
+    /* ignore */
+  }
+  return STATUS_MSG_DEFAULT[status]!
 }
 
 function formatPhoneBr(raw: string) {
@@ -735,22 +748,47 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     })
   })
 
+  app.patch('/api/pedidos/:id/lido', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const pedido = await prisma.pedido.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      select: { id: true, lidoEm: true },
+    })
+    if (!pedido) return reply.code(404).send({ error: 'Pedido não encontrado' })
+    if (pedido.lidoEm) return pedido
+    return prisma.pedido.update({
+      where: { id },
+      data: { lidoEm: new Date() },
+      select: { id: true, lidoEm: true },
+    })
+  })
+
   app.patch('/api/pedidos/:id/status', { preHandler: [requireEmpresa] }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const { status } = req.body as { status?: string }
-    if (!status || !STATUS_MSG[status]) return reply.code(400).send({ error: 'Status inválido' })
+    if (!status || !STATUS_MSG_DEFAULT[status]) return reply.code(400).send({ error: 'Status inválido' })
     const pedido = await prisma.pedido.findFirst({
       where: { id, empresaId: req.empresaId! },
       include: { cliente: true },
     })
     if (!pedido) return reply.code(404).send({ error: 'Pedido não encontrado' })
-    const updated = await prisma.pedido.update({ where: { id }, data: { status } })
+    const updated = await prisma.pedido.update({
+      where: { id },
+      data: { status, ...(pedido.lidoEm ? {} : { lidoEm: new Date() }) },
+    })
 
-    const conta = await prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } })
-    if (conta) {
+    const [conta, cfg] = await Promise.all([
+      prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } }),
+      prisma.configuracao.findUnique({
+        where: { empresaId: req.empresaId! },
+        select: { textosJson: true },
+      }),
+    ])
+    const bodyMsg = resolveStatusMsg(cfg?.textosJson, status)
+    if (conta && bodyMsg) {
       const tenant = await tenantByPhoneNumberId(conta.phoneNumberId)
       if (tenant) {
-        const msg = `Pedido *#${pedido.numero}*: ${STATUS_MSG[status]}`
+        const msg = `Pedido *#${pedido.numero}*: ${bodyMsg}`
         try {
           await sendText(tenant, pedido.cliente.telefone, msg)
         } catch (e) {

@@ -350,6 +350,8 @@ model Pedido {
   enderecoTexto   String?
   bairroNome      String?
   tempoMin        Int?
+  /** null = não lido no painel (ponto neon no kanban). */
+  lidoEm          DateTime?
   createdAt       DateTime @default(now())
   updatedAt       DateTime @updatedAt
 
@@ -359,6 +361,7 @@ model Pedido {
 
   @@unique([empresaId, numero])
   @@index([empresaId, status])
+  @@index([empresaId, lidoEm])
 }
 
 model PedidoItem {

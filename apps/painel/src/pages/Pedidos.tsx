@@ -10,6 +10,7 @@ type Pedido = {
   totalCentavos: number
   enderecoTexto: string | null
   observacoes: string | null
+  lidoEm: string | null
   createdAt: string
   cliente: { nome: string | null; telefone: string }
   itens: { nome: string; tamanho: string | null; quantidade: number; precoUnitCentavos: number }[]
@@ -76,7 +77,24 @@ export function PedidosPage() {
     return () => clearInterval(t)
   }, [])
 
+  async function marcarLido(id: string) {
+    const p = pedidos.find((x) => x.id === id)
+    if (!p || p.lidoEm) return
+    try {
+      const updated = await api<{ id: string; lidoEm: string | null }>(`/api/pedidos/${id}/lido`, {
+        method: 'PATCH',
+        body: '{}',
+      })
+      setPedidos((prev) =>
+        prev.map((x) => (x.id === id ? { ...x, lidoEm: updated.lidoEm } : x)),
+      )
+    } catch {
+      /* ignore */
+    }
+  }
+
   async function setStatus(id: string, status: string) {
+    await marcarLido(id)
     await api(`/api/pedidos/${id}/status`, {
       method: 'PATCH',
       body: JSON.stringify({ status }),
@@ -102,7 +120,7 @@ export function PedidosPage() {
       <div className="topbar no-print">
         <div>
           <h2 style={{ margin: 0 }}>Pedidos</h2>
-          <p className="muted">Atualiza a cada 5s. Som em pedido novo.</p>
+          <p className="muted">Atualiza a cada 5s. Som em pedido novo. Ponto neon = não lido.</p>
         </div>
         <button className="btn secondary" type="button" onClick={() => load()}>
           Atualizar
@@ -116,44 +134,79 @@ export function PedidosPage() {
             <h3>
               {col.title} <span className="badge">{byStatus[col.key]?.length ?? 0}</span>
             </h3>
-            {(byStatus[col.key] ?? []).map((p) => (
-              <div className="ticket" key={p.id}>
-                <strong>
-                  #{p.numero} — {brl(p.totalCentavos)}
-                </strong>
-                <div className="muted">
-                  {p.cliente.nome || p.cliente.telefone} · {p.tipo}
-                </div>
-                <div className="muted">{p.itens.map((i) => `${i.quantidade}x ${i.nome}`).join(', ')}</div>
-                <div className="row" style={{ marginTop: 8 }}>
-                  {col.key === 'novo' && (
-                    <button className="btn" type="button" onClick={() => setStatus(p.id, 'preparo')}>
-                      Preparar
-                    </button>
+            {(byStatus[col.key] ?? []).map((p) => {
+              const unread = !p.lidoEm
+              return (
+                <div
+                  className={`ticket${unread ? ' ticket-unread' : ''}`}
+                  key={p.id}
+                  onClick={() => void marcarLido(p.id)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') void marcarLido(p.id)
+                  }}
+                  role="button"
+                  tabIndex={0}
+                >
+                  <div className="ticket-head">
+                    <strong>
+                      #{p.numero} — {brl(p.totalCentavos)}
+                    </strong>
+                    {unread && (
+                      <span
+                        className="ticket-neon-dot"
+                        title="Não lido — clique para marcar como lido"
+                        aria-label="Pedido não lido"
+                      />
+                    )}
+                  </div>
+                  <div className="muted">
+                    {p.cliente.nome || p.cliente.telefone} · {p.tipo}
+                  </div>
+                  <div className="muted">{p.itens.map((i) => `${i.quantidade}x ${i.nome}`).join(', ')}</div>
+                  {p.observacoes && (
+                    <div className="muted ticket-obs" title={p.observacoes}>
+                      {p.observacoes.split('\n').slice(0, 3).join(' · ')}
+                    </div>
                   )}
-                  {col.key === 'preparo' && (
-                    <>
-                      <button className="btn" type="button" onClick={() => setStatus(p.id, p.tipo === 'entrega' ? 'saiu' : 'pronto')}>
+                  <div className="row" style={{ marginTop: 8 }} onClick={(e) => e.stopPropagation()}>
+                    {col.key === 'novo' && (
+                      <button className="btn" type="button" onClick={() => setStatus(p.id, 'preparo')}>
+                        Preparar
+                      </button>
+                    )}
+                    {col.key === 'preparo' && (
+                      <button
+                        className="btn"
+                        type="button"
+                        onClick={() => setStatus(p.id, p.tipo === 'entrega' ? 'saiu' : 'pronto')}
+                      >
                         {p.tipo === 'entrega' ? 'Saiu' : 'Pronto'}
                       </button>
-                    </>
-                  )}
-                  {(col.key === 'saiu' || p.status === 'pronto') && (
-                    <button className="btn" type="button" onClick={() => setStatus(p.id, 'entregue')}>
-                      Entregue
+                    )}
+                    {(col.key === 'saiu' || p.status === 'pronto') && (
+                      <button className="btn" type="button" onClick={() => setStatus(p.id, 'entregue')}>
+                        Entregue
+                      </button>
+                    )}
+                    {p.status !== 'cancelado' && p.status !== 'entregue' && (
+                      <button className="btn danger" type="button" onClick={() => setStatus(p.id, 'cancelado')}>
+                        Cancelar
+                      </button>
+                    )}
+                    <button
+                      className="btn secondary"
+                      type="button"
+                      onClick={() => {
+                        void marcarLido(p.id)
+                        setPrintId(p.id)
+                      }}
+                    >
+                      Imprimir
                     </button>
-                  )}
-                  {p.status !== 'cancelado' && p.status !== 'entregue' && (
-                    <button className="btn danger" type="button" onClick={() => setStatus(p.id, 'cancelado')}>
-                      Cancelar
-                    </button>
-                  )}
-                  <button className="btn secondary" type="button" onClick={() => setPrintId(p.id)}>
-                    Imprimir
-                  </button>
+                  </div>
                 </div>
-              </div>
-            ))}
+              )
+            })}
           </div>
         ))}
       </div>

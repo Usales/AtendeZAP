@@ -1,6 +1,7 @@
 /** Schema + matching gratuito de intenções (sem LLM). */
 
 export type StepTipo =
+  | 'whatsapp'
   | 'mensagem'
   | 'enquete'
   | 'digitando'
@@ -9,7 +10,14 @@ export type StepTipo =
   | 'intencao'
   | 'acao'
 
-export type AcaoBuiltIn = 'cardapio' | 'horario' | 'pedido' | 'atendente' | 'menu' | 'arquivo'
+export type AcaoBuiltIn =
+  | 'cardapio'
+  | 'horario'
+  | 'pedido'
+  | 'finalizar_pedido'
+  | 'atendente'
+  | 'menu'
+  | 'arquivo'
 
 export type FluxoAnexo = {
   id: string
@@ -27,6 +35,20 @@ export type IntentRamo = {
   nextStepId: string | null
 }
 
+/** Opção de pergunta do Iniciar pedido (com ramo opcional no canvas). */
+export type PedidoOpcao = {
+  id: string
+  texto: string
+  nextStepId: string | null
+}
+
+/** Perguntas (enquetes) embutidas na ação Iniciar pedido. */
+export type PedidoPergunta = {
+  id: string
+  texto: string
+  opcoes: PedidoOpcao[]
+}
+
 export type FluxoStep = {
   id: string
   tipo: StepTipo
@@ -42,6 +64,8 @@ export type FluxoStep = {
   acao: AcaoBuiltIn | null
   /** Anexos da ação "arquivo" (metadados; bytes em uploads/). */
   anexos: FluxoAnexo[]
+  /** Quiz do Iniciar pedido (só relevante com acao === 'pedido'). */
+  perguntas: PedidoPergunta[]
   /** Posição no canvas (estilo n8n). */
   x: number
   y: number
@@ -53,9 +77,12 @@ export type AutoCtx = {
   automacaoId: string
   waitingStepId: string | null
   falhas: number
+  /** Último texto do cliente (ex.: ao sair de uma intenção → Iniciar pedido). */
+  lastUserText?: string
 }
 
 const TIPOS = new Set<string>([
+  'whatsapp',
   'mensagem',
   'enquete',
   'digitando',
@@ -65,7 +92,15 @@ const TIPOS = new Set<string>([
   'acao',
 ])
 
-const ACOES = new Set<string>(['cardapio', 'horario', 'pedido', 'atendente', 'menu', 'arquivo'])
+const ACOES = new Set<string>([
+  'cardapio',
+  'horario',
+  'pedido',
+  'finalizar_pedido',
+  'atendente',
+  'menu',
+  'arquivo',
+])
 const ANEXO_TIPOS = new Set(['image', 'video', 'audio', 'document'])
 
 function parseAnexosStep(raw: unknown): FluxoAnexo[] {
@@ -90,6 +125,46 @@ function parseAnexosStep(raw: unknown): FluxoAnexo[] {
     .slice(0, 10)
 }
 
+function parsePedidoOpcao(raw: unknown): PedidoOpcao | null {
+  if (typeof raw === 'string') {
+    const texto = raw.trim().slice(0, 80)
+    if (!texto) return null
+    return { id: uid(), texto, nextStepId: null }
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  const texto = String(o.texto ?? o.label ?? '').trim().slice(0, 80)
+  if (!texto) return null
+  return {
+    id: String(o.id || uid()).slice(0, 40),
+    texto,
+    nextStepId: o.nextStepId ? String(o.nextStepId) : null,
+  }
+}
+
+export function parsePedidoPerguntas(raw: unknown): PedidoPergunta[] {
+  if (!Array.isArray(raw)) return []
+  return raw
+    .map((item) => {
+      const p = (item && typeof item === 'object' ? item : {}) as Record<string, unknown>
+      const texto = String(p.texto ?? '').trim().slice(0, 200)
+      const opcoes = Array.isArray(p.opcoes)
+        ? p.opcoes
+            .map(parsePedidoOpcao)
+            .filter((x): x is PedidoOpcao => Boolean(x))
+            .slice(0, 24)
+        : []
+      if (!texto || opcoes.length < 2) return null
+      return {
+        id: String(p.id || uid()).slice(0, 40),
+        texto,
+        opcoes,
+      }
+    })
+    .filter((x): x is PedidoPergunta => Boolean(x))
+    .slice(0, 8)
+}
+
 export function normalizeIntentText(s: string) {
   return s
     .trim()
@@ -108,13 +183,13 @@ function uid() {
 function parseRamo(raw: unknown): IntentRamo {
   const r = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const frases = Array.isArray(r.frases)
-    ? r.frases.map((x) => String(x).trim()).filter(Boolean).slice(0, 40)
+    ? r.frases.map((x) => String(x).trim()).filter(Boolean).slice(0, 1000)
     : typeof r.frases === 'string'
       ? String(r.frases)
           .split('\n')
           .map((x) => x.trim())
           .filter(Boolean)
-          .slice(0, 40)
+          .slice(0, 1000)
       : []
   return {
     id: String(r.id || uid()),
@@ -146,6 +221,7 @@ export function parseFluxoDoc(raw: string): FluxoDoc {
             fallbackNextId: s.fallbackNextId ? String(s.fallbackNextId) : null,
             acao: ACOES.has(acaoRaw) ? (acaoRaw as AcaoBuiltIn) : null,
             anexos: parseAnexosStep(s.anexos),
+            perguntas: parsePedidoPerguntas(s.perguntas),
             x: Number.isFinite(Number(s.x)) ? Number(s.x) : 80,
             y: Number.isFinite(Number(s.y)) ? Number(s.y) : 80,
           }
@@ -165,14 +241,21 @@ export function parseFluxoDoc(raw: string): FluxoDoc {
   }
 }
 
+/** Frase contígua como palavras inteiras — evita "oi" dentro de "noite". */
+function containsAsWords(haystack: string, needle: string): boolean {
+  if (!haystack || !needle) return false
+  return ` ${haystack} `.includes(` ${needle} `)
+}
+
 /** Score 0–1: o quanto o texto do cliente casa com a frase-exemplo. */
 export function scoreIntentPhrase(userRaw: string, phraseRaw: string): number {
   const user = normalizeIntentText(userRaw)
   const phrase = normalizeIntentText(phraseRaw)
   if (!user || !phrase) return 0
   if (user === phrase) return 1
-  if (user.includes(phrase)) return phrase.length >= 4 ? 0.92 : 0.75
-  if (phrase.includes(user) && user.length >= 4) return 0.8
+  // substring só com limites de palavra (senão "oi" ∈ "boa noite")
+  if (containsAsWords(user, phrase)) return phrase.length >= 4 ? 0.92 : 0.75
+  if (containsAsWords(phrase, user) && user.length >= 4) return 0.8
 
   const ut = new Set(user.split(' ').filter((t) => t.length > 1))
   const pt = phrase.split(' ').filter((t) => t.length > 1)
@@ -230,14 +313,25 @@ export function nextLinearStep(steps: FluxoStep[], currentId: string): FluxoStep
   return steps[i + 1] ?? null
 }
 
+/** Entrada do fluxo: nó WhatsApp (se existir) ou o primeiro passo. */
+export function entryStepId(steps: FluxoStep[]): string | null {
+  if (!steps.length) return null
+  const wa = steps.find((s) => s.tipo === 'whatsapp')
+  if (!wa) return steps[0]!.id
+  const next = nextLinearStep(steps, wa.id)
+  return next?.id ?? wa.id
+}
+
 export function readAutoCtx(contextoJson: string): AutoCtx | null {
   try {
     const p = JSON.parse(contextoJson || '{}') as { auto?: Partial<AutoCtx> }
     if (!p.auto?.automacaoId) return null
+    const last = p.auto.lastUserText != null ? String(p.auto.lastUserText).trim() : ''
     return {
       automacaoId: String(p.auto.automacaoId),
       waitingStepId: p.auto.waitingStepId ? String(p.auto.waitingStepId) : null,
       falhas: Math.max(0, Number(p.auto.falhas) || 0),
+      ...(last ? { lastUserText: last.slice(0, 500) } : {}),
     }
   } catch {
     return null

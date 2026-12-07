@@ -2,7 +2,13 @@ import { prisma } from './db.js'
 import { getConfig, sendBlock } from './blocks.js'
 import type { Incoming } from './incoming.js'
 import { emptyOrderCtx } from './order-context.js'
-import { handleOrderStep, lastOrderStatus, startOrder } from './order-flow.js'
+import {
+  beginSmartPedido,
+  finalizePedidoFromAuto,
+  handleOrderStep,
+  lastOrderStatus,
+  startOrder,
+} from './order-flow.js'
 import type { TenantSnap } from './tenant-cache.js'
 import { sendText } from './wa-ui.js'
 import { sendWhatsApp } from './whatsapp-client.js'
@@ -20,6 +26,12 @@ const IDLE_MS = 12 * 60 * 60 * 1000
 
 function normalizeCmd(s: string) {
   return s.trim().toLowerCase().normalize('NFD').replace(/\p{M}/gu, '')
+}
+
+/** Cumprimento curto (não deve disparar ramo de cardápio/pedido). */
+function isGreeting(cmd: string) {
+  const t = cmd.replace(/[^\p{L}\p{N}\s]/gu, ' ').replace(/\s+/g, ' ').trim()
+  return /^(oi|ola|oie|opa|hey|e ai|eai|bom dia|boa tarde|boa noite)(\s|$)/u.test(t)
 }
 
 function toDigits(telefone: string) {
@@ -88,6 +100,8 @@ function autoHooks() {
     sendCardapio,
     sendHorario,
     startOrder,
+    beginSmartPedido,
+    finalizePedidoFromAuto,
     handoffHuman,
     sendMainMenu,
   }
@@ -179,7 +193,7 @@ async function handleMenuChoice(
 ) {
   switch (id) {
     case 'menu_pedido':
-      await startOrder(tenant, to, convId)
+      await beginSmartPedido(tenant, to, convId)
       return
     case 'menu_cardapio':
       await sendCardapio(tenant, to)
@@ -369,7 +383,8 @@ export async function handleIncoming(
     const fresh = await prisma.conversas.findUniqueOrThrow({ where: { id: conv.id } })
 
     // Texto livre → intenção global (ex.: “me vê o cardápio”)
-    if (cmd !== 'oi' && cmd !== 'ola') {
+    // Cumprimentos não entram no match (evita "oi"∈"noite" e ramo errado).
+    if (!isGreeting(cmd)) {
       const matched = await tryMatchGlobalIntent(
         hooks,
         tenant,
@@ -381,7 +396,7 @@ export async function handleIncoming(
       if (matched) return
     }
 
-    if (cmd === 'oi' || cmd === 'ola' || stale) {
+    if (isGreeting(cmd) || stale) {
       await startBotOrMenu(tenant, to, conv.id, fresh.contextoJson)
       return
     }
