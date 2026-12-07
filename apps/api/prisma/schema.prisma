@@ -35,6 +35,7 @@ model Empresa {
   conversas    Conversas[]
   mensagens    Mensagem[]
   blocos       BlocoAutomacao[]
+  automacoes   Automacao[]
   atalhos      Atalho[]
   config       Configuracao?
   categorias   Categoria[]
@@ -219,6 +220,22 @@ model BlocoAutomacao {
 
   @@unique([empresaId, fase, chave])
   @@index([empresaId, fase, ativo])
+}
+
+/** Automações nomeadas (fluxo custom; montador em fluxoJson). */
+model Automacao {
+  id        String   @id @default(cuid())
+  empresaId String
+  titulo    String
+  ativo     Boolean  @default(true)
+  ordem     Int      @default(0)
+  fluxoJson String   @default("{}")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+
+  @@index([empresaId, ordem])
 }
 
 model Atalho {

@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { api, getToken, getEmpresaId } from '../api'
 
 type BlocoAnexo = {
@@ -17,6 +18,14 @@ type Bloco = {
   payloadJson: string
   ativo: boolean
   ordem: number
+}
+
+type AutomacaoItem = {
+  id: string
+  titulo: string
+  ativo: boolean
+  ordem: number
+  fluxoJson: string
 }
 
 const FASES = [
@@ -142,7 +151,9 @@ function AnexoThumb({ blocoId, anexo }: { blocoId: string; anexo: BlocoAnexo }) 
 }
 
 export function AutomacaoPage() {
+  const nav = useNavigate()
   const [blocos, setBlocos] = useState<Bloco[]>([])
+  const [automacoes, setAutomacoes] = useState<AutomacaoItem[]>([])
   const [faseAtiva, setFaseAtiva] = useState<string>('inicio')
   const [erro, setErro] = useState('')
   const [msg, setMsg] = useState('')
@@ -152,9 +163,18 @@ export function AutomacaoPage() {
   const [newTitulo, setNewTitulo] = useState('')
   const [newBody, setNewBody] = useState('')
   const [openId, setOpenId] = useState<string | null>(null)
+  const [showNewAuto, setShowNewAuto] = useState(false)
+  const [newAutoTitulo, setNewAutoTitulo] = useState('')
+  const [newAutoAtivo, setNewAutoAtivo] = useState(true)
+  const [editAutoId, setEditAutoId] = useState<string | null>(null)
 
   async function load() {
-    setBlocos(await api<Bloco[]>('/api/blocos'))
+    const [b, a] = await Promise.all([
+      api<Bloco[]>('/api/blocos'),
+      api<AutomacaoItem[]>('/api/automacoes'),
+    ])
+    setBlocos(b)
+    setAutomacoes(a)
   }
 
   useEffect(() => {
@@ -249,6 +269,58 @@ export function AutomacaoPage() {
       await api(`/api/blocos/${bloco.id}`, { method: 'DELETE' })
       if (openId === bloco.id) setOpenId(null)
       setMsg('Bloco excluído.')
+      await load()
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Erro')
+    }
+  }
+
+  async function criarAutomacao(e: FormEvent) {
+    e.preventDefault()
+    setBusy(true)
+    setErro('')
+    setMsg('')
+    try {
+      const created = await api<AutomacaoItem>('/api/automacoes', {
+        method: 'POST',
+        body: JSON.stringify({
+          titulo: newAutoTitulo.trim(),
+          ativo: newAutoAtivo,
+        }),
+      })
+      setShowNewAuto(false)
+      setNewAutoTitulo('')
+      setNewAutoAtivo(true)
+      setMsg(`Automação “${created.titulo}” criada.`)
+      await load()
+      setEditAutoId(created.id)
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function salvarAutomacao(item: AutomacaoItem, patch: Partial<AutomacaoItem>) {
+    setErro('')
+    try {
+      await api(`/api/automacoes/${item.id}`, {
+        method: 'PUT',
+        body: JSON.stringify(patch),
+      })
+      await load()
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Erro')
+    }
+  }
+
+  async function deleteAutomacao(item: AutomacaoItem) {
+    if (!window.confirm(`Excluir a automação “${item.titulo}”?`)) return
+    setErro('')
+    try {
+      await api(`/api/automacoes/${item.id}`, { method: 'DELETE' })
+      if (editAutoId === item.id) setEditAutoId(null)
+      setMsg('Automação excluída.')
       await load()
     } catch (e) {
       setErro(e instanceof Error ? e.message : 'Erro')
@@ -370,7 +442,7 @@ export function AutomacaoPage() {
             <p className="muted">
               Instale os fluxos padrão ou crie um bloco de texto para o cliente receber nesta etapa.
             </p>
-            <div className="row" style={{ justifyContent: 'center', gap: '0.5rem', marginTop: 8 }}>
+            <div className="empty-actions">
               <button type="button" className="btn" disabled={busy} onClick={() => void instalarPadrao()}>
                 Instalar fluxos padrão
               </button>
@@ -395,7 +467,177 @@ export function AutomacaoPage() {
           ))
         )}
       </div>
+
+      <div className="auto-section-divider" />
+
+      <div className="settings-top auto-section-head">
+        <div>
+          <h2>Automações</h2>
+          <p className="muted">Regras e fluxos nomeados que você monta para a empresa.</p>
+        </div>
+        <button
+          type="button"
+          className="btn"
+          disabled={busy}
+          onClick={() => setShowNewAuto((v) => !v)}
+        >
+          {showNewAuto ? 'Fechar' : 'Criar automação'}
+        </button>
+      </div>
+
+      {showNewAuto && (
+        <form className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }} onSubmit={criarAutomacao}>
+          <header>
+            <h3>Nova automação</h3>
+          </header>
+          <div className="settings-grid2">
+            <label>
+              Título
+              <input
+                value={newAutoTitulo}
+                onChange={(e) => setNewAutoTitulo(e.target.value)}
+                placeholder="Ex.: Boas-vindas VIP"
+                required
+                autoFocus
+              />
+            </label>
+            <label className="auto-ativo-field">
+              Ativo
+              <span className="auto-ativo-row">
+                <label className="switch" title={newAutoAtivo ? 'Ativa' : 'Pausada'}>
+                  <input
+                    type="checkbox"
+                    checked={newAutoAtivo}
+                    onChange={(e) => setNewAutoAtivo(e.target.checked)}
+                  />
+                  <span />
+                </label>
+                <span className="muted">{newAutoAtivo ? 'Ligada' : 'Pausada'}</span>
+              </span>
+            </label>
+          </div>
+          <div className="row" style={{ marginTop: 8 }}>
+            <button className="btn" type="submit" disabled={busy || !newAutoTitulo.trim()}>
+              Criar
+            </button>
+            <button type="button" className="btn-ghost" onClick={() => setShowNewAuto(false)}>
+              Cancelar
+            </button>
+          </div>
+        </form>
+      )}
+
+      <div className="auto-list">
+        {automacoes.length === 0 ? (
+          <div className="auto-empty-hint">
+            <h3>Nenhuma automação</h3>
+            <p className="muted">Crie uma automação para montar fluxos personalizados.</p>
+          </div>
+        ) : (
+          automacoes.map((a) => (
+            <AutomacaoCard
+              key={a.id}
+              item={a}
+              editing={editAutoId === a.id}
+              onEdit={() => setEditAutoId((id) => (id === a.id ? null : a.id))}
+              onToggleAtivo={() => void salvarAutomacao(a, { ativo: !a.ativo })}
+              onSaveTitulo={(titulo) => void salvarAutomacao(a, { titulo })}
+              onDelete={() => void deleteAutomacao(a)}
+              onMontar={() => nav(`/automacao/${a.id}/montar`)}
+            />
+          ))
+        )}
+      </div>
     </div>
+  )
+}
+
+function AutomacaoCard({
+  item,
+  editing,
+  onEdit,
+  onToggleAtivo,
+  onSaveTitulo,
+  onDelete,
+  onMontar,
+}: {
+  item: AutomacaoItem
+  editing: boolean
+  onEdit: () => void
+  onToggleAtivo: () => void
+  onSaveTitulo: (titulo: string) => void
+  onDelete: () => void
+  onMontar: () => void
+}) {
+  const [titulo, setTitulo] = useState(item.titulo)
+  const dirty = titulo.trim() !== item.titulo
+
+  useEffect(() => {
+    setTitulo(item.titulo)
+  }, [item.titulo])
+
+  return (
+    <article className={`auto-card ${editing ? 'open' : ''} ${item.ativo ? '' : 'off'}`}>
+      <div className="auto-card-toggle-row">
+        <button type="button" className="auto-card-toggle" onClick={onEdit}>
+          <div>
+            <strong>{item.titulo}</strong>
+            <span className="muted">
+              Automação
+              {!item.ativo ? ' · pausada' : ''}
+            </span>
+          </div>
+        </button>
+        <div className="auto-card-aside">
+          <label className="switch" title={item.ativo ? 'Ativa' : 'Pausada'}>
+            <input type="checkbox" checked={item.ativo} onChange={onToggleAtivo} />
+            <span />
+          </label>
+          <button
+            type="button"
+            className={`auto-chevron-btn ${editing ? 'open' : ''}`}
+            aria-label={editing ? 'Recolher' : 'Expandir'}
+            onClick={onEdit}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden>
+              <path
+                fill="currentColor"
+                d="M6.2 3.2a1 1 0 0 1 1.4 0l4.2 4.2a1 1 0 0 1 0 1.4L7.6 12.8a1 1 0 1 1-1.4-1.4L9.6 8 6.2 4.6a1 1 0 0 1 0-1.4z"
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {editing && (
+        <div className="auto-card-body">
+          <label className="auto-field">
+            Título
+            <input
+              value={titulo}
+              onChange={(e) => setTitulo(e.target.value)}
+              placeholder="Nome da automação"
+            />
+          </label>
+          <footer className="auto-card-foot" style={{ gap: '0.5rem', flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={!dirty || !titulo.trim()}
+              onClick={() => onSaveTitulo(titulo.trim())}
+            >
+              Salvar título
+            </button>
+            <button type="button" className="btn secondary" onClick={onMontar}>
+              Montar Automação
+            </button>
+            <button type="button" className="btn-ghost danger-text" onClick={onDelete}>
+              Excluir
+            </button>
+          </footer>
+        </div>
+      )}
+    </article>
   )
 }
 
@@ -493,15 +735,26 @@ function BlocoEditor({
               {!bloco.ativo ? ' · pausado' : ''}
             </span>
           </div>
-          <span className="auto-chevron">{open ? '▾' : '▸'}</span>
         </button>
-        <label className="switch" title={bloco.ativo ? 'Ativo no bot' : 'Pausado'}>
-          <input type="checkbox" checked={bloco.ativo} onChange={onToggleAtivo} />
-          <span />
-        </label>
-        <button type="button" className="btn-ghost danger-text" onClick={onDelete}>
-          Excluir
-        </button>
+        <div className="auto-card-aside">
+          <label className="switch" title={bloco.ativo ? 'Ativo no bot' : 'Pausado'}>
+            <input type="checkbox" checked={bloco.ativo} onChange={onToggleAtivo} />
+            <span />
+          </label>
+          <button
+            type="button"
+            className={`auto-chevron-btn ${open ? 'open' : ''}`}
+            aria-label={open ? 'Recolher' : 'Expandir'}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden>
+              <path
+                fill="currentColor"
+                d="M6.2 3.2a1 1 0 0 1 1.4 0l4.2 4.2a1 1 0 0 1 0 1.4L7.6 12.8a1 1 0 1 1-1.4-1.4L9.6 8 6.2 4.6a1 1 0 0 1 0-1.4z"
+              />
+            </svg>
+          </button>
+        </div>
       </div>
 
       {open && (
@@ -592,6 +845,9 @@ function BlocoEditor({
                   Salvar mensagem
                 </button>
                 {dirty && <span className="dirty-pill">Não salvo</span>}
+                <button type="button" className="btn-ghost danger-text" onClick={onDelete}>
+                  Excluir
+                </button>
               </footer>
             </div>
 

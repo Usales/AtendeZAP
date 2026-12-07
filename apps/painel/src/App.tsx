@@ -7,6 +7,7 @@ import { WhatsAppPage } from './pages/WhatsApp'
 import { ConfigPage } from './pages/Config'
 import { CardapioPage } from './pages/Cardapio'
 import { AutomacaoPage } from './pages/Automacao'
+import { MontarAutomacaoPage } from './pages/MontarAutomacao'
 import { EmpresasPage } from './pages/Empresas'
 import { ClientesPage } from './pages/Clientes'
 import { ConversasPage } from './pages/Conversas'
@@ -60,6 +61,7 @@ function Shell({ children }: { children: ReactNode }) {
   const [railPinned, setRailPinned] = useState(() => localStorage.getItem(RAIL_PIN_KEY) === '1')
   const [acctOpen, setAcctOpen] = useState(false)
   const isAppChat = loc.pathname === '/' || loc.pathname.startsWith('/conversas')
+  const isMontar = /^\/automacao\/[^/]+\/montar$/.test(loc.pathname)
   const railOpen = railPinned || railHover
 
   useEffect(() => {
@@ -307,7 +309,12 @@ function Shell({ children }: { children: ReactNode }) {
       )}
 
       {/* key remonta páginas ao trocar empresa — sem reload */}
-      <main key={empresaId} className={isAppChat ? 'main appchat-main' : 'main page-main'}>
+      <main
+        key={empresaId}
+        className={
+          isAppChat ? 'main appchat-main' : isMontar ? 'main montar-main' : 'main page-main'
+        }
+      >
         {children}
       </main>
     </div>
@@ -333,6 +340,7 @@ export function App() {
       <Route path="/config" element={<Private><ConfigPage /></Private>} />
       <Route path="/cardapio" element={<Private><CardapioPage /></Private>} />
       <Route path="/automacao" element={<Private><AutomacaoPage /></Private>} />
+      <Route path="/automacao/:id/montar" element={<Private><MontarAutomacaoPage /></Private>} />
       <Route path="/empresas" element={<Private><EmpresasPage /></Private>} />
       <Route path="/clientes" element={<Private><ClientesPage /></Private>} />
       <Route path="*" element={<Navigate to="/" replace />} />

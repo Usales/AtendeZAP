@@ -982,6 +982,57 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     return { ok: true }
   })
 
+  // —— Automações (nomeadas / montador) ——
+  app.get('/api/automacoes', { preHandler: [requireEmpresa] }, async (req) => {
+    return prisma.automacao.findMany({
+      where: { empresaId: req.empresaId! },
+      orderBy: [{ ordem: 'asc' }, { createdAt: 'asc' }],
+    })
+  })
+
+  app.post('/api/automacoes', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const body = req.body as { titulo?: string; ativo?: boolean }
+    const titulo = (body.titulo ?? '').trim()
+    if (!titulo) return reply.code(400).send({ error: 'Informe o título da automação' })
+    const max = await prisma.automacao.aggregate({
+      where: { empresaId: req.empresaId! },
+      _max: { ordem: true },
+    })
+    return prisma.automacao.create({
+      data: {
+        empresaId: req.empresaId!,
+        titulo,
+        ativo: body.ativo !== false,
+        ordem: (max._max.ordem ?? -1) + 1,
+      },
+    })
+  })
+
+  app.put('/api/automacoes/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = req.body as Partial<{ titulo: string; ativo: boolean; ordem: number; fluxoJson: string }>
+    const row = await prisma.automacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Automação não encontrada' })
+    const data: { titulo?: string; ativo?: boolean; ordem?: number; fluxoJson?: string } = {}
+    if (typeof body.titulo === 'string') {
+      const t = body.titulo.trim()
+      if (!t) return reply.code(400).send({ error: 'Título inválido' })
+      data.titulo = t
+    }
+    if (typeof body.ativo === 'boolean') data.ativo = body.ativo
+    if (typeof body.ordem === 'number') data.ordem = body.ordem
+    if (typeof body.fluxoJson === 'string') data.fluxoJson = body.fluxoJson
+    return prisma.automacao.update({ where: { id }, data })
+  })
+
+  app.delete('/api/automacoes/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const row = await prisma.automacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Automação não encontrada' })
+    await prisma.automacao.delete({ where: { id } })
+    return { ok: true }
+  })
+
   // —— Blocos automação ——
   app.get('/api/blocos', { preHandler: [requireEmpresa] }, async (req) => {
     return prisma.blocoAutomacao.findMany({
