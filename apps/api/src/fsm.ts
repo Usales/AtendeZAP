@@ -271,10 +271,11 @@ export async function handleIncoming(
       }
     })()
     if (!ctx.foraHoraAvisado) {
-      const msg =
-        cfg?.msgForaHora ||
-        'Estamos fora do horário agora. Assim que abrirmos, retornamos! Digite *menu*.'
-      await sendText(tenant, toDigits(telefone), msg)
+      const msg = (cfg?.msgForaHora || '').trim()
+      // Sem texto configurado = não manda nada (evita fallback genérico)
+      if (msg) {
+        await sendText(tenant, toDigits(telefone), msg)
+      }
       await prisma.conversas.update({
         where: { id: conv.id },
         data: { contextoJson: JSON.stringify({ ...ctx, foraHoraAvisado: true }) },

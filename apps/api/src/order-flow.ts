@@ -79,6 +79,33 @@ function applyPrecoOp(op: PrecoOpProximo, a: number, b: number): number {
   return Math.max(0, Math.round((a * 100) / b))
 }
 
+/** Respostas de controle do quiz (qtd de sabores, sim/não, tamanho) — não são produto. */
+export function isMetaQuizAnswer(resposta: string): boolean {
+  const n = resposta
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .replace(/\s*[—–-]\s*r\$.*$/i, '')
+    .trim()
+  if (!n) return true
+  if (/^\d+\s*sabor(?:es)?$/.test(n)) return true
+  if (/^(um|dois|tres|três)\s*sabor(?:es)?$/.test(n)) return true
+  if (/^(sim|nao|não|n|s)$/.test(n)) return true
+  if (/^\d{2}\s*cm$/.test(n)) return true
+  if (/^(pequena|media|média|grande|broto|familia|família)$/.test(n)) return true
+  return false
+}
+
+function looksLikeProductAnswer(resposta: string, valor: number | null): boolean {
+  if (isMetaQuizAnswer(resposta)) return false
+  if (valor != null && valor > 0) return true
+  // ponytail: sem "sabor" solto — casava "1 sabor" e gerava pedido fantasma
+  return /pizza|mussarela|mu[sç]arela|calabresa|marguerita|portuguesa|frango|catupiry|pepperoni|bacon|napolitana|quatro\s*queijos/i.test(
+    resposta,
+  )
+}
+
 /** Resolve preços do quiz (Valor + Op. próximo) em itens do carrinho. */
 export function foldQuizRespostasToItens(
   respostas: SmartQuizResposta[],
@@ -90,9 +117,7 @@ export function foldQuizRespostasToItens(
     const fromField = r.valorCentavos
     const fromText = priceFromAnswer(r.resposta)
     const valor = fromField != null ? fromField : fromText
-    const looksProduct =
-      valor != null || /pizza|sabor|mussarela|calabresa|marguerita|portuguesa/i.test(r.resposta)
-    if (!looksProduct) continue
+    if (!looksLikeProductAnswer(r.resposta, valor)) continue
     const nome = r.resposta.replace(/\s*[—–-]\s*R\$.*$/i, '').trim() || r.resposta
     priced.push({
       nome: nome.slice(0, 120),
@@ -675,21 +700,7 @@ function itensFromAutoCtx(ctx: OrderCtx): CartItem[] {
   }
   const tam = tamanhoFromAnswers(ctx)
   const respostas = ctx.smartQuizRespostas || []
-  const folded = foldQuizRespostasToItens(respostas, tam)
-  if (folded.length) return folded
-  if (respostas.length) {
-    return [
-      {
-        itemId: 'quiz',
-        nome: respostas.map((r) => r.resposta).join(' · ').slice(0, 120),
-        tamanho: tam,
-        quantidade: 1,
-        precoUnitCentavos: 0,
-        adicionais: [],
-      },
-    ]
-  }
-  return []
+  return foldQuizRespostasToItens(respostas, tam)
 }
 
 function quizObs(ctx: OrderCtx): string | null {
@@ -817,11 +828,21 @@ export async function finalizePedidoFromAuto(
   const ctx = parseCtx(conv.contextoJson)
   const itens = itensFromAutoCtx(ctx)
   if (!itens.length) {
+    // Quiz parou em meta ("1 sabor") ou pulou o sabor — não grava pedido fantasma
     await sendText(
       tenant,
       to,
-      'Ainda não tenho os itens do pedido. Volte e escolha o produto, ou digite *menu*.',
+      'Ainda falta escolher o *sabor* (ou o produto). Responda com o número ou o nome, ou digite *menu*.',
     )
+    if (ctx.fromSmartPedido) {
+      const quiz = ctx.smartQuiz || []
+      const answered = (ctx.smartQuizRespostas || []).length
+      if (quiz.length > answered) {
+        await askSmartQuiz(tenant, to, convId, ctx, answered)
+      } else {
+        await askSmartTextoLivre(tenant, to, convId, ctx)
+      }
+    }
     return false
   }
   const obs = quizObs(ctx)

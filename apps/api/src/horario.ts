@@ -37,6 +37,21 @@ function fusoFromRaw(raw: Record<string, unknown>): string {
   return typeof raw.fuso === 'string' && raw.fuso.trim() ? raw.fuso.trim() : FUSO
 }
 
+/** True se a loja configurou ao menos um slot (ou legado abre/fecha). Sem grade = não restringe. */
+export function temHorarioConfigurado(horariosJson: string | null | undefined): boolean {
+  let raw: Record<string, unknown> = {}
+  try {
+    raw = JSON.parse(horariosJson || '{}') as Record<string, unknown>
+  } catch {
+    return false
+  }
+  if (typeof raw.abre === 'string' && typeof raw.fecha === 'string') return true
+  return DIAS.some((d) => {
+    const slots = raw[d]
+    return Array.isArray(slots) && slots.some((s) => Array.isArray(s) && s[0] && s[1])
+  })
+}
+
 /** Aceita formato novo {seg:[[18:00,23:00]],...} ou legado {abre,fecha,fechado}. */
 export function isDentroHorario(horariosJson: string | null | undefined, now = new Date()): boolean {
   let raw: Record<string, unknown> = {}
@@ -45,6 +60,9 @@ export function isDentroHorario(horariosJson: string | null | undefined, now = n
   } catch {
     return true
   }
+  // Nenhum dia aberto = horário comercial desligado (não força “fora de hora”)
+  if (!temHorarioConfigurado(horariosJson)) return true
+
   const { day, mins } = agoraLoja(now, fusoFromRaw(raw))
 
   // legado

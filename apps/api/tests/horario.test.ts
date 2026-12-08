@@ -1,4 +1,9 @@
-import { horarioHojeLabel, isDentroHorario, lojaOperacional } from '../src/horario.js'
+import {
+  horarioHojeLabel,
+  isDentroHorario,
+  lojaOperacional,
+  temHorarioConfigurado,
+} from '../src/horario.js'
 
 function assert(cond: boolean, msg: string) {
   if (!cond) throw new Error(msg)
@@ -30,5 +35,18 @@ assert(op.aberta === true, 'lojaOperacional seg manhã aberta')
 
 const legado = JSON.stringify({ abre: '18:00', fecha: '23:00', fechado: ['terca'] })
 assert(isDentroHorario(legado, quaNoite) === true, 'legado qua ok')
+
+const vazio = JSON.stringify({
+  seg: [],
+  ter: [],
+  qua: [],
+  qui: [],
+  sex: [],
+  sab: [],
+  dom: [],
+})
+assert(temHorarioConfigurado(vazio) === false, 'grade vazia = sem horário')
+assert(isDentroHorario(vazio, segManha) === true, 'sem grade não restringe')
+assert(temHorarioConfigurado(map) === true, 'map com slots = configurado')
 
 console.log('horario.test.ts ok')

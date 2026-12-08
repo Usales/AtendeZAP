@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { api, authFetchHeaders, openEvents } from '../api'
+import { api, authFetchHeaders, getEmpresaId, openEvents } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
 import { UserAvatar } from '../EditPerfilModal'
 
@@ -197,7 +197,9 @@ function useAuthBlobUrl(url: string | null | undefined) {
         if (!cancelled) setFailed(true)
         return
       }
-      objectUrl = URL.createObjectURL(await res.blob())
+      const blob = await res.blob()
+      const type = (res.headers.get('content-type') || blob.type || '').split(';')[0]!.trim()
+      objectUrl = URL.createObjectURL(type ? new Blob([blob], { type }) : blob)
       if (!cancelled) setSrc(objectUrl)
     })().catch(() => {
       if (!cancelled) setFailed(true)
@@ -232,9 +234,18 @@ function ChatAvatar({
   )
 }
 
+/** Electron/Cursor bloqueia blob:/data: em <audio>/<video> (URL safety check). Cookie + ?empresaId= basta. */
+function mediaElementSrc(url: string) {
+  if (!url || url.startsWith('data:') || /^https?:\/\//i.test(url)) return url
+  const emp = getEmpresaId()
+  if (!emp) return url
+  const u = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'http://local')
+  if (!u.searchParams.has('empresaId')) u.searchParams.set('empresaId', emp)
+  return `${u.pathname}${u.search}`
+}
+
 function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; nome: string | null }) {
-  const { src, failed, setFailed } = useAuthBlobUrl(url)
-  const mimeL = (mime || '').toLowerCase()
+  const mimeL = (mime || '').toLowerCase().split(';')[0]!.trim()
   const nomeL = (nome || '').toLowerCase()
   const isImg =
     mimeL.startsWith('image/') ||
@@ -243,6 +254,41 @@ function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; no
     nomeL.endsWith('.jpg') ||
     nomeL.endsWith('.jpeg') ||
     nomeL.startsWith('sticker.')
+  const isAudio =
+    mimeL.startsWith('audio/') ||
+    nomeL.endsWith('.ogg') ||
+    nomeL.endsWith('.opus') ||
+    nomeL.endsWith('.mp3') ||
+    nomeL.endsWith('.m4a') ||
+    nomeL.startsWith('audio.')
+  const isVideo = mimeL.startsWith('video/') || nomeL.endsWith('.mp4') || nomeL.startsWith('video.')
+  // Áudio/vídeo: URL direta (sem blob). Imagem/doc: blob com auth header.
+  const { src, failed, setFailed } = useAuthBlobUrl(isAudio || isVideo ? null : url)
+
+  if (isAudio) {
+    if (failed) return <div className="bubble-media-fallback">Áudio</div>
+    const type = mimeL.includes('ogg') || nomeL.endsWith('.ogg') || nomeL.endsWith('.opus')
+      ? 'audio/ogg; codecs=opus'
+      : mimeL || undefined
+    return (
+      <audio className="bubble-media-audio" controls preload="metadata" onError={() => setFailed(true)}>
+        <source src={mediaElementSrc(url)} type={type} />
+        Seu navegador não reproduz este áudio.
+      </audio>
+    )
+  }
+  if (isVideo) {
+    if (failed) return <div className="bubble-media-fallback">{nome || 'Vídeo'}</div>
+    return (
+      <video
+        className="bubble-media-video"
+        controls
+        src={mediaElementSrc(url)}
+        preload="metadata"
+        onError={() => setFailed(true)}
+      />
+    )
+  }
   if (failed || !src) {
     return <div className="bubble-media-fallback">{nome || 'Mídia'}</div>
   }
@@ -252,12 +298,6 @@ function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; no
         <img src={src} alt={nome || ''} onError={() => setFailed(true)} />
       </a>
     )
-  }
-  if ((mime || '').startsWith('audio/')) {
-    return <audio className="bubble-media-audio" controls src={src} preload="metadata" />
-  }
-  if ((mime || '').startsWith('video/')) {
-    return <video className="bubble-media-video" controls src={src} preload="metadata" />
   }
   return (
     <a className="bubble-media-doc" href={src} target="_blank" rel="noreferrer" download={nome || undefined}>
@@ -348,14 +388,10 @@ export function ConversasPage() {
         api<Conversa[]>('/api/conversas?filtro=janela24h').catch(() => [] as Conversa[]),
       ])
       setCountsFila({
-        andamento: all.filter((c) => c.atendimentoHumano || c.pendentePainel || c.estado !== 'idle' || (c.naoLidas ?? 0) > 0).length,
+        andamento: all.length,
         fora: fora.length,
       })
-      if (modo === 'andamento' && filtroModo === 'todos' && !filtroTag && !q.trim()) {
-        setLista(rows.filter((c) => c.atendimentoHumano || c.pendentePainel || c.estado !== 'idle' || (c.naoLidas ?? 0) > 0))
-      } else {
-        setLista(rows)
-      }
+      setLista(rows)
       return rows
     } finally {
       setLoadingLista(false)
@@ -624,12 +660,32 @@ export function ConversasPage() {
   async function recarregar() {
     setRefreshing(true)
     setErro('')
+    setMsg('Sincronizando conversas do WhatsApp…')
     try {
+      const r = await api<{
+        ok: boolean
+        restored: number
+        chats: number
+        messages: number
+        needsRescan?: boolean
+      }>('/api/conversas/recarregar', { method: 'POST' })
       await loadLista()
       if (selRef.current) await openConv(selRef.current).catch(() => {})
-      setMsg('Lista atualizada.')
+      if (r.needsRescan) {
+        setMsg(
+          'Esta sessão já foi pareada: o WhatsApp não reenvia as conversas antigas. Desconecte e escaneie o QR de novo para puxar todas.',
+        )
+        return
+      }
+      const parts = [
+        r.chats ? `${r.chats} chat(s)` : '',
+        r.messages ? `${r.messages} msg(s)` : '',
+        r.restored ? `${r.restored} reaberta(s)` : '',
+      ].filter(Boolean)
+      setMsg(parts.length ? `WhatsApp sincronizado · ${parts.join(' · ')}` : 'Lista atualizada.')
     } catch (e) {
-      setErro(e instanceof Error ? e.message : 'Falha ao atualizar')
+      setErro(e instanceof Error ? e.message : 'Falha ao sincronizar WhatsApp')
+      setMsg('')
     } finally {
       setRefreshing(false)
     }
@@ -1315,13 +1371,23 @@ export function ConversasPage() {
                       {!m.mediaUrl && m.tipo === 'image' && (
                         <div className="bubble-media-fallback">Imagem</div>
                       )}
+                      {!m.mediaUrl && m.tipo === 'audio' && (
+                        <div className="bubble-media-fallback">Áudio</div>
+                      )}
+                      {!m.mediaUrl && m.tipo === 'video' && (
+                        <div className="bubble-media-fallback">Vídeo</div>
+                      )}
                       {(() => {
                         const caption = (m.texto || '').trim()
                         const nome = (m.mediaNome || '').trim()
                         const isFileOnly =
                           m.tipo === 'sticker' ||
                           m.tipo === 'image' ||
-                          /^(imagem\.jpe?g|sticker\.(webp|png)|video\.mp4|audio\.ogg)$/i.test(caption)
+                          m.tipo === 'audio' ||
+                          m.tipo === 'video' ||
+                          /^(imagem\.jpe?g|sticker\.(webp|png)|video\.mp4|audio\.(ogg|opus|mp3|m4a)|Áudio|Figurinha|Imagem|Vídeo)$/i.test(
+                            caption,
+                          )
                         const hideNameOnly =
                           isFileOnly ||
                           (Boolean(m.mediaUrl) && caption && nome && caption === nome)

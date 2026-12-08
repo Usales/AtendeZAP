@@ -463,6 +463,10 @@ export function ConfigPage() {
             })}
           </div>
           <div className="horario-preview">{previewHorarios(horarios)}</div>
+          <p className="muted" style={{ margin: '0.35rem 0 0.75rem', fontSize: '0.82rem' }}>
+            Sem nenhum dia aberto, o horário comercial não restringe o bot. Marque os dias e horários
+            em que a loja atende.
+          </p>
           <label>
             Mensagem automática fora de horário
             <textarea
@@ -472,6 +476,9 @@ export function ConfigPage() {
               placeholder="Estamos fora do horário agora…"
             />
           </label>
+          <p className="muted" style={{ margin: '0.35rem 0 0', fontSize: '0.82rem' }}>
+            Deixe em branco para não enviar nada automaticamente.
+          </p>
         </section>
 
         {(msg || erro) && (

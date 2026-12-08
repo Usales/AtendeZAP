@@ -1459,6 +1459,26 @@ export async function registerPanelRoutes(app: FastifyInstance) {
   })
 
   // —— Conversas / atendimento humano ——
+  /** Recarregar: puxa histórico do WhatsApp Web + reabre conversas ocultas. */
+  app.post('/api/conversas/recarregar', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const empresaId = req.empresaId!
+    try {
+      const { pullWhatsAppHistory } = await import('../baileys/manager.js')
+      const r = await pullWhatsAppHistory(empresaId)
+      return {
+        ok: true,
+        restored: r.restored,
+        chats: r.chats,
+        messages: r.messages,
+        needsRescan: r.needsRescan,
+      }
+    } catch (e) {
+      return reply.code(502).send({
+        error: e instanceof Error ? e.message : 'Falha ao sincronizar WhatsApp',
+      })
+    }
+  })
+
   app.get('/api/conversas', { preHandler: [requireEmpresa] }, async (req) => {
     const q = req.query as {
       filtro?: string
@@ -1467,53 +1487,47 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       naoLidas?: string
       modo?: string
       tipo?: string
+      todas?: string
     }
-    const where: Record<string, unknown> = { empresaId: req.empresaId!, escondidaPainel: false }
+    const where: Record<string, unknown> = { empresaId: req.empresaId! }
+    if (q.todas !== '1') where.escondidaPainel = false
     if (q.filtro === 'humano') where.atendimentoHumano = true
     if (q.filtro === 'aguardando') where.pendentePainel = true
     if (q.filtro === 'janela24h' || q.filtro === 'fora') where.alertaJanela24h = true
     if (q.filtro === 'bot') where.atendimentoHumano = false
     if (q.naoLidas === '1') where.naoLidas = { gt: 0 }
     if (q.tag) where.tagsJson = { contains: `"${q.tag}"` }
+    if (q.tipo) where.cliente = { tipoContato: q.tipo }
 
+    const and: Record<string, unknown>[] = []
     // atendente só vê as próprias + fila sem dono
     if (req.user!.perfil === 'atendente') {
-      where.OR = [{ atendenteId: req.user!.id }, { atendenteId: null }, { pendentePainel: true }]
-    }
-
-    let list = await prisma.conversas.findMany({
-      where,
-      include: { cliente: true, atendente: { select: { id: true, nome: true } } },
-      orderBy: [
-        { naoLidas: 'desc' },
-        { pendentePainel: 'desc' },
-        { atendimentoHumano: 'desc' },
-        { ultimaPreviewAt: 'desc' },
-        { updatedAt: 'desc' },
-      ],
-      take: 120,
-    })
-
-    const search = (q.q || '').trim().toLowerCase()
-    if (search) {
-      list = list.filter((c) => {
-        const blob = [
-          c.cliente.nome,
-          c.telefone,
-          c.cliente.waLid,
-          c.cliente.empresaNome,
-          c.ultimaPreview,
-          c.tagsJson,
-        ]
-          .filter(Boolean)
-          .join(' ')
-          .toLowerCase()
-        return blob.includes(search)
+      and.push({
+        OR: [{ atendenteId: req.user!.id }, { atendenteId: null }, { pendentePainel: true }],
       })
     }
-    if (q.tipo) {
-      list = list.filter((c) => (c.cliente.tipoContato || 'humano') === q.tipo)
+    const search = (q.q || '').trim()
+    if (search) {
+      and.push({
+        OR: [
+          { telefone: { contains: search } },
+          { ultimaPreview: { contains: search } },
+          { tagsJson: { contains: search } },
+          { cliente: { nome: { contains: search } } },
+          { cliente: { waLid: { contains: search } } },
+          { cliente: { empresaNome: { contains: search } } },
+        ],
+      })
     }
+    if (and.length) where.AND = and
+
+    const list = await prisma.conversas.findMany({
+      where,
+      include: { cliente: true, atendente: { select: { id: true, nome: true } } },
+      orderBy: [{ ultimaPreviewAt: 'desc' }, { updatedAt: 'desc' }],
+      // ponytail: teto p/ o poll de 12s; acima disso, paginar por cursor
+      take: 5000,
+    })
 
     voidFetchMissingFotos(
       req.empresaId!,

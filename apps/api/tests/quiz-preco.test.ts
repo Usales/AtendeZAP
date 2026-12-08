@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { describe, it } from 'node:test'
-import { foldQuizRespostasToItens } from '../src/order-flow.js'
+import { foldQuizRespostasToItens, isMetaQuizAnswer } from '../src/order-flow.js'
 
 describe('foldQuizRespostasToItens', () => {
   it('soma dois sabores com opProximo=somar', () => {
@@ -50,5 +50,22 @@ describe('foldQuizRespostasToItens', () => {
     )
     assert.equal(itens.length, 1)
     assert.equal(itens[0]!.precoUnitCentavos, 8000)
+  })
+
+  it('ignora "1 sabor" mesmo com preço (não é produto)', () => {
+    assert.equal(isMetaQuizAnswer('1 sabor'), true)
+    assert.equal(isMetaQuizAnswer('2 sabores'), true)
+    const itens = foldQuizRespostasToItens(
+      [
+        {
+          pergunta: 'Quantos sabores?',
+          resposta: '1 sabor',
+          valorCentavos: 6999,
+          opProximo: null,
+        },
+      ],
+      '25CM',
+    )
+    assert.equal(itens.length, 0)
   })
 })
