@@ -87,6 +87,20 @@ export async function sendBlock(
   return result
 }
 
+/** Envia só se o bloco existir e estiver ativo. */
+export async function trySendBlock(
+  tenant: TenantSnap,
+  to: string,
+  fase: string,
+  chave: string,
+  vars: Record<string, string> = {},
+): Promise<boolean> {
+  const rows = await loadBlocks(tenant.empresaId)
+  if (!rows.some((r) => r.fase === fase && r.chave === chave)) return false
+  await sendBlock(tenant, to, fase, chave, vars)
+  return true
+}
+
 export async function getConfig(empresaId: string) {
   return prisma.configuracao.findUnique({ where: { empresaId } })
 }

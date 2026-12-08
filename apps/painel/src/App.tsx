@@ -13,6 +13,8 @@ import { ClientesPage } from './pages/Clientes'
 import { ConversasPage } from './pages/Conversas'
 import { DashboardPage } from './pages/Dashboard'
 import { CampanhasPage } from './pages/Campanhas'
+import { MensalidadePage } from './pages/Mensalidade'
+import { SuporteChatPage } from './pages/SuporteChat'
 import { AvatarImg, EditPerfilModal } from './EditPerfilModal'
 import { AceiteModal } from './AceiteModal'
 import {
@@ -56,6 +58,10 @@ const I = {
   users:
     'M16 11c1.66 0 2.99-1.34 2.99-3S17.66 5 16 5s-3 1.34-3 3 1.34 3 3 3zm-8 0c1.66 0 2.99-1.34 2.99-3S9.66 5 8 5 5 6.34 5 8s1.34 3 3 3zm0 2c-2.33 0-7 1.17-7 3.5V19h14v-2.5C15 14.17 10.33 13 8 13zm8 0c-.29 0-.62.02-.97.05 1.16.84 1.97 1.97 1.97 3.45V19h6v-2.5c0-2.33-4.67-3.5-7-3.5z',
   pin: 'M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z',
+  bill: 'M14 2H6c-1.1 0-2 .9-2 2v16c0 1.1.9 2 2 2h12c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z',
+  // headphones
+  support:
+    'M12 1a9 9 0 0 0-9 9v5a3 3 0 0 0 3 3h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H5v-1a7 7 0 0 1 14 0v1h-2a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1a3 3 0 0 0 3-3v-5a9 9 0 0 0-9-9z',
 }
 
 function Shell({ children }: { children: ReactNode }) {
@@ -78,6 +84,7 @@ function Shell({ children }: { children: ReactNode }) {
     catalogoTitulo: 'Catálogo',
   })
   const isAppChat = loc.pathname === '/' || loc.pathname.startsWith('/conversas')
+  const isSuporteChat = loc.pathname === '/suporte-chat'
   const isMontar = /^\/automacao\/[^/]+\/montar$/.test(loc.pathname)
   const railOpen = railPinned || railHover
   const empresaNome = empresas.find((e) => e.id === empresaId)?.nome
@@ -354,8 +361,17 @@ function Shell({ children }: { children: ReactNode }) {
             <Icon d={I.gear} />
             <span className="rail-label">Fluxos</span>
           </NavLink>
+          <NavLink to="/mensalidade" className={linkClass} title="Mensalidade">
+            <Icon d={I.bill} />
+            <span className="rail-label">Mensalidade</span>
+          </NavLink>
+          <NavLink to="/suporte-chat" className={linkClass} title="Suporte">
+            <Icon d={I.support} />
+            <span className="rail-label">Suporte</span>
+          </NavLink>
           {user?.perfil === 'super_admin' && (
             <>
+              <div className="rail-sep" />
               <NavLink to="/empresas" className={linkClass} title="Empresas">
                 <Icon d={I.building} />
                 <span className="rail-label">Empresas</span>
@@ -377,8 +393,8 @@ function Shell({ children }: { children: ReactNode }) {
           >
             <AvatarImg user={user} />
             <span className="rail-user-meta">
-              <span>{user?.nome}</span>
-              <small>{user?.perfil}</small>
+              <span title={user?.nome || user?.email || ''}>{user?.nome || user?.email}</span>
+              <small title={user?.email || ''}>{user?.perfil}</small>
             </span>
           </button>
           {acctOpen && <div className="acct-pop desktop-only">{contaPanel}</div>}
@@ -411,7 +427,11 @@ function Shell({ children }: { children: ReactNode }) {
       <main
         key={empresaId}
         className={
-          isAppChat ? 'main appchat-main' : isMontar ? 'main montar-main' : 'main page-main'
+          isAppChat || isSuporteChat
+            ? 'main appchat-main'
+            : isMontar
+              ? 'main montar-main'
+              : 'main page-main'
         }
       >
         {children}
@@ -445,6 +465,8 @@ export function App() {
       <Route path="/cardapio" element={<Private><CardapioPage /></Private>} />
       <Route path="/automacao" element={<Private><AutomacaoPage /></Private>} />
       <Route path="/automacao/:id/montar" element={<Private><MontarAutomacaoPage /></Private>} />
+      <Route path="/mensalidade" element={<Private><MensalidadePage /></Private>} />
+      <Route path="/suporte-chat" element={<Private><SuporteChatPage /></Private>} />
       <Route path="/empresas" element={<Private><EmpresasPage /></Private>} />
       <Route path="/clientes" element={<Private><ClientesPage /></Private>} />
       <Route path="*" element={<Navigate to="/" replace />} />

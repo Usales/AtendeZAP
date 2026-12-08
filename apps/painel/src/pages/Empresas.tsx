@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { api, getUser, setEmpresaId } from '../api'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
+import { UserAvatar } from '../EditPerfilModal'
 
 type Empresa = {
   id: string
@@ -12,6 +13,21 @@ type Empresa = {
   conversasAbertas?: number
   waStatus?: string
   waPhone?: string | null
+  fotoUrl?: string | null
+  usuario?: {
+    id: string
+    nome: string
+    hasFoto?: boolean
+    fotoUrl?: string | null
+  } | null
+}
+
+function iniciais(nome: string) {
+  return nome
+    .split(/\s+/)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || '')
+    .join('')
 }
 
 function slugify(s: string) {
@@ -211,7 +227,21 @@ export function EmpresasPage() {
       ) : (
         <div className="empresa-list">
           {filtradas.map((e) => (
-            <article key={e.id} className={`empresa-row ${e.ativa ? '' : 'off'}`}>
+            <article key={e.id} className={`empresa-row empresa-row-ava ${e.ativa ? '' : 'off'}`}>
+              <div className="cliente-avatar" aria-hidden>
+                {e.usuario?.hasFoto ? (
+                  <UserAvatar
+                    userId={e.usuario.id}
+                    nome={e.usuario.nome || e.nome}
+                    fotoUrl={e.usuario.fotoUrl}
+                    hasFoto
+                  />
+                ) : e.fotoUrl ? (
+                  <img src={e.fotoUrl} alt="" />
+                ) : (
+                  <span>{iniciais(e.usuario?.nome || e.nome) || 'EM'}</span>
+                )}
+              </div>
               <div className="empresa-main">
                 <div className="item-title-row">
                   <strong>{e.nome}</strong>

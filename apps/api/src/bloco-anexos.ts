@@ -1,4 +1,13 @@
-import { mkdirSync, writeFileSync, unlinkSync, existsSync, readFileSync, rmSync } from 'node:fs'
+import {
+  mkdirSync,
+  writeFileSync,
+  unlinkSync,
+  existsSync,
+  readFileSync,
+  rmSync,
+  readdirSync,
+  copyFileSync,
+} from 'node:fs'
 import { resolve, dirname, basename } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { randomBytes } from 'node:crypto'
@@ -92,6 +101,24 @@ export function deleteAnexoFile(empresaId: string, blocoId: string, file: string
 export function clearBlocoAnexosDir(empresaId: string, blocoId: string) {
   const dir = resolve(uploadsRoot, empresaId, blocoId)
   if (existsSync(dir)) rmSync(dir, { recursive: true, force: true })
+}
+
+/** Copia anexos entre blocos/automações (mesmo ou outro empresaId). */
+export function copyAnexosDir(
+  fromEmpresaId: string,
+  fromId: string,
+  toId: string,
+  toEmpresaId = fromEmpresaId,
+) {
+  if (fromEmpresaId === toEmpresaId && fromId === toId) return
+  const from = resolve(uploadsRoot, fromEmpresaId, fromId)
+  if (!existsSync(from)) return
+  const to = anexoDir(toEmpresaId, toId)
+  for (const name of readdirSync(from)) {
+    const src = resolve(from, name)
+    const dest = resolve(to, basename(name))
+    if (existsSync(src)) copyFileSync(src, dest)
+  }
 }
 
 export function readAnexoFile(empresaId: string, blocoId: string, file: string) {

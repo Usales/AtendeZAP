@@ -9,8 +9,10 @@ import {
   totalPedido,
   type CartItem,
   type OrderCtx,
+  type PrecoOpProximo,
   type SmartQuizOpcao,
   type SmartQuizPergunta,
+  type SmartQuizResposta,
 } from './order-context.js'
 import { matchCatalogFromText, parseTamanhoFromText, tamanhoLabels } from './catalog-match.js'
 import { matchEnqueteOption } from './automacao-fluxo.js'
@@ -32,6 +34,8 @@ export function setQuizBranchHandler(fn: QuizBranchFn | null) {
   quizBranchHandler = fn
 }
 
+const OPS_PROXIMO = new Set(['somar', 'subtrair', 'multiplicar', 'dividir'])
+
 function normalizeQuizOpcoes(raw: unknown): SmartQuizOpcao[] {
   if (!Array.isArray(raw)) return []
   return raw
@@ -39,20 +43,88 @@ function normalizeQuizOpcoes(raw: unknown): SmartQuizOpcao[] {
       if (typeof item === 'string') {
         const texto = item.trim()
         if (!texto) return null
-        return { id: `o${i}`, texto, nextStepId: null as string | null }
+        return {
+          id: `o${i}`,
+          texto,
+          nextStepId: null as string | null,
+          valorCentavos: null,
+          opProximo: null,
+        }
       }
       if (!item || typeof item !== 'object') return null
       const o = item as Record<string, unknown>
       const texto = String(o.texto ?? '').trim()
       if (!texto) return null
+      const valorRaw = o.valorCentavos
+      const valorN = valorRaw == null || valorRaw === '' ? NaN : Number(valorRaw)
+      const op = String(o.opProximo || '').trim()
       return {
         id: String(o.id || `o${i}`),
         texto,
         nextStepId: o.nextStepId ? String(o.nextStepId) : null,
+        valorCentavos: Number.isFinite(valorN) && valorN >= 0 ? Math.round(valorN) : null,
+        opProximo: OPS_PROXIMO.has(op) ? (op as PrecoOpProximo) : null,
       }
     })
     .filter((x): x is SmartQuizOpcao => Boolean(x))
     .slice(0, 24)
+}
+
+function applyPrecoOp(op: PrecoOpProximo, a: number, b: number): number {
+  if (op === 'somar') return a + b
+  if (op === 'subtrair') return Math.max(0, a - b)
+  // multiplicar/dividir: b em centavos vira fator em reais (200 → ×2,00)
+  if (op === 'multiplicar') return Math.max(0, Math.round((a * b) / 100))
+  if (b === 0) return a
+  return Math.max(0, Math.round((a * 100) / b))
+}
+
+/** Resolve preços do quiz (Valor + Op. próximo) em itens do carrinho. */
+export function foldQuizRespostasToItens(
+  respostas: SmartQuizResposta[],
+  tamanho: string,
+): CartItem[] {
+  type Priced = { nome: string; valor: number; op: PrecoOpProximo | null }
+  const priced: Priced[] = []
+  for (const r of respostas) {
+    const fromField = r.valorCentavos
+    const fromText = priceFromAnswer(r.resposta)
+    const valor = fromField != null ? fromField : fromText
+    const looksProduct =
+      valor != null || /pizza|sabor|mussarela|calabresa|marguerita|portuguesa/i.test(r.resposta)
+    if (!looksProduct) continue
+    const nome = r.resposta.replace(/\s*[—–-]\s*R\$.*$/i, '').trim() || r.resposta
+    priced.push({
+      nome: nome.slice(0, 120),
+      valor: valor ?? 0,
+      op: r.opProximo ?? null,
+    })
+  }
+  if (!priced.length) return []
+
+  const out: CartItem[] = []
+  let i = 0
+  while (i < priced.length) {
+    let total = priced[i]!.valor
+    const nomes = [priced[i]!.nome]
+    while (i < priced.length - 1 && priced[i]!.op) {
+      const op = priced[i]!.op!
+      const next = priced[i + 1]!
+      total = applyPrecoOp(op, total, next.valor)
+      nomes.push(next.nome)
+      i++
+    }
+    out.push({
+      itemId: 'quiz',
+      nome: nomes.join(' / ').slice(0, 120),
+      tamanho,
+      quantidade: 1,
+      precoUnitCentavos: total,
+      adicionais: [],
+    })
+    i++
+  }
+  return out
 }
 
 const PAGE = 8 // deixa 2 slots p/ "Ver mais" / navegação dentro do limite 10
@@ -247,18 +319,24 @@ async function askSmartQuiz(
   const opts = q.opcoes.length
     ? q.opcoes
     : [
-        { id: 'o0', texto: 'Opção 1', nextStepId: null },
-        { id: 'o1', texto: 'Opção 2', nextStepId: null },
+        { id: 'o0', texto: 'Opção 1', nextStepId: null, valorCentavos: null, opProximo: null },
+        { id: 'o1', texto: 'Opção 2', nextStepId: null, valorCentavos: null, opProximo: null },
       ]
   const head = q.texto || 'Escolha uma opção:'
-  const longTitle = opts.some((o) => o.texto.length > 24)
+  const labelOf = (o: (typeof opts)[number]) => {
+    if (o.valorCentavos == null) return o.texto
+    // evita "… — R$ 19,95 — R$ 19,95" se o texto já trouxer preço
+    if (/R\$\s*[\d.,]+/i.test(o.texto)) return o.texto
+    return `${o.texto} — ${formatBRL(o.valorCentavos)}`
+  }
+  const longTitle = opts.some((o) => labelOf(o).length > 24)
   // WhatsApp: botão ≤3, lista ≤10 e título ≤24 — acima disso, menu numerado.
   if (opts.length <= 3 && !longTitle) {
     await sendButtons(
       tenant,
       to,
       head,
-      opts.map((o, i) => ({ id: `smart_quiz_${idx}_${i}`, title: o.texto.slice(0, 20) })),
+      opts.map((o, i) => ({ id: `smart_quiz_${idx}_${i}`, title: labelOf(o).slice(0, 20) })),
     )
   } else if (opts.length <= 10 && !longTitle) {
     await sendList(
@@ -266,10 +344,10 @@ async function askSmartQuiz(
       to,
       head,
       'Ver opções',
-      opts.map((o, i) => ({ id: `smart_quiz_${idx}_${i}`, title: o.texto.slice(0, 24) })),
+      opts.map((o, i) => ({ id: `smart_quiz_${idx}_${i}`, title: labelOf(o).slice(0, 24) })),
     )
   } else {
-    const lines = opts.map((o, i) => `${i + 1}) ${o.texto}`).join('\n')
+    const lines = opts.map((o, i) => `${i + 1}) ${labelOf(o)}`).join('\n')
     await sendText(tenant, to, `${head}\n\n${lines}\n\n_Responda com o *número* ou o nome._`)
   }
 }
@@ -291,19 +369,30 @@ async function advanceSmartQuiz(
   }
   ctx.smartQuizRespostas = [
     ...(ctx.smartQuizRespostas || []),
-    { pergunta: q.texto, resposta: opt.texto },
+    {
+      pergunta: q.texto,
+      resposta: opt.texto,
+      valorCentavos: opt.valorCentavos ?? null,
+      opProximo: opt.opProximo ?? null,
+    },
   ]
-  if (opt.nextStepId && quizBranchHandler) {
-    await save(convId, 'pedido_smart_quiz', ctx)
-    await quizBranchHandler(convId, opt.nextStepId, ctx)
-    return
-  }
+  // Porto da opção só desvia DEPOIS da última pergunta — senão o 2º sabor nunca aparece.
+  if (opt.nextStepId) ctx.smartQuizPendingBranch = opt.nextStepId
+
   const next = qi + 1
   if (next < perguntas.length) {
     await askSmartQuiz(tenant, to, convId, ctx, next)
-  } else {
-    await askSmartTextoLivre(tenant, to, convId, ctx)
+    return
   }
+
+  const branchId = opt.nextStepId || ctx.smartQuizPendingBranch || null
+  ctx.smartQuizPendingBranch = null
+  if (branchId && quizBranchHandler) {
+    await save(convId, 'pedido_smart_quiz', ctx)
+    await quizBranchHandler(convId, branchId, ctx)
+    return
+  }
+  await askSmartTextoLivre(tenant, to, convId, ctx)
 }
 
 async function askSmartTextoLivre(
@@ -377,6 +466,7 @@ export async function beginSmartPedido(
   if (quiz.length) {
     base.smartQuiz = quiz
     base.smartQuizIdx = 0
+    base.smartQuizPendingBranch = null
     if (!carry?.fromSmartPedido) base.smartQuizRespostas = []
     await askSmartQuiz(tenant, to, convId, base, 0)
     return
@@ -583,34 +673,23 @@ function itensFromAutoCtx(ctx: OrderCtx): CartItem[] {
       },
     ]
   }
-  const out: CartItem[] = []
   const tam = tamanhoFromAnswers(ctx)
-  for (const r of ctx.smartQuizRespostas || []) {
-    const preco = priceFromAnswer(r.resposta)
-    const looksProduct =
-      preco != null || /pizza|sabor|mussarela|calabresa|marguerita|portuguesa/i.test(r.resposta)
-    if (!looksProduct) continue
-    const nome = r.resposta.replace(/\s*[—–-]\s*R\$.*$/i, '').trim() || r.resposta
-    out.push({
-      itemId: 'quiz',
-      nome: nome.slice(0, 120),
-      tamanho: tam,
-      quantidade: 1,
-      precoUnitCentavos: preco ?? 0,
-      adicionais: [],
-    })
+  const respostas = ctx.smartQuizRespostas || []
+  const folded = foldQuizRespostasToItens(respostas, tam)
+  if (folded.length) return folded
+  if (respostas.length) {
+    return [
+      {
+        itemId: 'quiz',
+        nome: respostas.map((r) => r.resposta).join(' · ').slice(0, 120),
+        tamanho: tam,
+        quantidade: 1,
+        precoUnitCentavos: 0,
+        adicionais: [],
+      },
+    ]
   }
-  if (!out.length && (ctx.smartQuizRespostas || []).length) {
-    out.push({
-      itemId: 'quiz',
-      nome: (ctx.smartQuizRespostas || []).map((r) => r.resposta).join(' · ').slice(0, 120),
-      tamanho: tam,
-      quantidade: 1,
-      precoUnitCentavos: 0,
-      adicionais: [],
-    })
-  }
-  return out
+  return []
 }
 
 function quizObs(ctx: OrderCtx): string | null {

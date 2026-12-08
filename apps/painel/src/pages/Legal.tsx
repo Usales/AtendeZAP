@@ -128,12 +128,15 @@ export function SuportePage() {
   return (
     <Shell title="Suporte">
       <p>
-        Canal e horário são configurados pelo operador (`SUPPORT_WHATSAPP`, `SUPPORT_HOURS` no servidor).
-        Abra o painel logado ou consulte o contrato comercial.
+        Depois de entrar no painel, use o item <strong>Suporte</strong> (ícone de fones) no menu para
+        conversar direto com o operador — dúvidas, orientação e envio de comprovantes.
       </p>
       <p>
         Documentos: <Link to="/termos">Termos</Link> · <Link to="/privacidade">Privacidade</Link> ·{' '}
         <Link to="/dpa">DPA</Link> · <Link to="/aviso-whatsapp">Aviso WhatsApp</Link>
+      </p>
+      <p>
+        <Link to="/login">← Ir para o login</Link>
       </p>
     </Shell>
   )

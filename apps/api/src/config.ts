@@ -58,7 +58,11 @@ export const env = {
   supportHours: process.env.SUPPORT_HOURS || 'Seg–Sex 9h–18h (horário de Brasília)',
   supportTelegram: (process.env.SUPPORT_TELEGRAM || '').trim(),
   companyName: process.env.COMPANY_LEGAL_NAME || 'AtendeZap',
-  priceLabel: process.env.PRICE_LABEL || 'Sob consulta (Pix mensal)',
+  priceLabel: process.env.PRICE_LABEL || 'R$ 29,90/mês via Pix',
+  pixCopiaCola:
+    process.env.PIX_COPIA_COLA ||
+    '00020126330014br.gov.bcb.pix011106594233165520400005303986540529.905802BR5923Gabriel Henriques Sales6009Sao Paulo62230519daqr21222467529778663046BC2',
+  pixBeneficiario: process.env.PIX_BENEFICIARIO || 'Gabriel Henriques Sales',
   maxAtendentes: Number(process.env.MAX_ATENDENTES_PADRAO || 5),
   maxNumeros: Number(process.env.MAX_NUMEROS_WA_PADRAO || 1),
   rateLimitPerMin: Number(process.env.API_RATE_LIMIT_PER_MIN || 180),

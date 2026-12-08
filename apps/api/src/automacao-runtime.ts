@@ -1,10 +1,12 @@
 import { prisma } from './db.js'
 import {
   entryStepId,
+  matchComandoDiretoPrefix,
   matchEnqueteOption,
   matchIntentRamos,
   nextLinearStep,
   parseFluxoDoc,
+  parseReadyPedidoText,
   readAutoCtx,
   writeAutoCtx,
   type AutoCtx,
@@ -187,6 +189,12 @@ export async function resumeAutomacaoFromStep(
       continue
     }
 
+    // Comando Direto é listener global — se cair no caminho linear, só avança.
+    if (step.tipo === 'comando_direto') {
+      step = nextLinearStep(steps, step.id)
+      continue
+    }
+
     if (step.tipo === 'digitando' || step.tipo === 'espera') {
       await humanPause(tenant, to, step)
       step = nextLinearStep(steps, step.id)
@@ -282,6 +290,63 @@ export async function startAutomacao(
   if (!startId) return false
   await resumeAutomacaoFromStep(hooks, tenant, to, convId, contextoJson, row.id, startId)
   return true
+}
+
+/** Semear contexto do pedido a partir do texto pronto (antes de Finalizar pedido). */
+function seedReadyPedidoCtx(contextoJson: string, userText: string): string {
+  const parsed = parseReadyPedidoText(userText)
+  let base: Record<string, unknown> = {}
+  try {
+    base = JSON.parse(contextoJson || '{}') as Record<string, unknown>
+  } catch {
+    base = {}
+  }
+  base.itens = parsed.itens
+  base.fromSmartPedido = true
+  base.observacoes = parsed.observacoes
+  if (!base.tipo) base.tipo = 'retirada'
+  return JSON.stringify(base)
+}
+
+/**
+ * Pedido pronto via prefixo (nó Comando Direto).
+ * Ex.: "Olá, Don Salerno! Segue meu pedido:…" → nextStepId (Finalizar pedido).
+ */
+export async function tryMatchComandoDireto(
+  hooks: RuntimeHooks,
+  tenant: TenantSnap,
+  to: string,
+  convId: string,
+  contextoJson: string,
+  userText: string,
+) {
+  const list = await prisma.automacao.findMany({
+    where: { empresaId: tenant.empresaId, ativo: true },
+    orderBy: [{ ordem: 'asc' }, { createdAt: 'asc' }],
+  })
+  for (const a of list) {
+    const { steps } = parseFluxoDoc(a.fluxoJson)
+    for (const s of steps) {
+      if (s.tipo !== 'comando_direto') continue
+      if (!matchComandoDiretoPrefix(userText, s.texto)) continue
+      const dest = s.nextStepId || s.nextStepIds?.[0] || null
+      if (!dest) continue
+      // Finalizar lê o contexto no banco — precisa gravar o seed antes.
+      const seeded = writeAutoCtx(seedReadyPedidoCtx(contextoJson, userText), {
+        automacaoId: a.id,
+        waitingStepId: null,
+        falhas: 0,
+        lastUserText: userText.slice(0, 500),
+      })
+      await prisma.conversas.update({
+        where: { id: convId },
+        data: { contextoJson: seeded, estado: 'auto', falhasSeguidas: 0 },
+      })
+      await resumeAutomacaoFromStep(hooks, tenant, to, convId, seeded, a.id, dest)
+      return true
+    }
+  }
+  return false
 }
 
 /** Procura intenção em todas as automações ativas (texto livre). */
@@ -394,6 +459,10 @@ export async function handleAutomacaoIncoming(
   }
 
   if (waiting.tipo === 'intencao') {
+    // Pedido pronto tem prioridade sobre ramos de intenção.
+    if (await tryMatchComandoDireto(hooks, tenant, to, convId, contextoJson, userText)) {
+      return true
+    }
     const hit = matchIntentRamos(userText, waiting.ramos)
     if (hit?.ramo.nextStepId) {
       await resumeAutomacaoFromStep(

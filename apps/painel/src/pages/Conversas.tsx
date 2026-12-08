@@ -234,7 +234,15 @@ function ChatAvatar({
 
 function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; nome: string | null }) {
   const { src, failed, setFailed } = useAuthBlobUrl(url)
-  const isImg = (mime || '').startsWith('image/')
+  const mimeL = (mime || '').toLowerCase()
+  const nomeL = (nome || '').toLowerCase()
+  const isImg =
+    mimeL.startsWith('image/') ||
+    nomeL.endsWith('.webp') ||
+    nomeL.endsWith('.png') ||
+    nomeL.endsWith('.jpg') ||
+    nomeL.endsWith('.jpeg') ||
+    nomeL.startsWith('sticker.')
   if (failed || !src) {
     return <div className="bubble-media-fallback">{nome || 'Mídia'}</div>
   }
@@ -1301,15 +1309,22 @@ export function ConversasPage() {
                       {m.mediaUrl && (
                         <BubbleMedia url={m.mediaUrl} mime={m.mediaMime || null} nome={m.mediaNome || m.texto} />
                       )}
+                      {!m.mediaUrl && m.tipo === 'sticker' && (
+                        <div className="bubble-media-fallback">Figurinha</div>
+                      )}
+                      {!m.mediaUrl && m.tipo === 'image' && (
+                        <div className="bubble-media-fallback">Imagem</div>
+                      )}
                       {(() => {
                         const caption = (m.texto || '').trim()
                         const nome = (m.mediaNome || '').trim()
+                        const isFileOnly =
+                          m.tipo === 'sticker' ||
+                          m.tipo === 'image' ||
+                          /^(imagem\.jpe?g|sticker\.(webp|png)|video\.mp4|audio\.ogg)$/i.test(caption)
                         const hideNameOnly =
-                          Boolean(m.mediaUrl) &&
-                          caption &&
-                          nome &&
-                          caption === nome &&
-                          (m.tipo === 'image' || m.tipo === 'video' || m.tipo === 'document')
+                          isFileOnly ||
+                          (Boolean(m.mediaUrl) && caption && nome && caption === nome)
                         if (hideNameOnly) return null
                         if (!caption && m.mediaUrl) return null
                         return <div>{caption || `[${m.tipo}]`}</div>

@@ -11,6 +11,7 @@ type StepTipo =
   | 'encerrar'
   | 'intencao'
   | 'acao'
+  | 'comando_direto'
 
 type AcaoBuiltIn =
   | 'cardapio'
@@ -36,11 +37,23 @@ type IntentRamo = {
   nextStepId: string | null
 }
 
+type PrecoOpProximo = 'somar' | 'subtrair' | 'multiplicar' | 'dividir'
+
 type PedidoOpcao = {
   id: string
   texto: string
   nextStepId: string | null
+  valorCentavos: number | null
+  opProximo: PrecoOpProximo | null
 }
+
+const OPS_PROXIMO: { id: PrecoOpProximo | ''; label: string }[] = [
+  { id: '', label: 'Nenhuma' },
+  { id: 'somar', label: 'Somar' },
+  { id: 'subtrair', label: 'Subtrair' },
+  { id: 'multiplicar', label: 'Multiplicar' },
+  { id: 'dividir', label: 'Dividir' },
+]
 
 type PedidoPergunta = {
   id: string
@@ -60,6 +73,8 @@ type Step = {
   digitando: boolean
   ramos: IntentRamo[]
   nextStepId: string | null
+  /** Saídas múltiplas (WhatsApp → Mensagem + Comando Direto). */
+  nextStepIds: string[]
   fallbackNextId: string | null
   acao: AcaoBuiltIn | null
   anexos: FluxoAnexo[]
@@ -67,6 +82,14 @@ type Step = {
   x: number
   y: number
   outPort: OutPort
+}
+
+function syncNextIds(ids: string[], steps: Step[]): { nextStepIds: string[]; nextStepId: string | null } {
+  const uniq = [...new Set(ids.filter(Boolean))]
+  const byId = new Map(steps.map((s) => [s.id, s]))
+  const primary =
+    uniq.find((id) => byId.get(id)?.tipo !== 'comando_direto') ?? uniq[0] ?? null
+  return { nextStepIds: uniq, nextStepId: primary }
 }
 
 const NODE_W = 260
@@ -102,6 +125,8 @@ const EXEMPLOS_CARDAPIO = [
 
 const TRASH_PATH =
   'M9 3h6l1 2h4v2H4V5h4l1-2Zm1 6h2v8h-2V9Zm4 0h2v8h-2V9ZM7 9h2v8H7V9Zm-1 12h12a1 1 0 0 0 1-1V8H5v12a1 1 0 0 0 1 1Z'
+const COPY_PATH =
+  'M9 3h7a2 2 0 0 1 2 2v9h-2V5H9V3Zm-4 4h7a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2Zm0 2v10h7V9H5Z'
 
 type Automacao = {
   id: string
@@ -114,7 +139,7 @@ const TOOLS: { tipo: StepTipo; label: string; hint: string; color: string; icon:
   {
     tipo: 'whatsapp',
     label: 'WhatsApp',
-    hint: 'Entrada da automação',
+    hint: 'Entrada — pode ligar a vários nós',
     color: '#25D366',
     icon: WA_ICON,
   },
@@ -167,6 +192,13 @@ const TOOLS: { tipo: StepTipo; label: string; hint: string; color: string; icon:
     color: '#b91c1c',
     icon: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17Zm0 2a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13Zm-2.1 3.4h4.2c.66 0 1.2.54 1.2 1.2v4.2c0 .66-.54 1.2-1.2 1.2h-4.2a1.2 1.2 0 0 1-1.2-1.2v-4.2c0-.66.54-1.2 1.2-1.2Z',
   },
+  {
+    tipo: 'comando_direto',
+    label: 'Comando Direto',
+    hint: 'Frase pronta → desvia o fluxo',
+    color: '#0369a1',
+    icon: 'M4.5 6.5A2.5 2.5 0 0 1 7 4h10a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 17 20H7a2.5 2.5 0 0 1-2.5-2.5v-11Zm3.2 2.1v1.6h8.6V8.6H7.7Zm0 3.4v1.6h5.8v-1.6H7.7Zm0 3.4v1.6h8.6v-1.6H7.7Z',
+  },
 ]
 
 function PaletteIcon({ d }: { d: string }) {
@@ -199,7 +231,58 @@ const FINALIZAR_MSG_EXEMPLO =
   'Pedido *#{numero}* recebido! Total #{total}.\nDigite *menu* se precisar de algo.'
 
 function emptyOpcao(texto = ''): PedidoOpcao {
-  return { id: uid(), texto, nextStepId: null }
+  return { id: uid(), texto, nextStepId: null, valorCentavos: null, opProximo: null }
+}
+
+function reaisFromCentavos(c: number | null | undefined): string {
+  if (c == null) return ''
+  return (c / 100).toFixed(2).replace('.', ',')
+}
+
+function centavosFromReaisInput(raw: string): number | null {
+  const t = raw.trim().replace(/\s/g, '')
+  if (!t) return null
+  const normalized = t.includes(',') ? t.replace(/\./g, '').replace(',', '.') : t.replace(',', '.')
+  const n = Number(normalized)
+  if (!Number.isFinite(n) || n < 0) return null
+  return Math.round(n * 100)
+}
+
+/** Digitação livre; só grava centavos no blur (evita toFixed a cada tecla). */
+function ValorInput({
+  valorCentavos,
+  onCommit,
+}: {
+  valorCentavos: number | null
+  onCommit: (centavos: number | null) => void
+}) {
+  const [text, setText] = useState(() => reaisFromCentavos(valorCentavos))
+  const [focused, setFocused] = useState(false)
+
+  useEffect(() => {
+    if (!focused) setText(reaisFromCentavos(valorCentavos))
+  }, [valorCentavos, focused])
+
+  return (
+    <input
+      type="text"
+      inputMode="decimal"
+      placeholder="0,00"
+      value={text}
+      onFocus={() => setFocused(true)}
+      onChange={(e) => {
+        // só dígitos, vírgula ou ponto
+        const next = e.target.value.replace(/[^\d.,]/g, '')
+        setText(next)
+      }}
+      onBlur={() => {
+        setFocused(false)
+        const c = centavosFromReaisInput(text)
+        onCommit(c)
+        setText(reaisFromCentavos(c))
+      }}
+    />
+  )
 }
 
 const PEDIDO_PERGUNTA_DEFAULT = (): PedidoPergunta => ({
@@ -212,15 +295,20 @@ function parseOpcao(raw: unknown): PedidoOpcao | null {
   if (typeof raw === 'string') {
     const texto = raw.trim()
     if (!texto) return null
-    return { id: uid(), texto, nextStepId: null }
+    return { id: uid(), texto, nextStepId: null, valorCentavos: null, opProximo: null }
   }
   if (!raw || typeof raw !== 'object') return null
   const o = raw as Record<string, unknown>
   const texto = String(o.texto ?? '')
+  const valorN = o.valorCentavos == null || o.valorCentavos === '' ? NaN : Number(o.valorCentavos)
+  const op = String(o.opProximo || '').trim()
+  const opOk = OPS_PROXIMO.some((x) => x.id && x.id === op)
   return {
     id: String(o.id || uid()),
     texto,
     nextStepId: o.nextStepId ? String(o.nextStepId) : null,
+    valorCentavos: Number.isFinite(valorN) && valorN >= 0 ? Math.round(valorN) : null,
+    opProximo: opOk ? (op as PrecoOpProximo) : null,
   }
 }
 
@@ -301,7 +389,18 @@ function parseFluxo(raw: string): Step[] {
                 nextStepId: r?.nextStepId ? String(r.nextStepId) : null,
               }))
             : [],
-          nextStepId: s.nextStepId ? String(s.nextStepId) : null,
+          ...(() => {
+            const rawIds = Array.isArray(s.nextStepIds)
+              ? s.nextStepIds.map(String).filter(Boolean)
+              : s.nextStepId
+                ? [String(s.nextStepId)]
+                : []
+            const uniq = [...new Set(rawIds)]
+            return {
+              nextStepIds: uniq,
+              nextStepId: uniq[0] ?? null,
+            }
+          })(),
           fallbackNextId: s.fallbackNextId ? String(s.fallbackNextId) : null,
           acao: (ACOES.some((a) => a.id === s.acao) ? s.acao : null) as AcaoBuiltIn | null,
           anexos: parseAnexos(s.anexos),
@@ -311,7 +410,11 @@ function parseFluxo(raw: string): Step[] {
           outPort: parseOutPort(s.outPort),
         }))
       : []
-    return ensureWhatsapp(steps)
+    const withWa = ensureWhatsapp(steps)
+    return withWa.map((s) => {
+      const cur = s.nextStepIds?.length ? s.nextStepIds : s.nextStepId ? [s.nextStepId] : []
+      return { ...s, ...syncNextIds(cur, withWa) }
+    })
   } catch {
     return []
   }
@@ -321,7 +424,10 @@ function parseFluxo(raw: string): Step[] {
 function ensureWhatsapp(steps: Step[]): Step[] {
   if (steps.some((s) => s.tipo === 'whatsapp')) return steps
   const wa = defaultStep('whatsapp', 40, 140)
-  if (steps[0]) wa.nextStepId = steps[0].id
+  if (steps[0]) {
+    wa.nextStepId = steps[0].id
+    wa.nextStepIds = [steps[0].id]
+  }
   return [wa, ...steps]
 }
 
@@ -335,6 +441,7 @@ function defaultStep(tipo: StepTipo, x: number, y: number): Step {
     digitando: false,
     ramos: [],
     nextStepId: null,
+    nextStepIds: [],
     fallbackNextId: null,
     acao: null,
     anexos: [],
@@ -362,6 +469,12 @@ function defaultStep(tipo: StepTipo, x: number, y: number): Step {
       return { ...base, delayMs: 2500 }
     case 'encerrar':
       return { ...base, texto: 'Atendimento encerrado. Obrigado!', delayMs: 400 }
+    case 'comando_direto':
+      return {
+        ...base,
+        delayMs: 0,
+        texto: 'Olá, Don Salerno! Segue meu pedido:',
+      }
     case 'intencao':
       return {
         ...base,
@@ -403,8 +516,19 @@ function buildEdges(steps: Step[]): Edge[] {
   const edges: Edge[] = []
   const ids = new Set(steps.map((s) => s.id))
   for (const s of steps) {
-    if (s.nextStepId && ids.has(s.nextStepId) && s.tipo !== 'intencao') {
-      edges.push({ key: `${s.id}>${s.nextStepId}`, fromId: s.id, toId: s.nextStepId, kind: 'next' })
+    if (s.tipo === 'intencao') {
+      // ramos abaixo
+    } else {
+      const outs =
+        s.nextStepIds?.length > 0
+          ? s.nextStepIds
+          : s.nextStepId
+            ? [s.nextStepId]
+            : []
+      for (const toId of outs) {
+        if (!ids.has(toId)) continue
+        edges.push({ key: `${s.id}>${toId}`, fromId: s.id, toId, kind: 'next' })
+      }
     }
     for (const r of s.ramos) {
       if (r.nextStepId && ids.has(r.nextStepId)) {
@@ -507,12 +631,13 @@ export function MontarAutomacaoPage() {
   const [portPos, setPortPos] = useState<Record<string, { x: number; y: number }>>({})
   const [exOpen, setExOpen] = useState<Record<string, boolean>>({})
   const [uploading, setUploading] = useState(false)
+  const [pendingDelete, setPendingDelete] = useState<string | null>(null)
   const [linking, setLinking] = useState<{
     fromId: string
     ramoId?: string
     perguntaId?: string
     opcaoId?: string
-    kind: 'next' | 'ramo' | 'quiz'
+    kind: 'next' | 'ramo' | 'quiz' | 'all'
   } | null>(null)
   const dragRef = useRef<{
     mode: 'node' | 'pan'
@@ -535,6 +660,7 @@ export function MontarAutomacaoPage() {
 
   function openNode(id: string) {
     setSel(id)
+    setPendingDelete((cur) => (cur && cur !== id ? null : cur))
     const step = stepsRef.current.find((s) => s.id === id)
     if (step?.tipo === 'whatsapp') return
     setExpanded((prev) => ({ ...prev, [id]: true }))
@@ -683,12 +809,15 @@ export function MontarAutomacaoPage() {
   }
 
   function removeStep(stepId: string) {
-    setSteps((prev) =>
-      prev
-        .filter((s) => s.id !== stepId)
-        .map((s) => ({
+    setSteps((prev) => {
+      const filtered = prev.filter((s) => s.id !== stepId)
+      return filtered.map((s) => {
+        const cur = (
+          s.nextStepIds?.length ? s.nextStepIds : s.nextStepId ? [s.nextStepId] : []
+        ).filter((id) => id !== stepId)
+        return {
           ...s,
-          nextStepId: s.nextStepId === stepId ? null : s.nextStepId,
+          ...syncNextIds(cur, filtered),
           fallbackNextId: s.fallbackNextId === stepId ? null : s.fallbackNextId,
           ramos: s.ramos.map((r) => ({
             ...r,
@@ -701,10 +830,36 @@ export function MontarAutomacaoPage() {
               nextStepId: o.nextStepId === stepId ? null : o.nextStepId,
             })),
           })),
-        })),
-    )
+        }
+      })
+    })
     if (sel === stepId) setSel(null)
     setLinking(null)
+    setPendingDelete(null)
+  }
+
+  /** Cópia fiel do nó (mesma config/ligações de saída); ids internos novos. */
+  function duplicateStep(stepId: string) {
+    const src = stepsRef.current.find((s) => s.id === stepId)
+    if (!src || src.tipo === 'whatsapp') return
+    const copy: Step = {
+      ...src,
+      id: uid(),
+      x: src.x + 36,
+      y: src.y + 36,
+      ramos: src.ramos.map((r) => ({ ...r, id: uid() })),
+      perguntas: src.perguntas.map((p) => ({
+        ...p,
+        id: uid(),
+        opcoes: p.opcoes.map((o) => ({ ...o, id: uid() })),
+      })),
+      anexos: src.anexos.map((a) => ({ ...a, id: uid() })),
+      outPort: { ...src.outPort },
+    }
+    setSteps((prev) => [...prev, copy])
+    setPendingDelete(null)
+    openNode(copy.id)
+    setMsg('Nó duplicado.')
   }
 
   function connectTo(toId: string) {
@@ -714,7 +869,44 @@ export function MontarAutomacaoPage() {
     setSteps((prev) =>
       prev.map((s) => {
         if (s.id !== linking.fromId) return s
-        if (linking.kind === 'next') return { ...s, nextStepId: toId }
+        if (linking.kind === 'all') {
+          // Saída principal + todas as opções/ramos → mesmo destino.
+          const cur = s.nextStepIds?.length
+            ? s.nextStepIds
+            : s.nextStepId
+              ? [s.nextStepId]
+              : []
+          const nextIds =
+            s.tipo === 'whatsapp'
+              ? cur.includes(toId)
+                ? cur
+                : [...cur, toId]
+              : [toId]
+          return {
+            ...s,
+            ...syncNextIds(nextIds, prev),
+            ramos: s.ramos.map((r) => ({ ...r, nextStepId: toId })),
+            perguntas: s.perguntas.map((p) => ({
+              ...p,
+              opcoes: p.opcoes.map((o) => ({ ...o, nextStepId: toId })),
+            })),
+          }
+        }
+        if (linking.kind === 'next') {
+          const cur = s.nextStepIds?.length
+            ? s.nextStepIds
+            : s.nextStepId
+              ? [s.nextStepId]
+              : []
+          // WhatsApp: várias saídas (regra + fluxo normal). Demais: substitui.
+          const nextIds =
+            s.tipo === 'whatsapp'
+              ? cur.includes(toId)
+                ? cur
+                : [...cur, toId]
+              : [toId]
+          return { ...s, ...syncNextIds(nextIds, prev) }
+        }
         if (linking.kind === 'quiz') {
           return {
             ...s,
@@ -737,13 +929,25 @@ export function MontarAutomacaoPage() {
       }),
     )
     setLinking(null)
+    setMsg(
+      linking.kind === 'all'
+        ? 'Todas as saídas deste nó foram ligadas ao destino.'
+        : '',
+    )
   }
 
   function removeEdge(edge: Edge) {
     setSteps((prev) =>
       prev.map((s) => {
         if (s.id !== edge.fromId) return s
-        if (edge.kind === 'next') return { ...s, nextStepId: null }
+        if (edge.kind === 'next') {
+          const cur = s.nextStepIds?.length
+            ? s.nextStepIds
+            : s.nextStepId
+              ? [s.nextStepId]
+              : []
+          return { ...s, ...syncNextIds(cur.filter((id) => id !== edge.toId), prev) }
+        }
         if (edge.kind === 'quiz') {
           return {
             ...s,
@@ -769,6 +973,7 @@ export function MontarAutomacaoPage() {
 
   function onBoardPointerDown(e: ReactPointerEvent) {
     if ((e.target as HTMLElement).closest('.n8n-node')) return
+    setPendingDelete(null)
     dragRef.current = {
       mode: 'pan',
       startX: e.clientX,
@@ -838,7 +1043,12 @@ export function MontarAutomacaoPage() {
   }
 
   function startNodeDrag(e: ReactPointerEvent, step: Step) {
-    if ((e.target as HTMLElement).closest('.n8n-port, .n8n-node-btn, .n8n-node-body, .n8n-edge-del')) return
+    if (
+      (e.target as HTMLElement).closest(
+        '.n8n-port, .n8n-node-btn, .n8n-node-body, .n8n-edge-del, .n8n-node-del-confirm',
+      )
+    )
+      return
     e.stopPropagation()
     openNode(step.id)
     dragRef.current = {
@@ -856,13 +1066,16 @@ export function MontarAutomacaoPage() {
 
   function beginLink(
     fromId: string,
-    kind: 'next' | 'ramo' | 'quiz',
+    kind: 'next' | 'ramo' | 'quiz' | 'all',
     ramoId?: string,
     perguntaId?: string,
     opcaoId?: string,
   ) {
     setLinking({ fromId, kind, ramoId, perguntaId, opcaoId })
     openNode(fromId)
+    if (kind === 'all') {
+      setMsg('Modo ligar tudo (amarelo): clique na entrada do nó destino.')
+    }
   }
 
   async function addArquivos(stepId: string, files: FileList | null) {
@@ -933,7 +1146,12 @@ export function MontarAutomacaoPage() {
                 ...p,
                 texto: p.texto.trim(),
                 opcoes: p.opcoes
-                  .map((o) => ({ ...o, texto: o.texto.trim() }))
+                  .map((o) => ({
+                    ...o,
+                    texto: o.texto.trim(),
+                    valorCentavos: o.valorCentavos,
+                    opProximo: o.opProximo,
+                  }))
                   .filter((o) => o.texto)
                   .slice(0, 24),
               }))
@@ -977,8 +1195,15 @@ export function MontarAutomacaoPage() {
         </div>
         <div className="montar-top-actions">
           {linking && (
-            <button type="button" className="btn secondary" onClick={() => setLinking(null)}>
-              Cancelar ligação
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => {
+                setLinking(null)
+                setMsg('')
+              }}
+            >
+              {linking.kind === 'all' ? 'Cancelar ligar tudo' : 'Cancelar ligação'}
             </button>
           )}
           {(msg || erro) && (
@@ -1028,7 +1253,7 @@ export function MontarAutomacaoPage() {
 
           <div
             ref={boardRef}
-            className={`n8n-board ${linking ? 'linking' : ''}`}
+            className={`n8n-board ${linking ? 'linking' : ''} ${linking?.kind === 'all' ? 'linking-all' : ''}`}
             onPointerDown={onBoardPointerDown}
             onPointerMove={onBoardPointerMove}
             onPointerUp={onBoardPointerUp}
@@ -1140,19 +1365,42 @@ export function MontarAutomacaoPage() {
 
                     {isWa ? (
                       <header className="n8n-node-head n8n-wa-head">
-                        <button
-                          type="button"
-                          className="n8n-node-btn n8n-node-trash"
-                          title="Excluir nó"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            removeStep(s.id)
-                          }}
-                        >
-                          <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden>
-                            <path fill="currentColor" d={TRASH_PATH} />
-                          </svg>
-                        </button>
+                        {pendingDelete === s.id ? (
+                          <div
+                            className="n8n-node-del-confirm n8n-wa-del-confirm"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              className="n8n-del-yes"
+                              onClick={() => removeStep(s.id)}
+                            >
+                              Excluir
+                            </button>
+                            <button
+                              type="button"
+                              className="n8n-del-no"
+                              onClick={() => setPendingDelete(null)}
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="n8n-node-btn n8n-node-trash"
+                            title="Excluir nó"
+                            onClick={(e) => {
+                              e.stopPropagation()
+                              setPendingDelete(s.id)
+                            }}
+                          >
+                            <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden>
+                              <path fill="currentColor" d={TRASH_PATH} />
+                            </svg>
+                          </button>
+                        )}
                         <span className="n8n-wa-ico" aria-label="WhatsApp">
                           <svg viewBox="0 0 24 24" width="36" height="36" aria-hidden>
                             <path fill="currentColor" d={WA_ICON} />
@@ -1160,60 +1408,112 @@ export function MontarAutomacaoPage() {
                         </span>
                       </header>
                     ) : (
-                      <header className="n8n-node-head">
+                      <header
+                        className={`n8n-node-head${pendingDelete === s.id ? ' is-del-confirm' : ''}`}
+                      >
                         <span className="n8n-node-accent" />
-                        <button
-                          type="button"
-                          className="n8n-node-btn n8n-node-trash"
-                          title="Excluir nó"
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            removeStep(s.id)
-                          }}
-                        >
-                          <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
-                            <path fill="currentColor" d={TRASH_PATH} />
-                          </svg>
-                        </button>
-                        <div className="n8n-node-title">
-                          <strong>{t.label}</strong>
-                          <small>
-                            {s.tipo === 'acao'
-                              ? s.acao === 'finalizar_pedido' && s.texto.trim()
-                                ? s.texto.trim().slice(0, 42)
-                                : ACOES.find((a) => a.id === s.acao)?.label
-                              : s.tipo === 'intencao'
-                                ? `${s.ramos.length} ramo(s)`
-                                : s.texto
-                                  ? s.texto.slice(0, 42)
-                                  : t.hint}
-                          </small>
-                        </div>
-                        <button
-                          type="button"
-                          className={`n8n-node-btn n8n-node-chevron ${open ? 'open' : ''}`}
-                          title={open ? 'Recolher' : 'Expandir'}
-                          onClick={(e) => {
-                            e.stopPropagation()
-                            setSel(s.id)
-                            toggleExpand(s.id)
-                          }}
-                        >
-                          <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
-                            <path fill="currentColor" d="M7.4 9.2 12 13.8l4.6-4.6 1.4 1.4L12 16.6 6 10.6z" />
-                          </svg>
-                        </button>
+                        {pendingDelete === s.id ? (
+                          <div
+                            className="n8n-node-del-confirm"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <span className="n8n-del-ask">Excluir este nó?</span>
+                            <button
+                              type="button"
+                              className="n8n-del-yes"
+                              onClick={() => removeStep(s.id)}
+                            >
+                              Excluir
+                            </button>
+                            <button
+                              type="button"
+                              className="n8n-del-no"
+                              onClick={() => setPendingDelete(null)}
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="n8n-node-btn n8n-node-trash"
+                              title="Excluir nó"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setPendingDelete(s.id)
+                              }}
+                            >
+                              <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
+                                <path fill="currentColor" d={TRASH_PATH} />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              className="n8n-node-btn n8n-node-copy"
+                              title="Duplicar nó"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                duplicateStep(s.id)
+                              }}
+                            >
+                              <svg viewBox="0 0 24 24" width="15" height="15" aria-hidden>
+                                <path fill="currentColor" d={COPY_PATH} />
+                              </svg>
+                            </button>
+                            <div className="n8n-node-title">
+                              <strong>{t.label}</strong>
+                              <small>
+                                {s.tipo === 'acao'
+                                  ? s.acao === 'finalizar_pedido' && s.texto.trim()
+                                    ? s.texto.trim().slice(0, 42)
+                                    : ACOES.find((a) => a.id === s.acao)?.label
+                                  : s.tipo === 'intencao'
+                                    ? `${s.ramos.length} ramo(s)`
+                                    : s.tipo === 'comando_direto'
+                                      ? s.texto.trim()
+                                        ? s.texto.trim().slice(0, 42)
+                                        : 'Defina o prefixo'
+                                      : s.texto
+                                        ? s.texto.slice(0, 42)
+                                        : t.hint}
+                              </small>
+                            </div>
+                            <button
+                              type="button"
+                              className={`n8n-node-btn n8n-node-chevron ${open ? 'open' : ''}`}
+                              title={open ? 'Recolher' : 'Expandir'}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setSel(s.id)
+                                toggleExpand(s.id)
+                              }}
+                            >
+                              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
+                                <path
+                                  fill="currentColor"
+                                  d="M7.4 9.2 12 13.8l4.6-4.6 1.4 1.4L12 16.6 6 10.6z"
+                                />
+                              </svg>
+                            </button>
+                          </>
+                        )}
                       </header>
                     )}
 
                     {s.tipo !== 'encerrar' && s.tipo !== 'intencao' && (
                       <button
                         type="button"
-                        className="n8n-port n8n-out-port"
+                        className={`n8n-port n8n-out-port${linking?.fromId === s.id && linking.kind === 'all' ? ' is-link-all' : ''}`}
                         data-port-id={`${s.id}:out`}
-                        title="Clique para ligar ao próximo nó"
+                        title="Clique: ligar · 3 cliques: ligar todas as saídas"
                         onClick={(e) => {
                           e.stopPropagation()
+                          if (e.detail >= 3) {
+                            beginLink(s.id, 'all')
+                            return
+                          }
                           beginLink(s.id, 'next')
                         }}
                       />
@@ -1229,6 +1529,23 @@ export function MontarAutomacaoPage() {
                               value={s.texto}
                               onChange={(e) => patchStep(s.id, { texto: e.target.value })}
                             />
+                          </label>
+                        )}
+
+                        {s.tipo === 'comando_direto' && (
+                          <label>
+                            Prefixo (uma frase por linha)
+                            <textarea
+                              rows={3}
+                              value={s.texto}
+                              placeholder="Olá, Don Salerno! Segue meu pedido:"
+                              onChange={(e) => patchStep(s.id, { texto: e.target.value })}
+                            />
+                            <small className="n8n-hint">
+                              Ligue o WhatsApp também neste nó (além da Mensagem). Se a 1ª mensagem
+                              começar com o prefixo, pula para a saída daqui (ex.: Finalizar pedido);
+                              senão segue a saudação normal.
+                            </small>
                           </label>
                         )}
 
@@ -1349,8 +1666,8 @@ export function MontarAutomacaoPage() {
                                     </button>
                                   </div>
                                   <small className="muted">
-                                    Cada opção tem um ponto à direita: ligue ao próximo nó. A resposta
-                                    fica salva no pedido.
+                                    Em cada sabor: <strong>Valor</strong> + operação com o próximo
+                                    (Somar nos 2 sabores). Nenhuma = item separado.
                                   </small>
                                   {s.perguntas.map((pg, pi) => (
                                     <div key={pg.id} className="n8n-pergunta">
@@ -1405,20 +1722,63 @@ export function MontarAutomacaoPage() {
                                         </div>
                                         {pg.opcoes.map((opt, oi) => (
                                           <div key={opt.id} className="n8n-opcao">
-                                            <label>
-                                              Opção {oi + 1}
-                                              <textarea
-                                                rows={2}
-                                                value={opt.texto}
-                                                onChange={(e) => {
-                                                  const opts = pg.opcoes.slice()
-                                                  opts[oi] = { ...opt, texto: e.target.value }
-                                                  const next = s.perguntas.slice()
-                                                  next[pi] = { ...pg, opcoes: opts }
-                                                  patchStep(s.id, { perguntas: next })
-                                                }}
-                                              />
-                                            </label>
+                                            <div className="n8n-opcao-fields">
+                                              <label>
+                                                Opção {oi + 1}
+                                                <textarea
+                                                  rows={4}
+                                                  value={opt.texto}
+                                                  placeholder="Nome do sabor / opção"
+                                                  onChange={(e) => {
+                                                    const opts = pg.opcoes.slice()
+                                                    opts[oi] = { ...opt, texto: e.target.value }
+                                                    const next = s.perguntas.slice()
+                                                    next[pi] = { ...pg, opcoes: opts }
+                                                    patchStep(s.id, { perguntas: next })
+                                                  }}
+                                                />
+                                              </label>
+                                              <div className="n8n-opcao-valor-row">
+                                                <label>
+                                                  Valor
+                                                  <ValorInput
+                                                    valorCentavos={opt.valorCentavos}
+                                                    onCommit={(centavos) => {
+                                                      const opts = pg.opcoes.slice()
+                                                      opts[oi] = { ...opt, valorCentavos: centavos }
+                                                      const next = s.perguntas.slice()
+                                                      next[pi] = { ...pg, opcoes: opts }
+                                                      patchStep(s.id, { perguntas: next })
+                                                    }}
+                                                  />
+                                                </label>
+                                                <label>
+                                                  Op. próximo
+                                                  <select
+                                                    value={opt.opProximo || ''}
+                                                    onChange={(e) => {
+                                                      const v = e.target.value
+                                                      const opts = pg.opcoes.slice()
+                                                      opts[oi] = {
+                                                        ...opt,
+                                                        opProximo: v
+                                                          ? (v as PrecoOpProximo)
+                                                          : null,
+                                                      }
+                                                      const next = s.perguntas.slice()
+                                                      next[pi] = { ...pg, opcoes: opts }
+                                                      patchStep(s.id, { perguntas: next })
+                                                    }}
+                                                  >
+                                                    {OPS_PROXIMO.map((op) => (
+                                                      <option key={op.id || 'none'} value={op.id}>
+                                                        {op.label}
+                                                      </option>
+                                                    ))}
+                                                  </select>
+                                                </label>
+                                              </div>
+                                            </div>
                                             <button
                                               type="button"
                                               className="n8n-node-btn n8n-node-trash"
@@ -1439,7 +1799,7 @@ export function MontarAutomacaoPage() {
                                             </button>
                                             <button
                                               type="button"
-                                              className="n8n-port n8n-quiz-port"
+                                              className={`n8n-port n8n-quiz-port${linking?.fromId === s.id && linking.kind === 'all' ? ' is-link-all' : ''}`}
                                               data-port-id={`${s.id}:quiz:${pg.id}:${opt.id}`}
                                               title="Ligar esta resposta ao próximo nó"
                                               onClick={(e) => {
@@ -1588,7 +1948,7 @@ export function MontarAutomacaoPage() {
                                 />
                                 <button
                                   type="button"
-                                  className="n8n-port n8n-ramo-port"
+                                  className={`n8n-port n8n-ramo-port${linking?.fromId === s.id && linking.kind === 'all' ? ' is-link-all' : ''}`}
                                   data-port-id={`${s.id}:ramo:${r.id}`}
                                   title="Ligar este ramo à resposta/ação"
                                   onClick={(e) => {
@@ -1689,7 +2049,11 @@ export function MontarAutomacaoPage() {
         <div className="n8n-status muted">
           Scroll: zoom · arraste o fundo para mover
           {selected ? ` · ${toolOf(selected.tipo).label}` : ''}
-          {linking ? ' · clique no nó de destino para ligar' : ''}
+          {linking
+            ? linking.kind === 'all'
+              ? ' · ligar tudo: clique na entrada do destino'
+              : ' · clique no nó de destino para ligar'
+            : ' · 3 cliques na saída = ligar todas as opções'}
           {` · ${Math.round(zoom * 100)}%`}
         </div>
       )}

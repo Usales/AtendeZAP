@@ -61,6 +61,22 @@ export function CampanhasPage() {
     }
   }
 
+  async function excluir(c: Campanha) {
+    if (!confirm(`Excluir a campanha “${c.titulo}”?`)) return
+    setBusy(true)
+    setErro('')
+    setMsg('')
+    try {
+      await api(`/api/campanhas/${c.id}`, { method: 'DELETE' })
+      setMsg('Campanha excluída.')
+      await load()
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div>
       <div className="topbar">
@@ -107,12 +123,20 @@ export function CampanhasPage() {
                 <td>
                   {c.enviados}/{c.falhas} falhas
                 </td>
-                <td>
+                <td style={{ whiteSpace: 'nowrap' }}>
                   {c.status === 'rascunho' && (
                     <button type="button" className="btn" disabled={busy} onClick={() => enviar(c.id)}>
                       Enviar
                     </button>
-                  )}
+                  )}{' '}
+                  <button
+                    type="button"
+                    className="btn-ghost danger-text"
+                    disabled={busy}
+                    onClick={() => excluir(c)}
+                  >
+                    Excluir
+                  </button>
                 </td>
               </tr>
             ))}

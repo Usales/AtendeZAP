@@ -1,6 +1,7 @@
 import { ChangeEvent, FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { api, getUser, setEmpresaId } from '../api'
 import { Navigate, useNavigate } from 'react-router-dom'
+import { UserAvatar } from '../EditPerfilModal'
 
 /** E.164 sem '+': DDI + número nacional (máx. 15 dígitos). */
 const PHONE_MAX_DIGITS = 15
@@ -239,7 +240,14 @@ function FotoPick({
   )
 }
 
-type Usuario = { id: string; nome: string; email: string; perfil: string }
+type Usuario = {
+  id: string
+  nome: string
+  email: string
+  perfil: string
+  hasFoto?: boolean
+  fotoUrl?: string | null
+}
 
 type Cliente = {
   id: string
@@ -631,7 +639,14 @@ export function ClientesPage() {
             return (
               <article key={c.id} className={`empresa-row cliente-row ${c.podeComunicar ? '' : 'off'}`}>
                 <div className="cliente-avatar" aria-hidden>
-                  {c.fotoUrl ? (
+                  {c.usuario?.hasFoto ? (
+                    <UserAvatar
+                      userId={c.usuario.id}
+                      nome={nomeUser}
+                      fotoUrl={c.usuario.fotoUrl}
+                      hasFoto
+                    />
+                  ) : c.fotoUrl ? (
                     <img src={c.fotoUrl} alt="" />
                   ) : (
                     <span>{iniciais(nomeUser || c.nome) || 'CL'}</span>

@@ -53,6 +53,18 @@ export function defaultBlocosDefs(saudacaoExtra = '') {
       }),
     },
     {
+      fase: 'inicio',
+      chave: 'resposta_midia',
+      tipo: 'text',
+      ordem: 1,
+      payloadJson: JSON.stringify({
+        type: 'text',
+        text: {
+          body: 'Por aqui só entendo texto e botões. Digite *menu* ou *atendente*.',
+        },
+      }),
+    },
+    {
       fase: 'opcoes',
       chave: 'menu_principal',
       tipo: 'list',
@@ -82,7 +94,7 @@ export function defaultBlocosDefs(saudacaoExtra = '') {
   ] as const
 }
 
-/** Upsert dos 4 blocos padrão. Não sobrescreve payload se alreadyExists e overwrite=false. */
+/** Upsert dos blocos padrão. Não sobrescreve payload se alreadyExists e overwrite=false. */
 export async function ensureDefaultBlocos(
   empresaId: string,
   opts?: { saudacaoExtra?: string; overwrite?: boolean },

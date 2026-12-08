@@ -44,6 +44,7 @@ model Empresa {
   pedidos      Pedido[]
   usuarios     UsuarioPainel[]
   adicionais   Adicional[]
+  suporteMsgs  SuporteMsg[]
 }
 
 model WhatsappConta {
@@ -82,6 +83,7 @@ model UsuarioPainel {
   conversas Conversas[] @relation("AtendenteConversas")
   notas     NotaInterna[]
   auditorias Auditoria[]
+  suporteMsgs SuporteMsg[]
 
   @@index([empresaId, onlineAt])
 }
@@ -377,4 +379,21 @@ model PedidoItem {
   pedido Pedido @relation(fields: [pedidoId], references: [id], onDelete: Cascade)
 
   @@index([pedidoId])
+}
+
+/** Chat de suporte da empresa com o operador (super_admin). */
+model SuporteMsg {
+  id        String   @id @default(cuid())
+  empresaId String
+  autorId   String
+  texto     String   @default("")
+  file      String?
+  mime      String?
+  nomeFile  String?
+  createdAt DateTime @default(now())
+
+  empresa Empresa       @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  autor   UsuarioPainel @relation(fields: [autorId], references: [id], onDelete: Cascade)
+
+  @@index([empresaId, createdAt])
 }

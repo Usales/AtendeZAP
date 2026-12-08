@@ -19,16 +19,30 @@ export type DraftItem = {
   page?: number
 }
 
+/** Operação do valor desta opção com o valor da resposta seguinte. */
+export type PrecoOpProximo = 'somar' | 'subtrair' | 'multiplicar' | 'dividir'
+
 export type SmartQuizOpcao = {
   id: string
   texto: string
   nextStepId: string | null
+  /** Preço em centavos (opcional). */
+  valorCentavos: number | null
+  /** Como combinar com o próximo valor escolhido; null = item separado. */
+  opProximo: PrecoOpProximo | null
 }
 
 export type SmartQuizPergunta = {
   id: string
   texto: string
   opcoes: SmartQuizOpcao[]
+}
+
+export type SmartQuizResposta = {
+  pergunta: string
+  resposta: string
+  valorCentavos?: number | null
+  opProximo?: PrecoOpProximo | null
 }
 
 export type OrderCtx = {
@@ -50,10 +64,12 @@ export type OrderCtx = {
   /** Quiz embutido no Iniciar pedido (perguntas + progresso). */
   smartQuiz?: SmartQuizPergunta[]
   smartQuizIdx?: number
-  smartQuizRespostas?: { pergunta: string; resposta: string }[]
+  smartQuizRespostas?: SmartQuizResposta[]
   smartPrompt?: string
   /** Automação dona do quiz (para ramificar opção → nó). */
   smartAutomacaoId?: string
+  /** Ramo de opção do quiz adiado até a última pergunta. */
+  smartQuizPendingBranch?: string | null
 }
 
 export function emptyOrderCtx(): OrderCtx {

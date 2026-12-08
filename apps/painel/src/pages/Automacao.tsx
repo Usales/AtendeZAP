@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { api, authFetchHeaders } from '../api'
+import { api, authFetchHeaders, getEmpresaId, getUser } from '../api'
 
 type BlocoAnexo = {
   id: string
@@ -29,7 +29,7 @@ type AutomacaoItem = {
 }
 
 const FASES = [
-  { id: 'inicio', label: 'Início', hint: 'Primeira mensagem que o cliente recebe' },
+  { id: 'inicio', label: 'Início', hint: 'Saudação e resposta quando o cliente manda mídia' },
   { id: 'intermediacao', label: 'Handoff', hint: 'Quando passa para um atendente humano' },
   { id: 'opcoes', label: 'Menus', hint: 'Opções e menus que o cliente escolhe' },
   { id: 'finalizacao', label: 'Pedido', hint: 'Confirmação e encerramento do pedido' },
@@ -37,6 +37,7 @@ const FASES = [
 
 const CHAVE_LABEL: Record<string, string> = {
   saudacao: 'Saudação',
+  resposta_midia: 'Resposta a mídia',
   aviso_humano: 'Aviso ao passar para humano',
   menu_principal: 'Menu principal',
   pedido_recebido: 'Pedido recebido',
@@ -162,6 +163,11 @@ export function AutomacaoPage() {
   const [newAutoTitulo, setNewAutoTitulo] = useState('')
   const [newAutoAtivo, setNewAutoAtivo] = useState(true)
   const [editAutoId, setEditAutoId] = useState<string | null>(null)
+  const [empresasFonte, setEmpresasFonte] = useState<{ id: string; nome: string }[]>([])
+  const [fonteEmpresaId, setFonteEmpresaId] = useState('')
+  const [fonteAutos, setFonteAutos] = useState<{ id: string; titulo: string; ativo: boolean }[]>([])
+  const [fonteAutoId, setFonteAutoId] = useState('')
+  const isSuper = getUser()?.perfil === 'super_admin'
 
   async function load() {
     const [b, a] = await Promise.all([
@@ -178,6 +184,46 @@ export function AutomacaoPage() {
       .catch((e) => setErro(e.message))
       .finally(() => setLoading(false))
   }, [])
+
+  useEffect(() => {
+    if (!isSuper || !showNewAuto) return
+    const atual = getEmpresaId() || ''
+    api<{ id: string; nome: string }[]>('/api/empresas')
+      .then((list) => {
+        const outras = list.filter((e) => e.id !== atual)
+        setEmpresasFonte(outras)
+        if (!outras.some((e) => e.id === fonteEmpresaId)) {
+          setFonteEmpresaId(outras[0]?.id || '')
+          setFonteAutoId('')
+        }
+      })
+      .catch(() => setEmpresasFonte([]))
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- só ao abrir form / perfil
+  }, [isSuper, showNewAuto])
+
+  useEffect(() => {
+    if (!isSuper || !fonteEmpresaId) {
+      setFonteAutos([])
+      setFonteAutoId('')
+      return
+    }
+    let cancelled = false
+    api<{ id: string; titulo: string; ativo: boolean }[]>(`/api/empresas/${fonteEmpresaId}/automacoes`)
+      .then((list) => {
+        if (cancelled) return
+        setFonteAutos(list)
+        setFonteAutoId((prev) => (list.some((a) => a.id === prev) ? prev : list[0]?.id || ''))
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setFonteAutos([])
+          setFonteAutoId('')
+        }
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [isSuper, fonteEmpresaId])
 
   async function save(bloco: Bloco, body: string) {
     setMsg('')
@@ -319,6 +365,59 @@ export function AutomacaoPage() {
       await load()
     } catch (e) {
       setErro(e instanceof Error ? e.message : 'Erro')
+    }
+  }
+
+  const podeClonar = (() => {
+    const p = getUser()?.perfil
+    return p === 'super_admin' || p === 'dono'
+  })()
+
+  async function clonarAutomacao(item: AutomacaoItem) {
+    if (!podeClonar) return
+    setBusy(true)
+    setErro('')
+    setMsg('')
+    try {
+      const created = await api<AutomacaoItem>(`/api/automacoes/${item.id}/clonar`, {
+        method: 'POST',
+        body: '{}',
+      })
+      setMsg(`Automação “${created.titulo}” clonada (pausada).`)
+      await load()
+      setEditAutoId(created.id)
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Erro')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  async function clonarDeCliente() {
+    if (!isSuper || !fonteEmpresaId || !fonteAutoId) return
+    setBusy(true)
+    setErro('')
+    setMsg('')
+    try {
+      const created = await api<AutomacaoItem>('/api/automacoes/clonar-de', {
+        method: 'POST',
+        body: JSON.stringify({
+          fonteEmpresaId,
+          fonteAutomacaoId: fonteAutoId,
+          titulo: newAutoTitulo.trim() || undefined,
+          ativo: newAutoAtivo,
+        }),
+      })
+      setShowNewAuto(false)
+      setNewAutoTitulo('')
+      setNewAutoAtivo(true)
+      setMsg(`Automação “${created.titulo}” clonada do cliente.`)
+      await load()
+      setEditAutoId(created.id)
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro')
+    } finally {
+      setBusy(false)
     }
   }
 
@@ -519,6 +618,58 @@ export function AutomacaoPage() {
               Cancelar
             </button>
           </div>
+
+          {isSuper && (
+            <div style={{ marginTop: '1rem', paddingTop: '0.85rem', borderTop: '1px solid var(--line)' }}>
+              <h4 style={{ margin: '0 0 0.55rem' }}>Clonar de um cliente</h4>
+              <p className="muted" style={{ marginTop: 0 }}>
+                Copia o fluxo (e anexos) de outra empresa para a empresa atual.
+              </p>
+              <div className="settings-grid2">
+                <label>
+                  Cliente fonte
+                  <select
+                    value={fonteEmpresaId}
+                    onChange={(e) => setFonteEmpresaId(e.target.value)}
+                    disabled={busy || empresasFonte.length === 0}
+                  >
+                    {empresasFonte.length === 0 && <option value="">Nenhum outro cliente</option>}
+                    {empresasFonte.map((e) => (
+                      <option key={e.id} value={e.id}>
+                        {e.nome}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label>
+                  Automação
+                  <select
+                    value={fonteAutoId}
+                    onChange={(e) => setFonteAutoId(e.target.value)}
+                    disabled={busy || fonteAutos.length === 0}
+                  >
+                    {fonteAutos.length === 0 && <option value="">Sem automações nesse cliente</option>}
+                    {fonteAutos.map((a) => (
+                      <option key={a.id} value={a.id}>
+                        {a.titulo}
+                        {!a.ativo ? ' (pausada)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <div className="row" style={{ marginTop: 8 }}>
+                <button
+                  type="button"
+                  className="btn secondary"
+                  disabled={busy || !fonteEmpresaId || !fonteAutoId}
+                  onClick={() => void clonarDeCliente()}
+                >
+                  Clonar para empresa atual
+                </button>
+              </div>
+            </div>
+          )}
         </form>
       )}
 
@@ -534,9 +685,12 @@ export function AutomacaoPage() {
               key={a.id}
               item={a}
               editing={editAutoId === a.id}
+              canClone={podeClonar}
+              cloneBusy={busy}
               onEdit={() => setEditAutoId((id) => (id === a.id ? null : a.id))}
               onToggleAtivo={() => void salvarAutomacao(a, { ativo: !a.ativo })}
               onSaveTitulo={(titulo) => void salvarAutomacao(a, { titulo })}
+              onClone={() => void clonarAutomacao(a)}
               onDelete={() => void deleteAutomacao(a)}
               onMontar={() => nav(`/automacao/${a.id}/montar`)}
             />
@@ -550,17 +704,23 @@ export function AutomacaoPage() {
 function AutomacaoCard({
   item,
   editing,
+  canClone,
+  cloneBusy,
   onEdit,
   onToggleAtivo,
   onSaveTitulo,
+  onClone,
   onDelete,
   onMontar,
 }: {
   item: AutomacaoItem
   editing: boolean
+  canClone?: boolean
+  cloneBusy?: boolean
   onEdit: () => void
   onToggleAtivo: () => void
   onSaveTitulo: (titulo: string) => void
+  onClone?: () => void
   onDelete: () => void
   onMontar: () => void
 }) {
@@ -626,6 +786,11 @@ function AutomacaoCard({
             <button type="button" className="btn secondary" onClick={onMontar}>
               Montar Automação
             </button>
+            {canClone && onClone && (
+              <button type="button" className="btn secondary" disabled={cloneBusy} onClick={onClone}>
+                Clonar
+              </button>
+            )}
             <button type="button" className="btn-ghost danger-text" onClick={onDelete}>
               Excluir
             </button>

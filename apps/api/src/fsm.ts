@@ -1,5 +1,5 @@
 import { prisma } from './db.js'
-import { getConfig, sendBlock } from './blocks.js'
+import { getConfig, sendBlock, trySendBlock } from './blocks.js'
 import type { Incoming } from './incoming.js'
 import { emptyOrderCtx } from './order-context.js'
 import {
@@ -17,6 +17,7 @@ import {
   handleAutomacaoIncoming,
   pickPrimaryAutomacao,
   startAutomacao,
+  tryMatchComandoDireto,
   tryMatchGlobalIntent,
 } from './automacao-runtime.js'
 
@@ -322,9 +323,24 @@ export async function handleIncoming(
   }
 
   if (incoming.kind === 'media') {
-    await sendText(tenant, to, 'Por aqui só entendo texto e botões. Digite *menu* ou *atendente*.')
-    await startBotOrMenu(tenant, to, conv.id, conv.contextoJson)
+    // Bloco Fluxos → Início → "Resposta a mídia" (pausar = não responde)
+    const sent = await trySendBlock(tenant, to, 'inicio', 'resposta_midia')
+    if (sent) await startBotOrMenu(tenant, to, conv.id, conv.contextoJson)
     return
+  }
+
+  // Pedido pronto (Comando Direto) — antes do fluxo normal / saudação.
+  if (incoming.kind === 'text' && !conv.estado.startsWith('pedido_')) {
+    const freshCmd = await prisma.conversas.findUniqueOrThrow({ where: { id: conv.id } })
+    const cmdHit = await tryMatchComandoDireto(
+      hooks,
+      tenant,
+      to,
+      conv.id,
+      freshCmd.contextoJson,
+      incoming.text,
+    )
+    if (cmdHit) return
   }
 
   // Fluxo de pedido

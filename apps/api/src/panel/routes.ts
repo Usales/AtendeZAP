@@ -12,6 +12,7 @@ import { isLikelyLid, mergePeerIdentity, messageTelefoneFilter } from '../peer-i
 import { parseTags } from '../conversa-preview.js'
 import { audit, publishEmpresa, subscribeSse } from '../events.js'
 import { addDays, normalizeBase, resolveBilling, type SituacaoBase } from '../billing.js'
+import { env } from '../config.js'
 import { clienteFotoUrl, hasClienteFoto, readClienteFoto } from '../cliente-foto.js'
 import { readUsuarioFoto, usuarioFotoUrl } from '../usuario-foto.js'
 
@@ -167,11 +168,18 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     const list = await prisma.empresa.findMany({ orderBy: { nome: 'asc' } })
     const enriched = await Promise.all(
       list.map(async (e) => {
-        const [usuarios, conversas, wa] = await Promise.all([
+        const [usuarios, conversas, wa, users] = await Promise.all([
           prisma.usuarioPainel.count({ where: { empresaId: e.id } }),
           prisma.conversas.count({ where: { empresaId: e.id, escondidaPainel: false } }),
           prisma.whatsappConta.findUnique({ where: { empresaId: e.id } }),
+          prisma.usuarioPainel.findMany({
+            where: { empresaId: e.id, perfil: { in: ['dono', 'atendente'] } },
+            orderBy: { createdAt: 'asc' },
+            take: 5,
+            select: { id: true, nome: true, perfil: true, fotoFile: true },
+          }),
         ])
+        const dono = users.find((u) => u.perfil === 'dono') ?? users[0] ?? null
         const { getLinkStatus } = await import('../baileys/manager.js')
         const link = getLinkStatus(e.id)
         return {
@@ -180,6 +188,14 @@ export async function registerPanelRoutes(app: FastifyInstance) {
           conversasAbertas: conversas,
           waStatus: link.status,
           waPhone: link.phoneE164 || wa?.wabaId || null,
+          usuario: dono
+            ? {
+                id: dono.id,
+                nome: dono.nome,
+                hasFoto: Boolean(dono.fotoFile),
+                fotoUrl: dono.fotoFile ? usuarioFotoUrl(dono.id) : null,
+              }
+            : null,
         }
       }),
     )
@@ -214,7 +230,7 @@ export async function registerPanelRoutes(app: FastifyInstance) {
           where: { perfil: { in: ['dono', 'atendente'] } },
           orderBy: { createdAt: 'asc' },
           take: 5,
-          select: { id: true, nome: true, email: true, perfil: true },
+          select: { id: true, nome: true, email: true, perfil: true, fotoFile: true },
         },
       },
     })
@@ -241,7 +257,16 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         trialFim: billing.trialFim,
         disponivelDe: e.disponivelDe,
         disponivelAte: e.disponivelAte,
-        usuario: dono,
+        usuario: dono
+          ? {
+              id: dono.id,
+              nome: dono.nome,
+              email: dono.email,
+              perfil: dono.perfil,
+              hasFoto: Boolean(dono.fotoFile),
+              fotoUrl: dono.fotoFile ? usuarioFotoUrl(dono.id) : null,
+            }
+          : null,
       }
     })
   })
@@ -802,6 +827,22 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     return updated
   })
 
+  app.delete('/api/pedidos/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const pedido = await prisma.pedido.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      select: { id: true, numero: true, status: true },
+    })
+    if (!pedido) return reply.code(404).send({ error: 'Pedido não encontrado' })
+    if (pedido.status !== 'entregue' && pedido.status !== 'cancelado') {
+      return reply.code(400).send({ error: 'Só exclui pedidos entregues ou cancelados' })
+    }
+    await prisma.pedido.delete({ where: { id } })
+    await audit(req.empresaId!, req.user!.id, 'pedido_delete', `#${pedido.numero}`)
+    return { ok: true }
+  })
+
   // —— Cardápio ——
   app.get('/api/cardapio', { preHandler: [requireEmpresa] }, async (req) => {
     const [categorias, itens, adicionais, bairros] = await Promise.all([
@@ -1077,6 +1118,103 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     return { ok: true }
   })
 
+  app.post('/api/automacoes/:id/clonar', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    // Mesma empresa: super_admin ou dono. Atendente não. Cross-cliente = /clonar-de (só super_admin).
+    const perfil = req.user!.perfil
+    if (perfil !== 'super_admin' && perfil !== 'dono') {
+      return reply.code(403).send({ error: 'Sem permissão' })
+    }
+    const { id } = req.params as { id: string }
+    const row = await prisma.automacao.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!row) return reply.code(404).send({ error: 'Automação não encontrada' })
+    const max = await prisma.automacao.aggregate({
+      where: { empresaId: req.empresaId! },
+      _max: { ordem: true },
+    })
+    const tituloBase = `Cópia de ${row.titulo}`.trim().slice(0, 120)
+    const created = await prisma.automacao.create({
+      data: {
+        empresaId: req.empresaId!,
+        titulo: tituloBase,
+        ativo: false,
+        ordem: (max._max.ordem ?? -1) + 1,
+        fluxoJson: row.fluxoJson,
+      },
+    })
+    const { copyAnexosDir } = await import('../bloco-anexos.js')
+    copyAnexosDir(req.empresaId!, row.id, created.id)
+    await audit(req.empresaId!, req.user!.id, 'automacao_clone', `${row.id}→${created.id}`)
+    return created
+  })
+
+  /** Lista automações de outra empresa — só super_admin (usuário comum não vê fluxo de outro cliente). */
+  app.get('/api/empresas/:empresaId/automacoes', { preHandler: [requireAuth] }, async (req, reply) => {
+    if (req.user!.perfil !== 'super_admin') {
+      return reply.code(403).send({ error: 'Usuário comum não pode listar automações de outro cliente' })
+    }
+    const { empresaId } = req.params as { empresaId: string }
+    const emp = await prisma.empresa.findUnique({ where: { id: empresaId }, select: { id: true } })
+    if (!emp) return reply.code(404).send({ error: 'Empresa não encontrada' })
+    return prisma.automacao.findMany({
+      where: { empresaId },
+      orderBy: [{ ordem: 'asc' }, { createdAt: 'asc' }],
+      select: { id: true, titulo: true, ativo: true, ordem: true, updatedAt: true },
+    })
+  })
+
+  /** Clona automação de outra empresa → empresa atual. Só super_admin. */
+  app.post('/api/automacoes/clonar-de', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil !== 'super_admin') {
+      return reply.code(403).send({ error: 'Usuário comum não pode clonar automação de outro cliente' })
+    }
+    const body = req.body as {
+      fonteEmpresaId?: string
+      fonteAutomacaoId?: string
+      titulo?: string
+      ativo?: boolean
+    }
+    const fonteEmpresaId = (body.fonteEmpresaId || '').trim()
+    const fonteAutomacaoId = (body.fonteAutomacaoId || '').trim()
+    if (!fonteEmpresaId || !fonteAutomacaoId) {
+      return reply.code(400).send({ error: 'fonteEmpresaId e fonteAutomacaoId obrigatórios' })
+    }
+    const destEmpresaId = req.empresaId!
+    if (fonteEmpresaId === destEmpresaId) {
+      return reply.code(400).send({ error: 'Use Clonar na própria lista para a mesma empresa' })
+    }
+    const row = await prisma.automacao.findFirst({
+      where: { id: fonteAutomacaoId, empresaId: fonteEmpresaId },
+    })
+    if (!row) return reply.code(404).send({ error: 'Automação fonte não encontrada' })
+    const max = await prisma.automacao.aggregate({
+      where: { empresaId: destEmpresaId },
+      _max: { ordem: true },
+    })
+    const titulo =
+      (typeof body.titulo === 'string' && body.titulo.trim()
+        ? body.titulo.trim()
+        : row.titulo
+      ).slice(0, 120)
+    const created = await prisma.automacao.create({
+      data: {
+        empresaId: destEmpresaId,
+        titulo,
+        ativo: body.ativo === true,
+        ordem: (max._max.ordem ?? -1) + 1,
+        fluxoJson: row.fluxoJson,
+      },
+    })
+    const { copyAnexosDir } = await import('../bloco-anexos.js')
+    copyAnexosDir(fonteEmpresaId, row.id, created.id, destEmpresaId)
+    await audit(
+      destEmpresaId,
+      req.user!.id,
+      'automacao_clone_de',
+      `${fonteEmpresaId}/${row.id}→${created.id}`,
+    )
+    return created
+  })
+
   app.post('/api/automacoes/:id/anexos', {
     preHandler: [requireEmpresa],
     bodyLimit: 16 * 1024 * 1024,
@@ -1125,6 +1263,9 @@ export async function registerPanelRoutes(app: FastifyInstance) {
 
   // —— Blocos automação ——
   app.get('/api/blocos', { preHandler: [requireEmpresa] }, async (req) => {
+    // Garante blocos padrão faltantes (ex.: resposta_midia) sem sobrescrever os editados
+    const { ensureDefaultBlocos } = await import('../default-blocos.js')
+    await ensureDefaultBlocos(req.empresaId!)
     return prisma.blocoAutomacao.findMany({
       where: { empresaId: req.empresaId! },
       orderBy: [{ fase: 'asc' }, { ordem: 'asc' }],
@@ -1968,7 +2109,176 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     return { ok: true }
   })
 
+  // —— Suporte (chat com super_admin / operador) ——
+  function mapSuporteMsg(m: {
+    id: string
+    texto: string
+    file: string | null
+    mime: string | null
+    nomeFile: string | null
+    createdAt: Date
+    autor: { id: string; nome: string; perfil: string; fotoFile: string | null }
+  }) {
+    return {
+      id: m.id,
+      texto: m.texto,
+      file: m.file,
+      mime: m.mime,
+      nomeFile: m.nomeFile,
+      createdAt: m.createdAt.toISOString(),
+      autor: {
+        id: m.autor.id,
+        nome: m.autor.nome,
+        perfil: m.autor.perfil,
+        hasFoto: Boolean(m.autor.fotoFile),
+        fotoUrl: m.autor.fotoFile ? usuarioFotoUrl(m.autor.id) : null,
+      },
+    }
+  }
+
+  app.get('/api/suporte/mensagens', { preHandler: [requireEmpresa] }, async (req) => {
+    const rows = await prisma.suporteMsg.findMany({
+      where: { empresaId: req.empresaId! },
+      orderBy: { createdAt: 'asc' },
+      take: 200,
+      include: {
+        autor: { select: { id: true, nome: true, perfil: true, fotoFile: true } },
+      },
+    })
+    return rows.map(mapSuporteMsg)
+  })
+
+  app.post('/api/suporte/mensagens', {
+    preHandler: [requireEmpresa],
+    bodyLimit: 10 * 1024 * 1024,
+  }, async (req, reply) => {
+    const body = req.body as {
+      texto?: string
+      nome?: string
+      mime?: string
+      dataBase64?: string
+    }
+    const texto = (body.texto || '').trim().slice(0, 4000)
+    let file: string | null = null
+    let mime: string | null = null
+    let nomeFile: string | null = null
+    if (body.dataBase64 && body.nome && body.mime) {
+      try {
+        const { saveSuporteAnexo } = await import('../suporte-anexos.js')
+        const saved = saveSuporteAnexo(req.empresaId!, body.nome, body.mime, body.dataBase64)
+        file = saved.file
+        mime = saved.mime
+        nomeFile = saved.nomeFile
+      } catch (e) {
+        return reply.code(400).send({ error: e instanceof Error ? e.message : 'Falha no anexo' })
+      }
+    }
+    if (!texto && !file) return reply.code(400).send({ error: 'Envie texto ou arquivo' })
+    const created = await prisma.suporteMsg.create({
+      data: {
+        empresaId: req.empresaId!,
+        autorId: req.user!.id,
+        texto,
+        file,
+        mime,
+        nomeFile,
+      },
+      include: {
+        autor: { select: { id: true, nome: true, perfil: true, fotoFile: true } },
+      },
+    })
+    const mapped = mapSuporteMsg(created)
+    publishEmpresa(req.empresaId!, 'suporte', mapped)
+    return mapped
+  })
+
+  app.get('/api/suporte/mensagens/:id/arquivo', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const row = await prisma.suporteMsg.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      select: { file: true, mime: true, nomeFile: true },
+    })
+    if (!row?.file) return reply.code(404).send({ error: 'Arquivo não encontrado' })
+    const { readSuporteAnexo } = await import('../suporte-anexos.js')
+    const buf = readSuporteAnexo(req.empresaId!, row.file)
+    if (!buf) return reply.code(404).send({ error: 'Arquivo ausente' })
+    const mime = row.mime || 'application/octet-stream'
+    const nome = row.nomeFile || row.file
+    return reply
+      .type(mime)
+      .header('Content-Disposition', `inline; filename="${nome.replace(/"/g, '')}"`)
+      .send(buf)
+  })
+
+  app.post('/api/suporte/typing', { preHandler: [requireEmpresa] }, async (req) => {
+    const body = (req.body || {}) as { typing?: boolean }
+    publishEmpresa(req.empresaId!, 'suporte_typing', {
+      userId: req.user!.id,
+      nome: req.user!.nome,
+      perfil: req.user!.perfil,
+      typing: body.typing !== false,
+    })
+    return { ok: true }
+  })
+
   // —— Dashboard operacional ——
+  app.get('/api/mensalidade', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const empresa = await prisma.empresa.findUnique({ where: { id: req.empresaId! } })
+    if (!empresa) return reply.code(404).send({ error: 'Empresa não encontrada' })
+    const now = new Date()
+    const snap = resolveBilling(empresa, now)
+    const vencimento =
+      snap.situacaoBase === 'teste'
+        ? snap.trialFim
+        : snap.pagoAte && snap.pagoAte.getTime() > now.getTime()
+          ? snap.pagoAte
+          : snap.pagoAte || snap.trialFim
+    const msLeft = Math.max(0, vencimento.getTime() - now.getTime())
+    const diasRestantes = Math.ceil(msLeft / 86_400_000)
+    const horasRestantes = Math.ceil(msLeft / 3_600_000)
+    // % restante: teste = vs 30d desde createdAt; pago = vs ciclo ~30d até pagoAte
+    let totalMs = 30 * 86_400_000
+    if (snap.situacaoBase === 'teste') {
+      totalMs = Math.max(86_400_000, snap.trialFim.getTime() - empresa.createdAt.getTime())
+    } else if (snap.pagoAte) {
+      totalMs = Math.max(86_400_000, 30 * 86_400_000)
+    }
+    const percentualRestante =
+      snap.situacao === 'devedor' || snap.situacao === 'suspensa'
+        ? 0
+        : Math.round(Math.min(100, (msLeft / totalMs) * 100))
+    const periodoLabel =
+      snap.situacaoBase === 'teste'
+        ? 'Tempo livre'
+        : snap.situacao === 'paga'
+          ? 'Cobertura paga'
+          : snap.situacao === 'devedor'
+            ? 'Em atraso'
+            : 'Suspensa'
+    return {
+      empresaNome: empresa.nome,
+      situacao: snap.situacao,
+      situacaoBase: snap.situacaoBase,
+      podeComunicar: snap.podeComunicar,
+      motivoBloqueio: snap.motivoBloqueio,
+      trialFim: snap.trialFim.toISOString(),
+      pagoAte: snap.pagoAte ? snap.pagoAte.toISOString() : null,
+      cicloDiaIni: snap.cicloDiaIni,
+      cicloDiaFim: snap.cicloDiaFim,
+      vencimento: vencimento.toISOString(),
+      diasRestantes: snap.situacao === 'suspensa' || snap.situacao === 'devedor' ? 0 : diasRestantes,
+      horasRestantes: snap.situacao === 'suspensa' || snap.situacao === 'devedor' ? 0 : horasRestantes,
+      percentualRestante,
+      periodoLabel,
+      priceLabel: env.priceLabel,
+      pixCopiaCola: env.pixCopiaCola,
+      pixBeneficiario: env.pixBeneficiario,
+      pixQrUrl: '/pix-mensalidade.png',
+      supportWhatsapp: env.supportWhatsapp || null,
+      supportHours: env.supportHours,
+    }
+  })
+
   app.get('/api/dashboard', { preHandler: [requireEmpresa] }, async (req) => {
     const empresaId = req.empresaId!
     const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000)
@@ -2123,6 +2433,16 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     })
     await audit(req.empresaId!, req.user!.id, 'campanha', `${id} e=${enviados} f=${falhas}`)
     return updated
+  })
+
+  app.delete('/api/campanhas/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    if (req.user!.perfil === 'atendente') return reply.code(403).send({ error: 'Sem permissão' })
+    const { id } = req.params as { id: string }
+    const camp = await prisma.campanha.findFirst({ where: { id, empresaId: req.empresaId! } })
+    if (!camp) return reply.code(404).send({ error: 'Campanha não encontrada' })
+    await prisma.campanha.delete({ where: { id } })
+    await audit(req.empresaId!, req.user!.id, 'campanha_delete', id)
+    return { ok: true }
   })
 
   // —— Atalhos ——

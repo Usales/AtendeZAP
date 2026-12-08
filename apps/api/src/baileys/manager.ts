@@ -1,15 +1,18 @@
 import makeWASocket, {
   DisconnectReason,
+  downloadContentFromMessage,
   downloadMediaMessage,
+  extractMessageContent,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
   type WASocket,
   type WAMessage,
+  type WAMessageKey,
 } from '@whiskeysockets/baileys'
 import { Boom } from '@hapi/boom'
 import qrcode from 'qrcode'
 import pino from 'pino'
-import { mkdirSync, rmSync, existsSync, readdirSync } from 'node:fs'
+import { mkdirSync, rmSync, existsSync, readdirSync, writeFileSync } from 'node:fs'
 import { resolve, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { prisma } from '../db.js'
@@ -33,6 +36,284 @@ const sessions = new Map<string, Session>()
 const logger = pino({ level: 'silent' })
 /** Incrementa a cada start/logout — handlers antigos ignoram eventos. */
 const linkEpoch = new Map<string, number>()
+/** Cache curto p/ getMessage / retry de mídia (stickers). */
+const msgStore = new Map<string, Map<string, WAMessage>>()
+
+function rememberMsg(empresaId: string, msg: WAMessage) {
+  const id = msg.key?.id
+  if (!id) return
+  let bag = msgStore.get(empresaId)
+  if (!bag) {
+    bag = new Map()
+    msgStore.set(empresaId, bag)
+  }
+  bag.set(id, msg)
+  if (bag.size > 400) {
+    const oldest = bag.keys().next().value
+    if (oldest) bag.delete(oldest)
+  }
+}
+
+function recallMsg(empresaId: string, key: WAMessageKey): WAMessage | undefined {
+  const id = key.id
+  if (!id) return undefined
+  return msgStore.get(empresaId)?.get(id)
+}
+
+function toBuf(raw: unknown): Buffer {
+  if (Buffer.isBuffer(raw)) return raw
+  if (raw instanceof Uint8Array) return Buffer.from(raw)
+  return Buffer.from(raw as ArrayBuffer)
+}
+
+/** Normaliza mediaKey/thumbnail de qualquer formato que o protobuf/Baileys entregue. */
+function asBytes(v: unknown): Buffer | null {
+  if (v == null) return null
+  if (Buffer.isBuffer(v)) return v.length ? v : null
+  if (v instanceof Uint8Array) return v.byteLength ? Buffer.from(v) : null
+  if (v instanceof ArrayBuffer) return v.byteLength ? Buffer.from(v) : null
+  if (typeof v === 'string' && v.length) {
+    const b64 = Buffer.from(v, 'base64')
+    return b64.length ? b64 : null
+  }
+  if (Array.isArray(v) && v.length) return Buffer.from(v as number[])
+  if (typeof v === 'object') {
+    const o = v as { type?: string; data?: unknown }
+    if (typeof o.data === 'string' && o.data.length) {
+      const b64 = Buffer.from(o.data, 'base64')
+      return b64.length ? b64 : null
+    }
+    if (Array.isArray(o.data) && o.data.length) return Buffer.from(o.data as number[])
+    const vals = Object.values(o)
+    if (vals.length && vals.every((x) => typeof x === 'number')) return Buffer.from(vals as number[])
+  }
+  return null
+}
+
+async function streamToBuffer(stream: AsyncIterable<Uint8Array>): Promise<Buffer> {
+  const chunks: Buffer[] = []
+  for await (const c of stream) chunks.push(toBuf(c))
+  return Buffer.concat(chunks)
+}
+
+type MediaKind = 'image' | 'video' | 'audio' | 'document' | 'sticker'
+
+function dumpMediaDebug(
+  empresaId: string,
+  waId: string,
+  kind: string,
+  node: Record<string, unknown>,
+) {
+  try {
+    const dir = resolve(dirname(fileURLToPath(import.meta.url)), '../uploads/_debug')
+    mkdirSync(dir, { recursive: true })
+    const mediaKey = asBytes(node.mediaKey)
+    const thumb = asBytes(node.jpegThumbnail) || asBytes(node.pngThumbnail)
+    writeFileSync(
+      resolve(dir, 'last-media.json'),
+      JSON.stringify(
+        {
+          at: new Date().toISOString(),
+          empresaId,
+          waId,
+          kind,
+          meta: {
+            mediaKeyLen: mediaKey?.length ?? 0,
+            mediaKeyType: node.mediaKey == null ? 'null' : typeof node.mediaKey,
+            thumbLen: thumb?.length ?? 0,
+            hasPath: Boolean(node.directPath),
+            directPath: typeof node.directPath === 'string' ? String(node.directPath).slice(0, 120) : null,
+            url: typeof node.url === 'string' ? node.url.slice(0, 80) : null,
+            mime: node.mimetype ?? null,
+            keys: Object.keys(node),
+          },
+        },
+        null,
+        2,
+      ),
+    )
+  } catch {
+    /* ignore */
+  }
+}
+
+const mediaRetrying = new Set<string>()
+
+async function downloadNodeBytes(
+  empresaId: string,
+  msg: WAMessage,
+  node: {
+    mediaKey?: unknown
+    directPath?: string | null
+    url?: string | null
+    mimetype?: string | null
+    jpegThumbnail?: unknown
+    pngThumbnail?: unknown
+  },
+  mediaType: MediaKind,
+  nome: string,
+): Promise<{ buffer: Buffer; mime: string; nome: string } | null> {
+  const sock = getSocket(empresaId)
+  const mediaKey = asBytes(node.mediaKey)
+  const directPath = typeof node.directPath === 'string' ? node.directPath : ''
+  const mime =
+    node.mimetype ||
+    (mediaType === 'image'
+      ? 'image/jpeg'
+      : mediaType === 'video'
+        ? 'video/mp4'
+        : mediaType === 'audio'
+          ? 'audio/ogg'
+          : mediaType === 'sticker'
+            ? 'image/webp'
+            : 'application/octet-stream')
+
+  dumpMediaDebug(empresaId, msg.key?.id || '?', mediaType, node as Record<string, unknown>)
+
+  if (mediaKey && directPath) {
+    const url = sock?.getMediaUrl?.(directPath) || `https://mmg.whatsapp.net${directPath}`
+    const dl = sock?.downloadContentFromMessage?.bind(sock) ?? downloadContentFromMessage
+    const types: MediaKind[] = mediaType === 'sticker' ? ['sticker', 'image'] : [mediaType]
+    for (const t of types) {
+      try {
+        const stream = await dl({ mediaKey, directPath, url }, t)
+        const buffer = await streamToBuffer(stream)
+        if (buffer.length) return { buffer, mime, nome }
+      } catch (e) {
+        console.error(`[baileys] CDN ${t} falhou`, e)
+      }
+    }
+  }
+
+  if (mediaKey) {
+    try {
+      if (directPath) {
+        node.mediaKey = mediaKey
+        node.directPath = directPath
+        node.url = sock?.getMediaUrl?.(directPath) || `https://mmg.whatsapp.net${directPath}`
+      }
+      const dl = sock?.downloadMediaMessage?.bind(sock) ?? downloadMediaMessage
+      const raw = await dl(msg, 'buffer', {}, {
+        logger,
+        reuploadRequest: async (m: WAMessage) => {
+          if (!sock?.updateMediaMessage) return m
+          return sock.updateMediaMessage(m)
+        },
+      })
+      const buffer = toBuf(raw)
+      if (buffer.length) return { buffer, mime, nome }
+    } catch (e) {
+      console.error(`[baileys] downloadMediaMessage (${mediaType}) falhou`, e)
+    }
+  }
+
+  const thumb = asBytes(node.jpegThumbnail) || asBytes(node.pngThumbnail)
+  if (thumb?.length) {
+    return {
+      buffer: thumb,
+      mime: mediaType === 'sticker' ? 'image/png' : 'image/jpeg',
+      nome: mediaType === 'sticker' ? 'sticker.png' : nome.replace(/\.\w+$/, '.jpg'),
+    }
+  }
+
+  console.warn(`[baileys] ${mediaType} sem mediaKey/thumbnail`, {
+    keyLen: mediaKey?.length ?? 0,
+    hasPath: Boolean(directPath),
+    url: typeof node.url === 'string' ? node.url.slice(0, 48) : null,
+  })
+  return null
+}
+
+function mediaNodeFromMsg(msg: WAMessage): {
+  kind: MediaKind
+  node: {
+    mediaKey?: unknown
+    directPath?: string | null
+    url?: string | null
+    mimetype?: string | null
+    jpegThumbnail?: unknown
+    pngThumbnail?: unknown
+    caption?: string | null
+    fileName?: string | null
+  }
+  nome: string
+  caption: string
+} | null {
+  const content = extractMessageContent(msg.message) || msg.message
+  const raw = msg.message
+  const pick = <T extends { mediaKey?: unknown }>(
+    a: T | null | undefined,
+    b: T | null | undefined,
+  ): T | undefined => {
+    const aKey = asBytes(a?.mediaKey)
+    const bKey = asBytes(b?.mediaKey)
+    if (aKey && !bKey) return a!
+    if (bKey && !aKey) return b!
+    return a || b || undefined
+  }
+  const stk = pick(content?.stickerMessage, raw?.stickerMessage)
+  const img = pick(content?.imageMessage, raw?.imageMessage)
+  const vid = pick(content?.videoMessage, raw?.videoMessage)
+  const aud = pick(content?.audioMessage, raw?.audioMessage)
+  const doc = pick(content?.documentMessage, raw?.documentMessage)
+  if (stk) return { kind: 'sticker', node: stk, nome: 'sticker.webp', caption: '' }
+  if (img) return { kind: 'image', node: img, nome: 'imagem.jpg', caption: img.caption || '' }
+  if (vid) return { kind: 'video', node: vid, nome: 'video.mp4', caption: vid.caption || '' }
+  if (aud) return { kind: 'audio', node: aud, nome: 'audio.ogg', caption: '' }
+  if (doc) return { kind: 'document', node: doc, nome: doc.fileName || 'documento', caption: doc.caption || '' }
+  return null
+}
+
+async function attachMediaLater(
+  empresaId: string,
+  telefone: string,
+  waId: string,
+  msg: WAMessage,
+  kind: MediaKind,
+) {
+  const key = `${empresaId}:${waId}`
+  if (mediaRetrying.has(key)) return
+  mediaRetrying.add(key)
+  try {
+    const sock = getSocket(empresaId)
+    try {
+      await sock?.requestPlaceholderResend?.(msg.key)
+    } catch {
+      /* ignore */
+    }
+    for (const wait of [800, 2500, 6000]) {
+      await new Promise((r) => setTimeout(r, wait))
+      const latest = recallMsg(empresaId, msg.key) || msg
+      const found = mediaNodeFromMsg(latest)
+      if (!found) continue
+      const got = await downloadNodeBytes(empresaId, latest, found.node!, found.kind, found.nome)
+      if (!got?.buffer.length) continue
+      const { saveMsgMedia, parseMsgMedia } = await import('../msg-media.js')
+      const media = saveMsgMedia(empresaId, waId, got.mime, got.buffer, got.nome)
+      const payloadJson = JSON.stringify({ media })
+      const row = await prisma.mensagem.findFirst({
+        where: { empresaId, waMessageId: waId },
+        select: { id: true, payloadJson: true },
+      })
+      if (!row || parseMsgMedia(row.payloadJson)) return
+      await prisma.mensagem.update({
+        where: { id: row.id },
+        data: {
+          payloadJson,
+          tipo: found.kind,
+          texto: found.caption || got.nome,
+        },
+      })
+      void import('../events.js').then(({ publishEmpresa }) =>
+        publishEmpresa(empresaId, 'inbox', { telefone, mediaReady: waId }),
+      )
+      console.log(`[baileys] ${kind} recuperado após ${wait}ms`, waId)
+      return
+    }
+  } finally {
+    mediaRetrying.delete(key)
+  }
+}
 
 /** Presence em memória por empresa → telefone. */
 const presenceMap = new Map<
@@ -218,7 +499,14 @@ function peerFromMessage(msg: WAMessage): { lid?: string; telefone: string; repl
   return { lid, telefone, replyJid: `${telefone}@s.whatsapp.net` }
 }
 
-async function persistInbound(empresaId: string, telefone: string, texto: string, waId: string, tipo: string) {
+async function persistInbound(
+  empresaId: string,
+  telefone: string,
+  texto: string,
+  waId: string,
+  tipo: string,
+  payloadJson?: string | null,
+) {
   try {
     await prisma.mensagem.create({
       data: {
@@ -229,10 +517,21 @@ async function persistInbound(empresaId: string, telefone: string, texto: string
         tipo,
         texto,
         status: 'received',
+        ...(payloadJson ? { payloadJson } : {}),
       },
     })
   } catch {
-    // idempotência / duplicata
+    // Duplicata: se agora temos mídia, atualiza o registro antigo sem payload
+    if (payloadJson) {
+      try {
+        await prisma.mensagem.updateMany({
+          where: { empresaId, waMessageId: waId },
+          data: { payloadJson, tipo, texto },
+        })
+      } catch {
+        /* ignore */
+      }
+    }
   }
   try {
     const { touchPreview } = await import('../conversa-preview.js')
@@ -245,6 +544,41 @@ async function persistInbound(empresaId: string, telefone: string, texto: string
   } catch {
     /* ignore */
   }
+}
+
+async function downloadInboundMedia(
+  empresaId: string,
+  msg: WAMessage,
+  waId: string,
+): Promise<{
+  tipo: MediaKind
+  mime: string
+  nome: string
+  caption: string
+  payloadJson: string | null
+} | null> {
+  const found = mediaNodeFromMsg(msg)
+  if (!found) return null
+
+  const { kind: tipo, node, nome: defaultNome, caption } = found
+  let mime = node?.mimetype || 'application/octet-stream'
+  let nome = defaultNome
+  let payloadJson: string | null = null
+
+  try {
+    const got = await downloadNodeBytes(empresaId, msg, node!, tipo, defaultNome)
+    if (got?.buffer.length) {
+      mime = got.mime
+      nome = got.nome
+      const { saveMsgMedia } = await import('../msg-media.js')
+      const media = saveMsgMedia(empresaId, waId, mime, got.buffer, nome)
+      payloadJson = JSON.stringify({ media })
+    }
+  } catch (e) {
+    console.error('[baileys] falha ao baixar mídia inbound', e)
+  }
+
+  return { tipo, mime, nome, caption, payloadJson }
 }
 
 async function downloadProfilePic(sock: WASocket, jids: string[]) {
@@ -369,6 +703,7 @@ async function resolvePeer(empresaId: string, msg: WAMessage) {
 
 async function onMessage(empresaId: string, msg: WAMessage) {
   if (msg.key.fromMe) return
+  rememberMsg(empresaId, msg)
   const peer = await resolvePeer(empresaId, msg)
   if (!peer) return
   const { telefone } = peer
@@ -377,32 +712,48 @@ async function onMessage(empresaId: string, msg: WAMessage) {
   const pushName = msg.pushName || undefined
   let incoming: Incoming | null = null
 
+  const content = extractMessageContent(msg.message) || msg.message
   const text =
+    content?.conversation ||
+    content?.extendedTextMessage?.text ||
+    content?.buttonsResponseMessage?.selectedDisplayText ||
+    content?.listResponseMessage?.title ||
     msg.message?.conversation ||
     msg.message?.extendedTextMessage?.text ||
-    msg.message?.buttonsResponseMessage?.selectedDisplayText ||
-    msg.message?.listResponseMessage?.title ||
     ''
 
   const buttonId =
+    content?.buttonsResponseMessage?.selectedButtonId ||
+    content?.templateButtonReplyMessage?.selectedId ||
+    content?.listResponseMessage?.singleSelectReply?.selectedRowId ||
     msg.message?.buttonsResponseMessage?.selectedButtonId ||
     msg.message?.templateButtonReplyMessage?.selectedId ||
     msg.message?.listResponseMessage?.singleSelectReply?.selectedRowId
 
   if (buttonId) {
     incoming = { kind: 'button', id: buttonId, title: text || buttonId }
-  } else if (msg.message?.locationMessage) {
-    const loc = msg.message.locationMessage
+  } else if (content?.locationMessage || msg.message?.locationMessage) {
+    const loc = content?.locationMessage || msg.message?.locationMessage
     incoming = {
       kind: 'location',
-      lat: loc.degreesLatitude ?? 0,
-      lng: loc.degreesLongitude ?? 0,
-      name: loc.name || undefined,
-      address: loc.address || undefined,
+      lat: loc?.degreesLatitude ?? 0,
+      lng: loc?.degreesLongitude ?? 0,
+      name: loc?.name || undefined,
+      address: loc?.address || undefined,
     }
-  } else if (msg.message?.imageMessage || msg.message?.audioMessage || msg.message?.stickerMessage) {
+  } else if (
+    content?.imageMessage ||
+    content?.videoMessage ||
+    content?.audioMessage ||
+    content?.documentMessage ||
+    content?.stickerMessage ||
+    msg.message?.imageMessage ||
+    msg.message?.videoMessage ||
+    msg.message?.audioMessage ||
+    msg.message?.documentMessage ||
+    msg.message?.stickerMessage
+  ) {
     incoming = { kind: 'media' }
-    void downloadMediaMessage
   } else if (text) {
     const mapped = resolvePendingChoice(empresaId, telefone, text)
     if (mapped) incoming = { kind: 'button', id: mapped, title: text }
@@ -412,9 +763,69 @@ async function onMessage(empresaId: string, msg: WAMessage) {
   if (!incoming) return
 
   const waId = msg.key.id || `baileys.in.${Date.now()}`
-  const previewTxt =
-    incoming.kind === 'text' ? incoming.text : incoming.kind === 'button' ? incoming.title : incoming.kind
-  await persistInbound(empresaId, telefone, previewTxt, waId, incoming.kind)
+  let persistTipo: string = incoming.kind
+  let previewTxt =
+    incoming.kind === 'text'
+      ? incoming.text
+      : incoming.kind === 'button'
+        ? incoming.title
+        : incoming.kind === 'location'
+          ? 'Localização'
+          : incoming.kind
+  let payloadJson: string | null = null
+
+  if (incoming.kind === 'media') {
+    const media = await downloadInboundMedia(empresaId, msg, waId)
+    if (media) {
+      persistTipo = media.tipo
+      previewTxt = media.caption || media.nome || `[${media.tipo}]`
+      payloadJson = media.payloadJson
+    }
+  }
+
+  // Reentrega (resend): já existe msg sem mídia → só atualiza payload e sai
+  const existing = await prisma.mensagem.findFirst({
+    where: { empresaId, waMessageId: waId },
+    select: { id: true, payloadJson: true },
+  })
+  if (existing) {
+    if (payloadJson) {
+      const { parseMsgMedia } = await import('../msg-media.js')
+      if (!parseMsgMedia(existing.payloadJson)) {
+        await prisma.mensagem.update({
+          where: { id: existing.id },
+          data: { payloadJson, tipo: persistTipo, texto: previewTxt },
+        })
+        void import('../events.js').then(({ publishEmpresa }) =>
+          publishEmpresa(empresaId, 'inbox', { telefone, mediaReady: waId }),
+        )
+      }
+    } else if (
+      persistTipo === 'sticker' ||
+      persistTipo === 'image' ||
+      persistTipo === 'video' ||
+      persistTipo === 'audio' ||
+      persistTipo === 'document'
+    ) {
+      void attachMediaLater(empresaId, telefone, waId, msg, persistTipo)
+    }
+    return
+  }
+
+  await persistInbound(empresaId, telefone, previewTxt, waId, persistTipo, payloadJson)
+
+  // Mídia sem arquivo: tenta de novo em background (resend + retries)
+  if (
+    !payloadJson &&
+    (persistTipo === 'sticker' ||
+      persistTipo === 'image' ||
+      persistTipo === 'video' ||
+      persistTipo === 'audio' ||
+      persistTipo === 'document')
+  ) {
+    void attachMediaLater(empresaId, telefone, waId, msg, persistTipo as MediaKind)
+  }
+
   void maybeFetchFoto(empresaId, telefone, peer.replyJid)
   await handleIncoming(tenant, telefone, incoming, pushName)
 }
@@ -444,6 +855,7 @@ export async function startLink(
     printQRInTerminal: false,
     syncFullHistory: false,
     markOnlineOnConnect: false,
+    getMessage: async (key) => recallMsg(empresaId, key)?.message ?? undefined,
   })
   session.sock = sock
 
