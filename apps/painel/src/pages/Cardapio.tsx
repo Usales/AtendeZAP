@@ -61,7 +61,7 @@ type Bairro = {
   ativo: boolean
 }
 
-type Precos = { P?: number; M?: number; G?: number }
+type Precos = { U?: number; P?: number; M?: number; G?: number }
 
 function parsePrecos(json: string): Precos {
   try {
@@ -69,6 +69,11 @@ function parsePrecos(json: string): Precos {
   } catch {
     return {}
   }
+}
+
+/** Preço único do item (U) com fallback dos tamanhos antigos P/M/G. */
+function precoValor(p: Precos): number | undefined {
+  return p.U ?? p.G ?? p.M ?? p.P
 }
 
 function reais(centavos?: number) {
@@ -245,9 +250,7 @@ export function CardapioPage() {
 
   const [nome, setNome] = useState('')
   const [categoriaId, setCategoriaId] = useState('')
-  const [precoP, setPrecoP] = useState('')
-  const [precoM, setPrecoM] = useState('')
-  const [precoG, setPrecoG] = useState('69.90')
+  const [valor, setValor] = useState('')
   const [desc, setDesc] = useState('')
   const [novaFoto, setNovaFoto] = useState<File | null>(null)
   const [novaFotoPreview, setNovaFotoPreview] = useState<string | null>(null)
@@ -517,11 +520,7 @@ export function CardapioPage() {
           categoriaId,
           nome,
           descricao: desc,
-          precosJson: JSON.stringify({
-            ...(precoP ? { P: toCentavos(precoP) } : {}),
-            ...(precoM ? { M: toCentavos(precoM) } : {}),
-            G: toCentavos(precoG),
-          }),
+          precosJson: JSON.stringify({ U: toCentavos(valor) }),
         }),
       })
       if (novaFoto) {
@@ -530,8 +529,7 @@ export function CardapioPage() {
       }
       setNome('')
       setDesc('')
-      setPrecoP('')
-      setPrecoM('')
+      setValor('')
       setShowNewItem(false)
       await load()
     } catch (err) {
@@ -796,83 +794,7 @@ export function CardapioPage() {
                 + Categoria
               </button>
             )}
-            <button
-              type="button"
-              className="btn secondary"
-              disabled={categorias.length === 0}
-              onClick={() => {
-                if (!categoriaId && catsOrdenadas[0]) setCategoriaId(catsOrdenadas[0].id)
-                setShowNewItem((v) => !v)
-              }}
-            >
-              {showNewItem ? 'Fechar' : 'Novo produto'}
-            </button>
           </div>
-
-          {showNewItem && (
-            <form className="settings-card" onSubmit={addItem}>
-              <header><h3>Novo produto</h3></header>
-              <div className="item-compose">
-                <button
-                  type="button"
-                  className="item-photo-btn"
-                  title="Anexar foto"
-                  onClick={() => novaFotoRef.current?.click()}
-                >
-                  {novaFotoPreview ? (
-                    <img src={novaFotoPreview} alt="" />
-                  ) : (
-                    <span className="item-photo-ph">Sem foto</span>
-                  )}
-                  <input
-                    ref={novaFotoRef}
-                    type="file"
-                    accept="image/*"
-                    hidden
-                    onChange={(e) => {
-                      const f = e.target.files?.[0] || null
-                      if (f && !f.type.startsWith('image/')) {
-                        setErro('Selecione uma imagem')
-                        return
-                      }
-                      setNovaFotoFile(f)
-                    }}
-                  />
-                </button>
-                <div className="settings-grid2">
-                  <label>
-                    Nome
-                    <input value={nome} onChange={(e) => setNome(e.target.value)} required />
-                  </label>
-                  <label>
-                    Categoria
-                    <select value={categoriaId} onChange={(e) => setCategoriaId(e.target.value)} required>
-                      {catsOrdenadas.map((c) => (
-                        <option key={c.id} value={c.id}>{c.nome}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <label>
-                    Preço P (R$)
-                    <input value={precoP} onChange={(e) => setPrecoP(e.target.value)} placeholder="opcional" />
-                  </label>
-                  <label>
-                    Preço M (R$)
-                    <input value={precoM} onChange={(e) => setPrecoM(e.target.value)} placeholder="opcional" />
-                  </label>
-                  <label>
-                    Preço G (R$)
-                    <input value={precoG} onChange={(e) => setPrecoG(e.target.value)} required />
-                  </label>
-                  <label>
-                    Descrição
-                    <input value={desc} onChange={(e) => setDesc(e.target.value)} />
-                  </label>
-                </div>
-              </div>
-              <button className="btn" type="submit" disabled={!categoriaId}>Salvar produto</button>
-            </form>
-          )}
 
           {catsOrdenadas.length === 0 ? (
             <p className="menu-list-hint muted" style={{ padding: '0 1.35rem' }}>
@@ -936,6 +858,18 @@ export function CardapioPage() {
                           <span className="muted">{catItens.length} produto(s)</span>
                         </div>
                       )}
+                      <button
+                        type="button"
+                        className="btn secondary cat-new-item"
+                        onClick={() => {
+                          const same = showNewItem && categoriaId === c.id
+                          setCategoriaId(c.id)
+                          setShowNewItem(!same)
+                          if (!same) setCollapsed((prev) => ({ ...prev, [c.id]: false }))
+                        }}
+                      >
+                        {showNewItem && categoriaId === c.id ? 'Fechar' : 'Novo produto'}
+                      </button>
                       <div className="cat-gear-wrap">
                         <button
                           type="button"
@@ -998,7 +932,70 @@ export function CardapioPage() {
                     </header>
                     {!isCollapsed && (
                       <div className="item-list cat-section-body">
-                        {catItens.length === 0 ? (
+                        {showNewItem && categoriaId === c.id && (
+                          <form className="item-row item-compose-row" onSubmit={addItem}>
+                            <button
+                              type="button"
+                              className="item-photo-btn sm"
+                              title="Anexar foto"
+                              onClick={() => novaFotoRef.current?.click()}
+                            >
+                              {novaFotoPreview ? (
+                                <img src={novaFotoPreview} alt="" />
+                              ) : (
+                                <span className="item-photo-ph sm">Sem foto</span>
+                              )}
+                              <input
+                                ref={novaFotoRef}
+                                type="file"
+                                accept="image/*"
+                                hidden
+                                onChange={(e) => {
+                                  const f = e.target.files?.[0] || null
+                                  if (f && !f.type.startsWith('image/')) {
+                                    setErro('Selecione uma imagem')
+                                    return
+                                  }
+                                  setNovaFotoFile(f)
+                                }}
+                              />
+                            </button>
+                            <div className="item-main">
+                              <div className="item-editor">
+                                <div className="settings-grid2">
+                                  <label>
+                                    Nome
+                                    <input value={nome} onChange={(e) => setNome(e.target.value)} required autoFocus />
+                                  </label>
+                                  <label>
+                                    Valor (R$)
+                                    <input
+                                      value={valor}
+                                      onChange={(e) => setValor(e.target.value)}
+                                      placeholder="0.00"
+                                      required
+                                    />
+                                  </label>
+                                  <label className="item-desc-span">
+                                    Descrição
+                                    <input value={desc} onChange={(e) => setDesc(e.target.value)} />
+                                  </label>
+                                </div>
+                                <div className="row">
+                                  <button className="btn" type="submit">Salvar</button>
+                                  <button
+                                    type="button"
+                                    className="btn secondary"
+                                    onClick={() => setShowNewItem(false)}
+                                  >
+                                    Cancelar
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          </form>
+                        )}
+                        {catItens.length === 0 && !(showNewItem && categoriaId === c.id) ? (
                           <p className="menu-list-hint muted">Nenhum produto nesta categoria.</p>
                         ) : (
                           catItens.map((i) => {
@@ -1024,9 +1021,7 @@ export function CardapioPage() {
                                   </div>
                                   {!open && (
                                     <div className="muted" style={{ fontSize: '0.85rem' }}>
-                                      {precos.P != null && `P R$ ${reais(precos.P)} · `}
-                                      {precos.M != null && `M R$ ${reais(precos.M)} · `}
-                                      G R$ {reais(precos.G)}
+                                      R$ {reais(precoValor(precos)) || '—'}
                                       {i.descricao ? ` · ${i.descricao}` : ''}
                                     </div>
                                   )}
@@ -1213,9 +1208,7 @@ function ItemEditor({
   const [nome, setNome] = useState(item.nome)
   const [descricao, setDescricao] = useState(item.descricao)
   const [categoriaId, setCategoriaId] = useState(item.categoriaId)
-  const [p, setP] = useState(reais(precos0.P))
-  const [m, setM] = useState(reais(precos0.M))
-  const [g, setG] = useState(reais(precos0.G) || '0')
+  const [valor, setValor] = useState(reais(precoValor(precos0)) || '0')
 
   return (
     <div className="item-editor">
@@ -1225,6 +1218,10 @@ function ItemEditor({
           <input value={nome} onChange={(e) => setNome(e.target.value)} />
         </label>
         <label>
+          Valor (R$)
+          <input value={valor} onChange={(e) => setValor(e.target.value)} />
+        </label>
+        <label>
           Categoria
           <select value={categoriaId} onChange={(e) => setCategoriaId(e.target.value)}>
             {categorias.map((c) => (
@@ -1232,9 +1229,6 @@ function ItemEditor({
             ))}
           </select>
         </label>
-        <label>P <input value={p} onChange={(e) => setP(e.target.value)} /></label>
-        <label>M <input value={m} onChange={(e) => setM(e.target.value)} /></label>
-        <label>G <input value={g} onChange={(e) => setG(e.target.value)} /></label>
         <label>
           Descrição
           <input value={descricao} onChange={(e) => setDescricao(e.target.value)} />
@@ -1249,11 +1243,7 @@ function ItemEditor({
               nome,
               descricao,
               categoriaId,
-              precos: {
-                ...(p ? { P: toCentavos(p) } : {}),
-                ...(m ? { M: toCentavos(m) } : {}),
-                G: toCentavos(g),
-              },
+              precos: { U: toCentavos(valor) },
             })
           }
         >

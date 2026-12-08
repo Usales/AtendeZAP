@@ -1134,12 +1134,20 @@ input, select, textarea {
 }
 .bubble-media-doc { text-decoration: underline; }
 .bubble-media-fallback {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.35rem;
   padding: 0.45rem 0.7rem;
   border-radius: 10px;
   background: rgba(11, 20, 26, 0.06);
   color: var(--muted);
   font-weight: 560;
   text-decoration: none;
+}
+.bubble-media-fallback .btn-ghost {
+  font-size: 0.8rem;
+  padding: 0.15rem 0.45rem;
 }
 .tick { letter-spacing: -0.06em; font-size: 0.78rem; margin-left: 0.2rem; }
 .tick.sent { color: var(--tick-sent); }
@@ -1604,6 +1612,15 @@ input, select, textarea {
 .item-photo-btn:hover img { outline: 2px solid #b7e4d2; outline-offset: 1px; }
 .item-photo-btn.busy { opacity: 0.55; cursor: wait; }
 .item-compose { display: grid; grid-template-columns: 72px 1fr; gap: 0.85rem; margin-bottom: 0.75rem; }
+.item-compose-row {
+  grid-template-columns: auto 1fr;
+  align-items: start;
+  border-color: #b7e4d2;
+  background: #fbfdfc;
+}
+.item-compose-row .item-editor { margin-top: 0; display: grid; gap: 0.75rem; }
+.item-compose-row .item-main { min-width: 0; }
+.item-desc-span { grid-column: 1 / -1; }
 .menu-cat-new {
   display: inline-flex; gap: 0.35rem; align-items: center; flex-wrap: wrap;
 }
@@ -1708,6 +1725,13 @@ input, select, textarea {
 .cat-gear:hover { background: #e8f3ed; color: var(--ink); }
 .cat-drag { cursor: grab; }
 .cat-drag:active { cursor: grabbing; }
+.cat-new-item {
+  flex-shrink: 0;
+  padding: 0.35rem 0.7rem;
+  font-size: 0.82rem;
+  border-radius: 8px;
+  white-space: nowrap;
+}
 .cat-gear-wrap { position: relative; flex-shrink: 0; }
 .cat-gear-icon {
   width: 16px; height: 16px; display: block;

@@ -287,18 +287,20 @@ async function askSmartTamanho(tenant: TenantSnap, to: string, convId: string, c
     precos = {}
   }
   const tams = tamanhoLabels(precos)
+  // um único valor = produto único (pula pergunta de tamanho)
+  if (tams.length <= 1) {
+    const key = tams[0] || 'U'
+    ctx.draft.tamanho = key
+    ctx.draft.precoUnitCentavos = key in precos ? precos[key]! : 0
+    await askSmartConfirm(tenant, to, convId, ctx)
+    return
+  }
   const buttons = tams
     .slice(0, 3)
     .map((t) => ({
       id: `smart_tam_${t}`,
       title: `${t} ${formatBRL(precos[t]!)}`.slice(0, 20),
     }))
-  if (!buttons.length) {
-    ctx.draft.tamanho = 'U'
-    ctx.draft.precoUnitCentavos = Object.values(precos)[0] ?? 0
-    await askSmartConfirm(tenant, to, convId, ctx)
-    return
-  }
   await save(convId, 'pedido_smart_tamanho', ctx)
   await sendButtons(tenant, to, `Qual o tamanho de *${item.nome}*?`, buttons)
 }
@@ -546,8 +548,8 @@ async function askSabores(
   const slice = itens.slice(page * PAGE, page * PAGE + PAGE)
   const rows = slice.map((i) => {
     const p = precos(i)
-    const g = p.G ?? p.M ?? p.P ?? 0
-    return { id: `item_${i.id}`, title: i.nome, description: `a partir de ${formatBRL(g)}` }
+    const v = p.U ?? p.G ?? p.M ?? p.P ?? 0
+    return { id: `item_${i.id}`, title: i.nome, description: formatBRL(v) }
   })
   if ((page + 1) * PAGE < itens.length) {
     rows.push({ id: `items_more_${categoriaId}_${page + 1}`, title: 'Ver mais', description: 'Próxima página' })
@@ -567,24 +569,25 @@ async function askTamanho(tenant: TenantSnap, to: string, convId: string, ctx: O
     return
   }
   const p = precos(item)
-  const buttons = (['P', 'M', 'G'] as const)
-    .filter((t) => p[t] != null && p[t] > 0)
-    .slice(0, 3)
-    .map((t) => ({ id: `tam_${t}`, title: `${t} ${formatBRL(p[t]!)}`.slice(0, 20) }))
-  if (!buttons.length) {
-    // preço único
-    const only = p.P ?? p.M ?? p.G ?? 0
+  const tams = (['P', 'M', 'G', 'U'] as const).filter((t) => p[t] != null && p[t]! > 0)
+  // um único valor = produto único do cardápio (sem perguntar tamanho)
+  if (tams.length <= 1) {
+    const key = tams[0] || 'U'
     ctx.draft = {
       ...ctx.draft,
       itemId: item.id,
       nome: item.nome,
-      tamanho: 'U',
-      precoUnitCentavos: only,
+      tamanho: key,
+      precoUnitCentavos: p[key] ?? 0,
       adicionais: [],
     }
     await askAdicionais(tenant, to, convId, ctx)
     return
   }
+  const buttons = tams
+    .filter((t) => t !== 'U')
+    .slice(0, 3)
+    .map((t) => ({ id: `tam_${t}`, title: `${t} ${formatBRL(p[t]!)}`.slice(0, 20) }))
   ctx.draft = { ...ctx.draft, itemId: item.id, nome: item.nome, adicionais: [] }
   await save(convId, 'pedido_tamanho', ctx)
   await sendButtons(tenant, to, `Tamanho de *${item.nome}*:`, buttons)
