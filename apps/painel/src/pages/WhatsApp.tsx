@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react'
 import { api } from '../api'
+import { EditableStoreTitle } from '../components/EditableStoreTitle'
 
 type WaStatus = {
   modo: string
@@ -85,7 +86,7 @@ export function WhatsAppPage() {
     <div>
       <div className="topbar">
         <div>
-          <h2 style={{ margin: 0 }}>WhatsApp (QR)</h2>
+          <EditableStoreTitle field="conexaoTitulo" defaultLabel="Conexão" />
           <p className="muted">
             O cliente só escaneia o QR com o celular — sem criar app na Meta. Ideal para vender para mais
             empresas.

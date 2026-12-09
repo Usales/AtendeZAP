@@ -6,6 +6,7 @@ import makeWASocket, {
   extractMessageContent,
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
+  WAMessageStubType,
   type WASocket,
   type WAMessage,
   type WAMessageKey,
@@ -2217,7 +2218,39 @@ export async function startLink(
       const id = u.key?.id
       if (!id) continue
 
+      // Apagar para todos — marca no painel, NÃO limpa texto/mídia
+      const stub = u.update?.messageStubType
+      if (stub === WAMessageStubType.REVOKE || stub === 'REVOKE') {
+        void prisma.mensagem
+          .updateMany({
+            where: { empresaId, waMessageId: id, apagadaEm: null },
+            data: { apagadaEm: new Date() },
+          })
+          .then(async (r) => {
+            if (!r.count) return
+            const msg = await prisma.mensagem.findFirst({
+              where: { empresaId, waMessageId: id },
+              select: { telefone: true, texto: true },
+            })
+            if (!msg) return
+            const { publishEmpresa } = await import('../events.js')
+            publishEmpresa(empresaId, 'receipt', {
+              waMessageId: id,
+              status: 'revoked',
+              telefone: msg.telefone,
+            })
+            publishEmpresa(empresaId, 'inbox', {
+              telefone: msg.telefone,
+              revoked: true,
+              waMessageId: id,
+            })
+          })
+          .catch(() => {})
+        continue
+      }
+
       // Conteúdo/mídia chegou depois (comum em áudio/PTT e stickers)
+      // (REVOKE manda message:null — não entra aqui, conteúdo no DB permanece)
       if (u.update?.message) {
         const prev = recallMsg(empresaId, u.key!)
         const merged: WAMessage = {
@@ -2246,8 +2279,10 @@ export async function startLink(
 
       if (u.update?.status == null) continue
       // Baileys: PENDING=0 SERVER_ACK=1 DELIVERY_ACK=2 READ=3 PLAYED=4
+      // UI: pending(relógio) → sent(1✓) → delivered(2✓ cinza) → read(2✓ azul)
       const st = Number(u.update.status)
-      const status = st >= 3 ? 'read' : st === 2 ? 'delivered' : st === 1 ? 'sent' : null
+      const status =
+        st >= 3 ? 'read' : st === 2 ? 'delivered' : st === 1 ? 'sent' : st === 0 ? 'pending' : null
       if (!status) continue
       void prisma.mensagem
         .updateMany({ where: { empresaId, waMessageId: id }, data: { status } })

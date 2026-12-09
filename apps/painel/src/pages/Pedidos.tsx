@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
+import { EditableStoreTitle } from '../components/EditableStoreTitle'
 
 type Pedido = {
   id: string
@@ -129,7 +130,7 @@ export function PedidosPage() {
     <div>
       <div className="topbar no-print">
         <div>
-          <h2 style={{ margin: 0 }}>Pedidos</h2>
+          <EditableStoreTitle field="pedidosTitulo" defaultLabel="Pedidos" />
           <p className="muted">Atualiza a cada 5s. Som em pedido novo. Ponto neon = não lido.</p>
         </div>
         <button className="btn secondary" type="button" onClick={() => load()}>

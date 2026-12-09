@@ -8,6 +8,7 @@ import {
   STATUS_MSG_DEFAULT,
   type StatusMsgs,
 } from './Config'
+import { AtalhosPanel } from './AtalhosPanel'
 
 type BlocoAnexo = {
   id: string
@@ -44,7 +45,7 @@ const FASES = [
 
 const STATUS_TAB = {
   id: 'status_pedido',
-  label: 'Status',
+  label: 'Status Pedido',
   hint: 'Msgs enviadas no WhatsApp ao mover o card no kanban (recebido → finalização). Prefixo automático: Pedido #N:',
 } as const
 
@@ -54,7 +55,17 @@ const AUTO_TAB = {
   hint: 'Regras e fluxos nomeados que você monta para a empresa.',
 } as const
 
-type AbaFluxo = (typeof FASES)[number]['id'] | typeof STATUS_TAB.id | typeof AUTO_TAB.id
+const ATALHOS_TAB = {
+  id: 'atalhos',
+  label: 'Atalhos',
+  hint: 'Respostas rápidas da barra na Inbox (chips Encerrar, Saudação curta, Aguarde…).',
+} as const
+
+type AbaFluxo =
+  | (typeof FASES)[number]['id']
+  | typeof STATUS_TAB.id
+  | typeof AUTO_TAB.id
+  | typeof ATALHOS_TAB.id
 
 function IconRobo({ size = 14 }: { size?: number }) {
   return (
@@ -202,20 +213,24 @@ export function AutomacaoPage() {
   const [fonteEmpresaId, setFonteEmpresaId] = useState('')
   const [fonteAutos, setFonteAutos] = useState<{ id: string; titulo: string; ativo: boolean }[]>([])
   const [fonteAutoId, setFonteAutoId] = useState('')
+  const [atalhosCount, setAtalhosCount] = useState(0)
   const isSuper = getUser()?.perfil === 'super_admin'
   const isStatusTab = faseAtiva === STATUS_TAB.id
   const isAutoTab = faseAtiva === AUTO_TAB.id
-  const isBlocoTab = !isStatusTab && !isAutoTab
+  const isAtalhosTab = faseAtiva === ATALHOS_TAB.id
+  const isBlocoTab = !isStatusTab && !isAutoTab && !isAtalhosTab
 
   async function load() {
-    const [b, a, cfg] = await Promise.all([
+    const [b, a, cfg, at] = await Promise.all([
       api<Bloco[]>('/api/blocos'),
       api<AutomacaoItem[]>('/api/automacoes'),
       api<{ textosJson?: string }>('/api/config'),
+      api<{ id: string }[]>('/api/atalhos').catch(() => [] as { id: string }[]),
     ])
     setBlocos(b)
     setAutomacoes(a)
     setStatusMsgs(parseStatusMsgs(cfg.textosJson))
+    setAtalhosCount(at.length)
   }
 
   useEffect(() => {
@@ -522,11 +537,13 @@ export function AutomacaoPage() {
     <div className="settings-page auto-page">
       <div className="settings-top">
         <div>
-          <h2>{isAutoTab ? 'Automações' : 'Fluxos do bot'}</h2>
+          <h2>{isAutoTab ? 'Automações' : isAtalhosTab ? 'Atalhos' : 'Fluxos do bot'}</h2>
           <p className="muted">
             {isAutoTab
               ? AUTO_TAB.hint
-              : 'Mensagens e anexos que o WhatsApp envia em cada etapa do atendimento.'}
+              : isAtalhosTab
+                ? ATALHOS_TAB.hint
+                : 'Mensagens e anexos que o WhatsApp envia em cada etapa do atendimento.'}
           </p>
         </div>
         <div className="row" style={{ gap: '0.4rem', flexWrap: 'wrap' }}>
@@ -599,6 +616,18 @@ export function AutomacaoPage() {
         </button>
         <button
           type="button"
+          className={isAtalhosTab ? 'on' : ''}
+          onClick={() => {
+            setFaseAtiva(ATALHOS_TAB.id)
+            setShowNew(false)
+            setShowNewAuto(false)
+          }}
+        >
+          {ATALHOS_TAB.label}
+          <span className="tab-count">{atalhosCount}</span>
+        </button>
+        <button
+          type="button"
           className={`auto-tab-robo ${isAutoTab ? 'on' : ''}`}
           onClick={() => {
             setFaseAtiva(AUTO_TAB.id)
@@ -612,20 +641,22 @@ export function AutomacaoPage() {
         </button>
       </div>
 
-      {(msg || erro) && (
+      {(msg || erro) && !isAtalhosTab && (
         <div className="settings-flash">
           {msg && <span className="ok">{msg}</span>}
           {erro && <span className="error">{erro}</span>}
         </div>
       )}
 
-      {!isAutoTab && (
+      {!isAutoTab && !isAtalhosTab && (
         <div className="auto-fase-hint muted">
           {isStatusTab ? STATUS_TAB.hint : FASES.find((f) => f.id === faseAtiva)?.hint}
         </div>
       )}
 
-      {isStatusTab ? (
+      {isAtalhosTab ? (
+        <AtalhosPanel onCount={setAtalhosCount} />
+      ) : isStatusTab ? (
         <div className="auto-list">
           {STATUS_FIELDS.map(({ key, label, hint }) => (
             <StatusMsgEditor

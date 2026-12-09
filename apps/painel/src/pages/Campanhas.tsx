@@ -3,6 +3,29 @@ import { api } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
 import { WaFormattedText } from '../components/WaFormattedText'
 
+/** Envolve a seleção do textarea com marcação WA (*bold* _i_ ~s~ ```mono```). */
+function wrapWaFormat(
+  el: HTMLTextAreaElement | null,
+  value: string,
+  setValue: (v: string) => void,
+  left: string,
+  right: string,
+) {
+  if (!el) return
+  const start = el.selectionStart
+  const end = el.selectionEnd
+  const selected = value.slice(start, end)
+  const inner = selected || ''
+  const next = value.slice(0, start) + left + inner + right + value.slice(end)
+  setValue(next)
+  const cursor = start + left.length
+  const selEnd = cursor + inner.length
+  requestAnimationFrame(() => {
+    el.focus()
+    el.setSelectionRange(cursor, selEnd)
+  })
+}
+
 type Campanha = {
   id: string
   titulo: string
@@ -39,8 +62,9 @@ function fileToDataUrl(file: File): Promise<string> {
 const CAMP_INTERVALO_MIN = 8
 const CAMP_INTERVALO_DEFAULT = 15
 
+/** value -1 = preset "Hoje" (min 0, max 1 dia). */
 const FAIXAS_INATIVIDADE: { value: number; label: string; sugestaoSec: number }[] = [
-  { value: 0, label: 'Qualquer (sem filtro de idade)', sugestaoSec: 15 },
+  { value: -1, label: 'Hoje (ativos nas últimas 24h)', sugestaoSec: 10 },
   { value: 7, label: 'Inativo há mais de 7 dias', sugestaoSec: 12 },
   { value: 30, label: 'Inativo há mais de 1 mês', sugestaoSec: 15 },
   { value: 90, label: 'Inativo há mais de 3 meses', sugestaoSec: 20 },
@@ -50,6 +74,7 @@ const FAIXAS_INATIVIDADE: { value: number; label: string; sugestaoSec: number }[
 
 const FAIXAS_ATE: { value: number; label: string }[] = [
   { value: 0, label: 'Sem limite superior' },
+  { value: 1, label: 'Até 1 dia (hoje)' },
   { value: 90, label: 'Até 3 meses de inatividade' },
   { value: 180, label: 'Até 6 meses de inatividade' },
   { value: 365, label: 'Até 1 ano de inatividade' },
@@ -65,6 +90,7 @@ function parseFiltro(raw?: string) {
         intervaloSec?: number
         inatividadeMinDias?: number
         inatividadeMaxDias?: number | null
+        somenteAceitaPromo?: boolean
       }
     }
   } catch {
@@ -80,13 +106,18 @@ export function CampanhasPage() {
   const [loc, setLoc] = useState<LocDraft>({ lat: '', lng: '', name: '', address: '' })
   const [usarLoc, setUsarLoc] = useState(false)
   const [previewOpen, setPreviewOpen] = useState(false)
-  const [intervaloSec, setIntervaloSec] = useState(CAMP_INTERVALO_DEFAULT)
-  const [inatividadeMinDias, setInatividadeMinDias] = useState(30)
-  const [inatividadeMaxDias, setInatividadeMaxDias] = useState(0)
+  const [intervaloSec, setIntervaloSec] = useState(10)
+  const [inatividadeMinDias, setInatividadeMinDias] = useState(0)
+  const [inatividadeMaxDias, setInatividadeMaxDias] = useState(1)
+  const [somenteAceitaPromo, setSomenteAceitaPromo] = useState(false)
+
+  const faixaSelectValue =
+    inatividadeMinDias === 0 && inatividadeMaxDias === 1 ? -1 : inatividadeMinDias
   const [msg, setMsg] = useState('')
   const [erro, setErro] = useState('')
   const [busy, setBusy] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
+  const corpoRef = useRef<HTMLTextAreaElement>(null)
 
   const locOk = useMemo(() => {
     if (!usarLoc) return false
@@ -175,8 +206,9 @@ export function CampanhasPage() {
             : undefined,
           envio: {
             intervaloSec: gap,
-            inatividadeMinDias,
+            inatividadeMinDias: Math.max(0, inatividadeMinDias),
             inatividadeMaxDias: inatividadeMaxDias > 0 ? inatividadeMaxDias : null,
+            somenteAceitaPromo,
           },
         }),
       })
@@ -185,6 +217,10 @@ export function CampanhasPage() {
       setAnexo(null)
       setUsarLoc(false)
       setLoc({ lat: '', lng: '', name: '', address: '' })
+      setInatividadeMinDias(0)
+      setInatividadeMaxDias(1)
+      setIntervaloSec(10)
+      setSomenteAceitaPromo(false)
       setMsg('Campanha criada (rascunho).')
       await load()
     } catch (err) {
@@ -197,10 +233,17 @@ export function CampanhasPage() {
     const f = parseFiltro(camp?.filtroJson)
     const gap = f.envio?.intervaloSec ?? CAMP_INTERVALO_DEFAULT
     const minD = f.envio?.inatividadeMinDias ?? 0
+    const maxD = f.envio?.inatividadeMaxDias
+    const faixaTxt =
+      minD === 0 && maxD === 1
+        ? 'ativos hoje (≤24h)'
+        : maxD
+          ? `inativo ${minD}–${maxD} dia(s)`
+          : `inativo ≥ ${minD || 0} dia(s)`
     if (
       !confirm(
         `Enviar 1 número por vez (intervalo ${gap}s, mín. ${CAMP_INTERVALO_MIN}s)?\n` +
-          `Filtro: inativo ≥ ${minD || 0} dia(s). Máx. 200 destinatários.`,
+          `Filtro: ${faixaTxt}. Máx. 200 destinatários.`,
       )
     ) {
       return
@@ -244,7 +287,6 @@ export function CampanhasPage() {
       <div className="topbar">
         <div>
           <EditableStoreTitle field="campanhasTitulo" defaultLabel="Campanhas" />
-          <p className="muted">Broadcast para quem aceitou promo. Templates Meta oficiais na próxima fase.</p>
         </div>
       </div>
       <form className="card" style={{ margin: '0 1.25rem 1rem' }} onSubmit={criar}>
@@ -252,17 +294,60 @@ export function CampanhasPage() {
           Título
           <input value={titulo} onChange={(e) => setTitulo(e.target.value)} required />
         </label>
-        <label>
+        <label className="camp-msg-label">
           Mensagem
-          <textarea
-            rows={4}
-            value={corpo}
-            onChange={(e) => setCorpo(e.target.value)}
-            placeholder="Texto da mensagem (opcional se houver anexo ou localização)"
-          />
-          <small className="muted">
-            Formatação WhatsApp: *negrito* · _itálico_ · ~riscado~ · ```mono```
-          </small>
+          <div className="camp-msg-editor">
+            <textarea
+              ref={corpoRef}
+              rows={4}
+              value={corpo}
+              onChange={(e) => setCorpo(e.target.value)}
+              placeholder="Texto da mensagem (opcional se houver anexo ou localização)"
+            />
+            <div className="camp-msg-toolbar" role="toolbar" aria-label="Formatação WhatsApp">
+              <button
+                type="button"
+                className="camp-fmt-btn"
+                title="Negrito (*texto*) — selecione e clique"
+                aria-label="Negrito"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => wrapWaFormat(corpoRef.current, corpo, setCorpo, '*', '*')}
+              >
+                <strong>B</strong>
+              </button>
+              <button
+                type="button"
+                className="camp-fmt-btn"
+                title="Itálico (_texto_) — selecione e clique"
+                aria-label="Itálico"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => wrapWaFormat(corpoRef.current, corpo, setCorpo, '_', '_')}
+              >
+                <em>I</em>
+              </button>
+              <button
+                type="button"
+                className="camp-fmt-btn"
+                title="Riscado (~texto~) — selecione e clique"
+                aria-label="Riscado"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => wrapWaFormat(corpoRef.current, corpo, setCorpo, '~', '~')}
+              >
+                <span className="camp-fmt-strike">S</span>
+              </button>
+              <button
+                type="button"
+                className="camp-fmt-btn"
+                title="Monoespaçado (```texto```) — selecione e clique"
+                aria-label="Monoespaçado"
+                onMouseDown={(e) => e.preventDefault()}
+                onClick={() => wrapWaFormat(corpoRef.current, corpo, setCorpo, '```', '```')}
+              >
+                <code>{'</>'}</code>
+              </button>
+              <span className="camp-fmt-hint muted">Selecione o texto e clique no ícone</span>
+            </div>
+          </div>
         </label>
 
         <div className="camp-attach">
@@ -316,10 +401,17 @@ export function CampanhasPage() {
             <label>
               Público (inatividade)
               <select
-                value={inatividadeMinDias}
+                value={faixaSelectValue}
                 onChange={(e) => {
                   const v = Number(e.target.value)
+                  if (v === -1) {
+                    setInatividadeMinDias(0)
+                    setInatividadeMaxDias(1)
+                    setIntervaloSec(10)
+                    return
+                  }
                   setInatividadeMinDias(v)
+                  if (inatividadeMaxDias === 1) setInatividadeMaxDias(0)
                   const sug = FAIXAS_INATIVIDADE.find((f) => f.value === v)?.sugestaoSec
                   if (sug) setIntervaloSec(Math.max(CAMP_INTERVALO_MIN, sug))
                 }}
@@ -359,22 +451,53 @@ export function CampanhasPage() {
               <small className="muted">Mínimo {CAMP_INTERVALO_MIN}s · sugerido sobe em faixas mais antigas</small>
             </label>
           </div>
+          <label className="pref-row camp-promo-row" style={{ border: 0, padding: '0.55rem 0 0', marginTop: '0.35rem' }}>
+            <span>
+              <strong>Só quem aceita promo</strong>
+              <small className="muted">
+                {somenteAceitaPromo
+                  ? 'Ligado: só contatos marcados como aceitam promo (opt-in).'
+                  : 'Desligado: todos com conversa na faixa escolhida.'}
+              </small>
+            </span>
+            <div
+              className="camp-switch-wrap"
+              title={
+                'Desligado = quem já conversou com a loja, na faixa de inatividade. ' +
+                'Ligado = só quem tem opt-in de promo. Quase ninguém nasce com opt-in marcado.'
+              }
+            >
+              <span className="camp-switch-tip" aria-hidden="true">
+                {somenteAceitaPromo ? 'Só opt-in' : 'Todos na faixa'}
+              </span>
+              <label className="switch">
+                <input
+                  type="checkbox"
+                  checked={somenteAceitaPromo}
+                  onChange={(e) => setSomenteAceitaPromo(e.target.checked)}
+                />
+                <span />
+              </label>
+            </div>
+          </label>
         </div>
 
-        <div className="camp-attach">
-          <label className="pref-row" style={{ border: 0, padding: '0.35rem 0' }}>
+        <div className="camp-attach camp-attach--loc">
+          <label className="pref-row camp-promo-row" style={{ border: 0, padding: '0.35rem 0' }}>
             <span>
               <strong>Localização</strong>
               <small className="muted">Pin no mapa, como no WhatsApp</small>
             </span>
-            <label className="switch" title={usarLoc ? 'Ativo' : 'Inativo'}>
-              <input
-                type="checkbox"
-                checked={usarLoc}
-                onChange={(e) => setUsarLoc(e.target.checked)}
-              />
-              <span />
-            </label>
+            <div className="camp-switch-wrap camp-switch-wrap--solo">
+              <label className="switch" title={usarLoc ? 'Ativo' : 'Inativo'}>
+                <input
+                  type="checkbox"
+                  checked={usarLoc}
+                  onChange={(e) => setUsarLoc(e.target.checked)}
+                />
+                <span />
+              </label>
+            </div>
           </label>
           {usarLoc && (
             <div className="camp-loc-grid">
@@ -463,13 +586,16 @@ export function CampanhasPage() {
                       {f.localizacao ? ' · 📍 localização' : ''}
                     </div>
                     <div className="muted" style={{ fontSize: '0.75rem' }}>
-                      ⏱ {gap}s entre envios · inativo ≥ {minD}d
-                      {maxD ? ` · até ${maxD}d` : ''}
+                      ⏱ {gap}s entre envios ·{' '}
+                      {minD === 0 && maxD === 1
+                        ? 'ativos hoje'
+                        : `inativo ≥ ${minD}d${maxD ? ` · até ${maxD}d` : ''}`}
+                      {f.envio?.somenteAceitaPromo ? ' · só aceitaPromo' : ''}
                     </div>
                   </td>
                   <td>{c.status === 'enviando' ? `enviando… ${c.enviados}` : c.status}</td>
                   <td>
-                    {c.enviados} ok / {c.falhas} falhas
+                    {c.enviados}✅ / {c.falhas}❌
                   </td>
                   <td style={{ whiteSpace: 'nowrap' }}>
                     {c.status === 'rascunho' && (

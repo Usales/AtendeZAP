@@ -61,6 +61,57 @@ type Conversa = {
 
 type InboxAba = 'conversas' | 'atualizacoes' | 'comunidades'
 
+type InboxBucket = 'fora_hora' | 'em_atendimento' | 'em_espera' | 'historico'
+
+const INBOX_SECOES: { id: InboxBucket; label: string }[] = [
+  { id: 'em_espera', label: 'Em espera' },
+  { id: 'em_atendimento', label: 'Em atendimento' },
+  { id: 'fora_hora', label: 'Fora de hora' },
+]
+
+function bucketInbox(c: Conversa): InboxBucket {
+  const tags = c.tags || []
+  const fora = c.estado === 'fora_hora' || tags.includes('fora_hora')
+  if (fora && !c.atendenteId) return 'fora_hora'
+  if (c.atendimentoHumano && c.atendenteId) return 'em_atendimento'
+  if (c.pendentePainel || (c.atendimentoHumano && !c.atendenteId)) return 'em_espera'
+  return 'historico'
+}
+
+function sortInboxRows(rows: Conversa[]) {
+  return [...rows].sort((a, b) => {
+    const fa = a.fixada ? 1 : 0
+    const fb = b.fixada ? 1 : 0
+    if (fb !== fa) return fb - fa
+    const ta = a.ultimaPreviewAt ? new Date(a.ultimaPreviewAt).getTime() : 0
+    const tb = b.ultimaPreviewAt ? new Date(b.ultimaPreviewAt).getTime() : 0
+    if (tb !== ta) return tb - ta
+    return (b.naoLidas ?? 0) - (a.naoLidas ?? 0)
+  })
+}
+
+// ponytail: self-check da classificação exclusiva das filas
+if (import.meta.env.DEV) {
+  const stub = (p: Partial<Conversa>): Conversa =>
+    ({
+      id: 'x',
+      telefone: '1',
+      estado: 'ativo',
+      atendimentoHumano: false,
+      pendentePainel: false,
+      alertaJanela24h: false,
+      janela24hAberta: true,
+      ultimaMsgClienteAt: null,
+      cliente: { nome: null, telefone: '1' },
+      ...p,
+    }) as Conversa
+  console.assert(bucketInbox(stub({ estado: 'fora_hora' })) === 'fora_hora')
+  console.assert(bucketInbox(stub({ tags: ['fora_hora'], atendenteId: 'a', atendimentoHumano: true })) === 'em_atendimento')
+  console.assert(bucketInbox(stub({ pendentePainel: true })) === 'em_espera')
+  console.assert(bucketInbox(stub({ atendimentoHumano: true })) === 'em_espera')
+  console.assert(bucketInbox(stub({})) === 'historico')
+}
+
 type WaComunidade = {
   id: string
   nome: string
@@ -75,6 +126,7 @@ type Mensagem = {
   tipo: string
   texto: string | null
   status: string | null
+  apagadaEm?: string | null
   createdAt: string
   mediaUrl?: string | null
   mediaMime?: string | null
@@ -130,19 +182,51 @@ type WaStatus = {
 const KEEP_LINK_KEY = 'az_manter_ligacao'
 const TAG_PRESETS = ['vip', 'atraso', 'reclamacao', 'fora_hora', 'pedido']
 
+/** Estados WA: pending(relógio) → sent(1✓) → delivered(2✓ cinza) → read(2✓ azul) */
+function tickTitle(status: string | null | undefined) {
+  if (status === 'read') return 'Lida'
+  if (status === 'delivered') return 'Entregue'
+  if (status === 'sent') return 'Enviada'
+  if (status === 'failed') return 'Falhou o envio'
+  return 'Aguardando envio'
+}
+
+function TickClockIcon() {
+  return (
+    <svg className="tick-clock" viewBox="0 0 16 16" width="12" height="12" aria-hidden>
+      <circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" strokeWidth="1.4" />
+      <path
+        d="M8 4.75V8.1l2.35 1.4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.4"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+    </svg>
+  )
+}
+
 function ticks(status: string | null | undefined) {
-  if (status === 'read') return '✓✓'
-  if (status === 'delivered') return '✓✓'
-  if (status === 'sent') return '✓'
-  if (status === 'failed') return '!'
-  return ''
+  if (status === 'read' || status === 'delivered') {
+    return (
+      <>
+        <span>✓</span>
+        <span>✓</span>
+      </>
+    )
+  }
+  if (status === 'sent') return <span>✓</span>
+  if (status === 'failed') return <span>!</span>
+  return <TickClockIcon />
 }
 
 function tickClass(status: string | null | undefined) {
   if (status === 'read') return 'tick read'
   if (status === 'delivered') return 'tick delivered'
   if (status === 'sent') return 'tick sent'
-  return 'tick'
+  if (status === 'failed') return 'tick failed'
+  return 'tick pending'
 }
 
 function IconMore() {
@@ -647,6 +731,7 @@ export function ConversasPage() {
   const [emojiCat, setEmojiCat] = useState<'recentes' | string>('smileys')
   const [emojiRecent, setEmojiRecent] = useState<string[]>(() => loadRecentEmojis())
   const composeTaRef = useRef<HTMLTextAreaElement | null>(null)
+  const sendingRef = useRef(false)
   const emojiItems = useMemo(() => {
     if (emojiCat === 'recentes') return emojiRecent
     return EMOJI_CATS.find((c) => c.id === emojiCat)?.items ?? []
@@ -662,6 +747,7 @@ export function ConversasPage() {
   )
   const inboxDefaultsApplied = useRef(false)
   const [filtrosOpen, setFiltrosOpen] = useState(false)
+  const [listMenuOpen, setListMenuOpen] = useState(false)
   const [roomMenuOpen, setRoomMenuOpen] = useState(false)
   const [erro, setErro] = useState('')
   const [msg, setMsg] = useState('')
@@ -730,14 +816,11 @@ export function ConversasPage() {
     setParams(next)
   }
 
-  function toggleDensity() {
-    setDensity((d) => {
-      const next = (d === 'compact' ? 'comfortable' : 'compact') as 'compact' | 'comfortable'
-      const prefs = { ...loadUiPrefs(), density: next }
-      saveUiPrefs(prefs)
-      setUiPrefs(prefs)
-      return next
-    })
+  function patchConvPrefs(partial: Partial<UiPrefs>) {
+    const prefs = { ...loadUiPrefs(), ...partial }
+    saveUiPrefs(prefs)
+    setUiPrefs(prefs)
+    if (partial.density) setDensity(partial.density)
   }
 
   useEffect(() => {
@@ -837,7 +920,22 @@ export function ConversasPage() {
       }>(`/api/conversas/${id}`)
       const first = loadedFor.current !== id
       if (first) loadedFor.current = id
-      setConv(data.conversa)
+      let conversa = data.conversa
+      // Modo atendente: ao abrir espera/fora de hora → assume (vai p/ Em atendimento)
+      if (loadUiPrefs().modoAtendente) {
+        const b = bucketInbox(conversa)
+        if (b === 'em_espera' || b === 'fora_hora') {
+          try {
+            await api(`/api/conversas/${id}/assumir`, { method: 'POST', body: '{}' })
+            const again = await api<{ conversa: Conversa }>(`/api/conversas/${id}`)
+            conversa = again.conversa
+            void loadLista().catch(() => {})
+          } catch {
+            /* mantém conversa aberta mesmo se assume falhar */
+          }
+        }
+      }
+      setConv(conversa)
       setMensagens((prev) => {
         if (first) return data.mensagens
         const oldest = data.mensagens[0]?.createdAt
@@ -848,7 +946,17 @@ export function ConversasPage() {
       })
       if (first) setHasMore(Boolean(data.hasMore))
       setNotas(data.notas || [])
-      setLista((prev) => prev.map((c) => (c.id === id ? { ...c, naoLidas: 0 } : c)))
+      setLista((prev) =>
+        prev.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                ...conversa,
+                naoLidas: 0,
+              }
+            : c,
+        ),
+      )
     } catch (e) {
       const rows = await loadLista().catch(() => [] as Conversa[])
       const still = rows.find((r) => r.id === id)
@@ -1041,6 +1149,7 @@ export function ConversasPage() {
       if (!t.closest('.item-menu') && !t.closest('.item-more')) setMenuId(null)
       if (!t.closest('.filter-pop') && !t.closest('[data-filter-btn]')) setFiltrosOpen(false)
       if (!t.closest('.room-menu') && !t.closest('[data-room-menu]')) setRoomMenuOpen(false)
+      if (!t.closest('.list-settings-menu') && !t.closest('[data-list-menu]')) setListMenuOpen(false)
     }
     document.addEventListener('click', close)
     return () => document.removeEventListener('click', close)
@@ -1052,19 +1161,7 @@ export function ConversasPage() {
       const inField =
         e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement
 
-      if (inField && e.target instanceof HTMLTextAreaElement) {
-        if (e.key === 'Enter' && !e.shiftKey && prefs.enterEnvia && texto.trim() && sel) {
-          e.preventDefault()
-          void enviar()
-          return
-        }
-        if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && texto.trim() && sel) {
-          e.preventDefault()
-          void enviar()
-          return
-        }
-        return
-      }
+      // Enter no compose fica só no onKeyDown do textarea → form submit (evita double send)
       if (inField) return
 
       if (!prefs.atalhosTeclado) {
@@ -1524,17 +1621,38 @@ export function ConversasPage() {
     for (const [id, p] of Object.entries(pendingRemove)) {
       if (!map.has(id)) map.set(id, p.conversa)
     }
-    // fixadas no topo, depois mais recentes (como WhatsApp)
-    return [...map.values()].sort((a, b) => {
-      const fa = a.fixada ? 1 : 0
-      const fb = b.fixada ? 1 : 0
-      if (fb !== fa) return fb - fa
-      const ta = a.ultimaPreviewAt ? new Date(a.ultimaPreviewAt).getTime() : 0
-      const tb = b.ultimaPreviewAt ? new Date(b.ultimaPreviewAt).getTime() : 0
-      if (tb !== ta) return tb - ta
-      return (b.naoLidas ?? 0) - (a.naoLidas ?? 0)
-    })
-  }, [lista, pendingRemove])
+    let rows = [...map.values()]
+
+    // “Esconder antigas” = some histórico; ficam só filas (espera / atendimento / fora de hora)
+    if (uiPrefs.esconderConversasAntigas) {
+      rows = rows.filter((c) => {
+        if (c.fixada) return true
+        if (c.isCanal || c.isGrupo || c.isWhatsAppOficial) return false
+        return bucketInbox(c) !== 'historico'
+      })
+    }
+
+    return sortInboxRows(rows)
+  }, [lista, pendingRemove, uiPrefs.esconderConversasAntigas])
+
+  const filasAtendente = useMemo(() => {
+    if (!uiPrefs.modoAtendente || aba !== 'conversas') return null
+    const groups: Record<InboxBucket, Conversa[]> = {
+      em_espera: [],
+      em_atendimento: [],
+      fora_hora: [],
+      historico: [],
+    }
+    for (const c of listaExibida) {
+      if (c.isCanal || c.isGrupo || c.isWhatsAppOficial) {
+        groups.historico.push(c)
+        continue
+      }
+      groups[bucketInbox(c)].push(c)
+    }
+    if (uiPrefs.esconderConversasAntigas) groups.historico = []
+    return groups
+  }, [listaExibida, uiPrefs.modoAtendente, uiPrefs.esconderConversasAntigas, aba])
 
   async function toggleFixar(c: Conversa) {
     setMenuId(null)
@@ -1582,6 +1700,9 @@ export function ConversasPage() {
 
   async function enviar(atalhoId?: string) {
     if (!sel) return
+    if (sendingRef.current) return
+    if (!atalhoId && !texto.trim()) return
+    sendingRef.current = true
     setErro('')
     setEmojiOpen(false)
     try {
@@ -1597,6 +1718,8 @@ export function ConversasPage() {
       await loadLista()
     } catch (e) {
       setErro(e instanceof Error ? e.message : 'Erro ao enviar')
+    } finally {
+      sendingRef.current = false
     }
   }
 
@@ -1680,6 +1803,134 @@ export function ConversasPage() {
         online={st === 'online' || st === 'digitando…'}
         size={size}
       />
+    )
+  }
+
+  function renderConversaRow(c: Conversa) {
+    const removing = pendingRemove[c.id]
+    const secsLeft = removing ? Math.max(1, Math.ceil((removing.endsAt - nowTick) / 1000)) : 0
+    const preview = c.isWhatsAppOficial
+      ? 'Conta oficial do WhatsApp'
+      : c.ultimaPreview || telefoneDe(c)
+    const hora = c.isWhatsAppOficial
+      ? ''
+      : c.ultimaPreviewAt
+        ? new Date(c.ultimaPreviewAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+        : ''
+    const unread = (c.naoLidas ?? 0) > 0
+    return (
+      <div
+        key={c.id}
+        className={`appchat-item-wrap ${selectMode ? 'selecting' : ''} ${sel === c.id ? 'active' : ''} ${unread ? 'unread' : ''} ${c.fixada ? 'pinned' : ''} ${selected.has(c.id) ? 'picked' : ''} ${removing ? 'removing' : ''} ${c.isWhatsAppOficial ? 'wa-oficial' : ''}`}
+      >
+        {selectMode && !removing && (
+          <label className="item-check" onClick={(e) => e.stopPropagation()}>
+            <input type="checkbox" checked={selected.has(c.id)} onChange={() => toggleSelect(c.id)} />
+          </label>
+        )}
+        <button
+          type="button"
+          className="appchat-item"
+          onClick={() => {
+            if (!removing) openConv(c.id).catch(() => {})
+          }}
+          disabled={Boolean(removing)}
+        >
+          {c.isCanal || aba === 'atualizacoes' ? (
+            <PeerAvatar foto={fotoDe(c)} className="canal-ava" fallback={<IconCanal />} />
+          ) : c.isGrupo ? (
+            <PeerAvatar foto={fotoDe(c)} className="grupo-ava" fallback={<IconGrupo />} />
+          ) : (
+            <Avatar c={c} />
+          )}
+          <div className="item-body">
+            <div className="item-top">
+              <strong>
+                {c.fixada ? (
+                  <span className="item-pin" title="Fixada" aria-hidden="true">
+                    <IconPin size={12} />
+                  </span>
+                ) : null}
+                <NomeComVerificado c={c} />
+              </strong>
+              {hora && <span className="item-time">{hora}</span>}
+              {unread && !removing && <span className="unread-badge">{c.naoLidas}</span>}
+            </div>
+            {removing ? (
+              <div className="sub remove-hint">Encerrando em {secsLeft}s…</div>
+            ) : (
+              <div className="preview-line">
+                {!c.isWhatsAppOficial && c.ultimaPreviewDir === 'out' && (
+                  <span className={tickClass(c.ultimaPreviewStatus)} title={tickTitle(c.ultimaPreviewStatus)}>
+                    {ticks(c.ultimaPreviewStatus)}
+                  </span>
+                )}
+                <span className="preview-txt">
+                  {!c.isWhatsAppOficial && c.atendenteNome ? `${c.atendenteNome}: ` : ''}
+                  {preview}
+                </span>
+              </div>
+            )}
+          </div>
+        </button>
+        {removing ? (
+          <button
+            type="button"
+            className="item-undo"
+            aria-label="Cancelar"
+            onClick={(e) => {
+              e.stopPropagation()
+              cancelarEncerrar(c.id)
+            }}
+          >
+            ×
+          </button>
+        ) : (
+          <>
+            <button
+              type="button"
+              className="item-more"
+              aria-label="Mais opções"
+              onClick={(e) => {
+                e.stopPropagation()
+                setMenuId(menuId === c.id ? null : c.id)
+              }}
+            >
+              <IconMore />
+            </button>
+            {menuId === c.id && (
+              <div className="item-menu" role="menu">
+                <button type="button" className="item-menu-pin" onClick={() => void toggleFixar(c)}>
+                  <IconPin size={15} />
+                  {c.fixada ? 'Desafixar' : 'Fixar'}
+                </button>
+                <button type="button" onClick={() => encerrarUma(c.id)}>
+                  Encerrar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectMode(true)
+                    setSelected(new Set([c.id]))
+                    setMenuId(null)
+                  }}
+                >
+                  Selecionar
+                </button>
+                <button
+                  type="button"
+                  onClick={() => abrirPopsing(c, c.salvo || c.cliente.salvo ? 'renomear' : 'salvar')}
+                >
+                  {c.salvo || c.cliente.salvo ? 'Renomear' : 'Salvar contato'}
+                </button>
+                <button type="button" onClick={() => toggleBloqueio(c).catch((e) => setErro(e.message))}>
+                  {c.bloqueado || c.cliente.bloqueado ? 'Desbloquear' : 'Bloquear'}
+                </button>
+              </div>
+            )}
+          </>
+        )}
+      </div>
     )
   }
 
@@ -1782,17 +2033,57 @@ export function ConversasPage() {
                     </button>
                   </>
                 )}
-                <button
-                  type="button"
-                  className="head-icon-btn"
-                  title={density === 'compact' ? 'Densidade confortável' : 'Densidade compacta'}
-                  aria-label="Alternar densidade"
-                  onClick={toggleDensity}
-                >
-                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                    <path fill="currentColor" d="M3 5h18v2H3V5zm0 6h18v2H3v-2zm0 6h18v2H3v-2z" />
-                  </svg>
-                </button>
+                <div className="list-settings-wrap">
+                  <button
+                    type="button"
+                    data-list-menu
+                    className={`head-icon-btn ${listMenuOpen ? 'active' : ''}`}
+                    title="Configurações das conversas"
+                    aria-label="Configurações das conversas"
+                    aria-expanded={listMenuOpen}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      setFiltrosOpen(false)
+                      setListMenuOpen((v) => !v)
+                    }}
+                  >
+                    <IconMore />
+                  </button>
+                  {listMenuOpen && (
+                    <div className="list-settings-menu" role="menu" onClick={(e) => e.stopPropagation()}>
+                      <label className="list-settings-row">
+                        <span>
+                          <strong>Esconder conversas antigas</strong>
+                          <small className="muted">Oculta o histórico; ficam só as filas</small>
+                        </span>
+                        <label className="switch" title="Esconder conversas antigas">
+                          <input
+                            type="checkbox"
+                            checked={uiPrefs.esconderConversasAntigas}
+                            onChange={(e) =>
+                              patchConvPrefs({ esconderConversasAntigas: e.target.checked })
+                            }
+                          />
+                          <span />
+                        </label>
+                      </label>
+                      <label className="list-settings-row">
+                        <span>
+                          <strong>Modo atendente</strong>
+                          <small className="muted">Separa Em espera, Em atendimento e Fora de hora</small>
+                        </span>
+                        <label className="switch" title="Modo atendente">
+                          <input
+                            type="checkbox"
+                            checked={uiPrefs.modoAtendente}
+                            onChange={(e) => patchConvPrefs({ modoAtendente: e.target.checked })}
+                          />
+                          <span />
+                        </label>
+                      </label>
+                    </div>
+                  )}
+                </div>
               </div>
             )}
           </div>
@@ -1932,7 +2223,7 @@ export function ConversasPage() {
               ))}
             </div>
           )}
-          {!loadingLista && listaExibida.length === 0 && (
+          {!loadingLista && listaExibida.length === 0 && !filasAtendente && (
             <div className="appchat-list-empty">
               <strong style={{ display: 'block', color: 'var(--ink)', marginBottom: '0.25rem' }}>
                 {aba === 'atualizacoes' ? 'Sem canais' : 'Fila vazia'}
@@ -1942,113 +2233,41 @@ export function ConversasPage() {
                 : 'Nenhuma conversa nesta fila no momento.'}
             </div>
           )}
-          {listaExibida.map((c) => {
-            const removing = pendingRemove[c.id]
-            const secsLeft = removing ? Math.max(1, Math.ceil((removing.endsAt - nowTick) / 1000)) : 0
-            const preview = c.isWhatsAppOficial
-              ? 'Conta oficial do WhatsApp'
-              : c.ultimaPreview || telefoneDe(c)
-            const hora = c.isWhatsAppOficial
-              ? ''
-              : c.ultimaPreviewAt
-                ? new Date(c.ultimaPreviewAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
-                : ''
-            const unread = (c.naoLidas ?? 0) > 0
-            return (
-              <div
-                key={c.id}
-                className={`appchat-item-wrap ${selectMode ? 'selecting' : ''} ${sel === c.id ? 'active' : ''} ${unread ? 'unread' : ''} ${c.fixada ? 'pinned' : ''} ${selected.has(c.id) ? 'picked' : ''} ${removing ? 'removing' : ''} ${c.isWhatsAppOficial ? 'wa-oficial' : ''}`}
-              >
-                {selectMode && !removing && (
-                  <label className="item-check" onClick={(e) => e.stopPropagation()}>
-                    <input type="checkbox" checked={selected.has(c.id)} onChange={() => toggleSelect(c.id)} />
-                  </label>
-                )}
-                <button
-                  type="button"
-                  className="appchat-item"
-                  onClick={() => { if (!removing) openConv(c.id).catch(() => {}) }}
-                  disabled={Boolean(removing)}
-                >
-                  {c.isCanal || aba === 'atualizacoes' ? (
-                    <PeerAvatar
-                      foto={fotoDe(c)}
-                      className="canal-ava"
-                      fallback={<IconCanal />}
-                    />
-                  ) : c.isGrupo ? (
-                    <PeerAvatar
-                      foto={fotoDe(c)}
-                      className="grupo-ava"
-                      fallback={<IconGrupo />}
-                    />
-                  ) : (
-                    <Avatar c={c} />
-                  )}
-                  <div className="item-body">
-                    <div className="item-top">
-                      <strong>
-                        {c.fixada ? (
-                          <span className="item-pin" title="Fixada" aria-hidden="true">
-                            <IconPin size={12} />
-                          </span>
-                        ) : null}
-                        <NomeComVerificado c={c} />
-                      </strong>
-                      {hora && <span className="item-time">{hora}</span>}
-                      {unread && !removing && <span className="unread-badge">{c.naoLidas}</span>}
-                    </div>
-                    {removing ? (
-                      <div className="sub remove-hint">Encerrando em {secsLeft}s…</div>
-                    ) : (
-                      <div className="preview-line">
-                        {!c.isWhatsAppOficial && c.ultimaPreviewDir === 'out' && (
-                          <span className={tickClass(c.ultimaPreviewStatus)}>{ticks(c.ultimaPreviewStatus)}</span>
-                        )}
-                        <span className="preview-txt">
-                          {!c.isWhatsAppOficial && c.atendenteNome ? `${c.atendenteNome}: ` : ''}
-                          {preview}
-                        </span>
+          {filasAtendente
+            ? (
+              <>
+                {INBOX_SECOES.map((sec) => {
+                  const rows = filasAtendente[sec.id]
+                  return (
+                    <div key={sec.id} className="inbox-sec">
+                      <div className="inbox-sec-head" role="heading" aria-level={3}>
+                        {sec.label}
+                        <span className="inbox-sec-count">{rows.length}</span>
                       </div>
+                      {rows.length === 0 ? (
+                        <div className="inbox-sec-empty">Nenhuma</div>
+                      ) : (
+                        rows.map((c) => renderConversaRow(c))
+                      )}
+                    </div>
+                  )
+                })}
+                {!uiPrefs.esconderConversasAntigas && (
+                  <div className="inbox-sec">
+                    <div className="inbox-sec-head" role="heading" aria-level={3}>
+                      Histórico
+                      <span className="inbox-sec-count">{filasAtendente.historico.length}</span>
+                    </div>
+                    {filasAtendente.historico.length === 0 ? (
+                      <div className="inbox-sec-empty">Nenhuma</div>
+                    ) : (
+                      filasAtendente.historico.map((c) => renderConversaRow(c))
                     )}
                   </div>
-                </button>
-                {removing ? (
-                  <button type="button" className="item-undo" aria-label="Cancelar" onClick={(e) => { e.stopPropagation(); cancelarEncerrar(c.id) }}>×</button>
-                ) : (
-                  <>
-                    <button
-                      type="button"
-                      className="item-more"
-                      aria-label="Mais opções"
-                      onClick={(e) => {
-                        e.stopPropagation()
-                        setMenuId(menuId === c.id ? null : c.id)
-                      }}
-                    >
-                      <IconMore />
-                    </button>
-                    {menuId === c.id && (
-                      <div className="item-menu" role="menu">
-                        <button type="button" className="item-menu-pin" onClick={() => void toggleFixar(c)}>
-                          <IconPin size={15} />
-                          {c.fixada ? 'Desafixar' : 'Fixar'}
-                        </button>
-                        <button type="button" onClick={() => encerrarUma(c.id)}>Encerrar</button>
-                        <button type="button" onClick={() => { setSelectMode(true); setSelected(new Set([c.id])); setMenuId(null) }}>Selecionar</button>
-                        <button type="button" onClick={() => abrirPopsing(c, c.salvo || c.cliente.salvo ? 'renomear' : 'salvar')}>
-                          {c.salvo || c.cliente.salvo ? 'Renomear' : 'Salvar contato'}
-                        </button>
-                        <button type="button" onClick={() => toggleBloqueio(c).catch((e) => setErro(e.message))}>
-                          {c.bloqueado || c.cliente.bloqueado ? 'Desbloquear' : 'Bloquear'}
-                        </button>
-                      </div>
-                    )}
-                  </>
                 )}
-              </div>
+              </>
             )
-          })}
+            : listaExibida.map((c) => renderConversaRow(c))}
             </>
           )}
         </div>
@@ -2276,7 +2495,7 @@ export function ConversasPage() {
                   <div key={m.id} className="msg-block">
                     {showDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
                     <div
-                      className={`bubble ${m.direcao === 'out' ? 'out' : 'in'} ${m.mediaUrl && !sticker ? 'has-media' : ''} ${sticker ? 'sticker' : ''} ${emojiOnly ? 'emoji-only' : ''} ${m.tipo === 'blocked_24h' ? 'blocked' : ''} ${m.tipo === 'system' ? 'system' : ''}`}
+                      className={`bubble ${m.direcao === 'out' ? 'out' : 'in'} ${m.mediaUrl && !sticker ? 'has-media' : ''} ${sticker ? 'sticker' : ''} ${emojiOnly ? 'emoji-only' : ''} ${m.tipo === 'blocked_24h' ? 'blocked' : ''} ${m.tipo === 'system' ? 'system' : ''} ${m.apagadaEm ? 'revoked' : ''}`}
                     >
                       {m.direcao === 'in' && m.tipo !== 'system' && m.tipo !== 'blocked_24h' && (
                         <div className="bubble-sender">
@@ -2352,7 +2571,11 @@ export function ConversasPage() {
                       })()}
                       <small>
                         {new Date(m.createdAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
-                        {m.direcao === 'out' && <span className={tickClass(m.status)}> {ticks(m.status)}</span>}
+                        {m.direcao === 'out' && (
+                          <span className={tickClass(m.status)} title={tickTitle(m.status)}>
+                            {ticks(m.status)}
+                          </span>
+                        )}
                         {m.tipo === 'blocked_24h' ? ' · não enviado' : ''}
                       </small>
                     </div>
@@ -2512,10 +2735,12 @@ export function ConversasPage() {
                 placeholder="Mensagem"
                 onKeyDown={(e) => {
                   if (e.key === 'Escape') setEmojiOpen(false)
-                  if (e.key === 'Enter' && !e.shiftKey) {
-                    e.preventDefault()
-                    if (texto.trim()) enviar()
-                  }
+                  if (e.key !== 'Enter' || e.shiftKey) return
+                  const prefs = loadUiPrefs()
+                  const withMod = e.ctrlKey || e.metaKey
+                  if (!prefs.enterEnvia && !withMod) return
+                  e.preventDefault()
+                  if (texto.trim()) e.currentTarget.form?.requestSubmit()
                 }}
               />
               <button className="send-btn" type="submit" disabled={!texto.trim()} aria-label="Enviar">

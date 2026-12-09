@@ -3129,8 +3129,10 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     intervaloSec: number
     /** Só quem está inativo há pelo menos N dias (0 = qualquer). */
     inatividadeMinDias: number
-    /** Opcional: ignora quem está inativo há mais que N dias. */
+    /** Opcional: ignora quem está inativo há mais que N dias (1 = ativos hoje). */
     inatividadeMaxDias: number | null
+    /** Se true, só contatos com aceitaPromo (opt-in). Default: false. */
+    somenteAceitaPromo: boolean
   }
   type CampFiltro = { anexo?: CampAnexo; localizacao?: CampLocal; envio?: CampEnvio }
 
@@ -3153,7 +3155,12 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         ? null
         : Math.max(0, Math.round(Number(raw.inatividadeMaxDias)))
     if (maxD != null && maxD > 0 && maxD < minD) maxD = minD
-    return { intervaloSec, inatividadeMinDias: minD, inatividadeMaxDias: maxD }
+    return {
+      intervaloSec,
+      inatividadeMinDias: minD,
+      inatividadeMaxDias: maxD,
+      somenteAceitaPromo: Boolean(raw?.somenteAceitaPromo),
+    }
   }
 
   function sleepMs(ms: number) {
@@ -3264,12 +3271,15 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     const userId = req.user!.id
     const now = Date.now()
 
+    // Público: DMs não bloqueados com conversa real. aceitaPromo só se pedido no filtro.
+    const soPromo = envio.somenteAceitaPromo
     const candidatos = await prisma.cliente.findMany({
       where: {
         empresaId,
         bloqueado: false,
-        aceitaPromo: true,
+        ...(soPromo ? { aceitaPromo: true } : {}),
         tipoContato: { notIn: ['grupo', 'canal'] },
+        conversas: { some: { empresaId } },
       },
       include: {
         conversas: {
@@ -3279,21 +3289,24 @@ export async function registerPanelRoutes(app: FastifyInstance) {
           orderBy: { updatedAt: 'desc' },
         },
       },
-      take: CAMP_MAX_DEST * 3,
+      take: CAMP_MAX_DEST * 5,
     })
 
     const destinos = candidatos
       .map((c) => {
+        if (isWhatsAppOficial(c.telefone, c.nome) || isLikelyLid(c.telefone)) return null
         const conv = c.conversas[0]
+        if (!conv) return null
         const last =
-          conv?.ultimaMsgClienteAt ||
-          conv?.ultimaPreviewAt ||
-          conv?.updatedAt ||
+          conv.ultimaMsgClienteAt ||
+          conv.ultimaPreviewAt ||
+          conv.updatedAt ||
           c.updatedAt ||
           c.createdAt
         const dias = diasInativo(last, now)
         return { telefone: c.telefone, last, dias }
       })
+      .filter((d): d is { telefone: string; last: Date; dias: number } => d != null)
       .filter((d) => {
         if (envio.inatividadeMinDias > 0 && d.dias < envio.inatividadeMinDias) return false
         if (
@@ -3303,8 +3316,11 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         ) {
           return false
         }
-        // sem conversa (Infinity): só entra se faixa for "qualquer" (min 0)
-        if (!Number.isFinite(d.dias) && envio.inatividadeMinDias > 0) return false
+        // sem data útil (Infinity): só entra se faixa for "qualquer" (min 0 e sem teto)
+        if (!Number.isFinite(d.dias)) {
+          if (envio.inatividadeMinDias > 0) return false
+          if (envio.inatividadeMaxDias != null && envio.inatividadeMaxDias > 0) return false
+        }
         return true
       })
       .sort((a, b) => b.dias - a.dias)
@@ -3312,7 +3328,9 @@ export async function registerPanelRoutes(app: FastifyInstance) {
 
     if (!destinos.length) {
       return reply.code(400).send({
-        error: 'Nenhum destinatário na faixa de inatividade escolhida (aceitaPromo + filtro).',
+        error: soPromo
+          ? 'Nenhum destinatário com aceitaPromo nesta faixa de inatividade.'
+          : 'Nenhum destinatário com conversa nesta faixa de inatividade.',
       })
     }
 
@@ -3441,6 +3459,47 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         corpo: body.corpo,
         tecla: body.tecla || null,
         tipo: 'text',
+      },
+    })
+  })
+
+  app.put('/api/atalhos/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const body = req.body as {
+      fase?: string
+      titulo?: string
+      corpo?: string
+      tecla?: string | null
+      pasta?: string
+    }
+    const row = await prisma.atalho.findFirst({
+      where: {
+        id,
+        empresaId: req.empresaId!,
+        OR: [{ usuarioId: null }, { usuarioId: req.user!.id }],
+      },
+    })
+    if (!row) return reply.code(404).send({ error: 'Atalho não encontrado' })
+    if (row.usuarioId === null && req.user!.perfil === 'atendente') {
+      return reply.code(403).send({ error: 'Sem permissão para editar atalho da empresa' })
+    }
+    const titulo = body.titulo !== undefined ? String(body.titulo).trim() : row.titulo
+    const corpo = body.corpo !== undefined ? String(body.corpo).trim() : row.corpo
+    const fase = body.fase !== undefined ? String(body.fase).trim() : row.fase
+    if (!titulo || !corpo || !fase) {
+      return reply.code(400).send({ error: 'fase, titulo e corpo obrigatórios' })
+    }
+    const teclaRaw = body.tecla !== undefined ? body.tecla : row.tecla
+    const tecla =
+      teclaRaw == null || String(teclaRaw).trim() === '' ? null : String(teclaRaw).trim().slice(0, 1)
+    return prisma.atalho.update({
+      where: { id },
+      data: {
+        fase,
+        titulo,
+        corpo,
+        pasta: body.pasta !== undefined ? String(body.pasta).trim() || 'geral' : row.pasta,
+        tecla,
       },
     })
   })

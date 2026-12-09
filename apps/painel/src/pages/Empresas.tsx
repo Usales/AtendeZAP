@@ -145,8 +145,8 @@ export function EmpresasPage() {
           <h2>Empresas</h2>
           <p className="muted">Cada cliente é um tenant com inbox e WhatsApp próprios.</p>
         </div>
-        <button type="button" className="btn" onClick={() => setShowForm((v) => !v)}>
-          {showForm ? 'Fechar' : 'Nova empresa'}
+        <button type="button" className="btn" onClick={() => setShowForm(true)}>
+          Nova empresa
         </button>
       </div>
 
@@ -178,35 +178,67 @@ export function EmpresasPage() {
       )}
 
       {showForm && (
-        <form className="settings-card" onSubmit={onCreate}>
-          <header><h3>Nova empresa</h3></header>
-          <label>
-            Nome
-            <input
-              value={nome}
-              onChange={(e) => {
-                setNome(e.target.value)
-                if (!slugTouched) setSlug(slugify(e.target.value))
-              }}
-              required
-              placeholder="Ex.: Don Salerno"
-              autoFocus
-            />
-          </label>
-          <label>
-            Identificador
-            <input
-              value={slug}
-              onChange={(e) => {
-                setSlugTouched(true)
-                setSlug(slugify(e.target.value))
-              }}
-              required
-            />
-            <span className="field-hint">Gerado automaticamente a partir do nome</span>
-          </label>
-          <button className="btn" type="submit">Criar empresa</button>
-        </form>
+        <div
+          className="popsing-backdrop"
+          role="presentation"
+          onClick={() => setShowForm(false)}
+        >
+          <form
+            className="popsing"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Nova empresa"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={onCreate}
+          >
+            <div className="perfil-modal-head">
+              <h3>Nova empresa</h3>
+              <button
+                type="button"
+                className="btn-icon-x"
+                aria-label="Fechar"
+                onClick={() => setShowForm(false)}
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                  <path
+                    fill="currentColor"
+                    d="M18.3 5.7a1 1 0 0 0-1.4 0L12 10.6 7.1 5.7a1 1 0 0 0-1.4 1.4l4.9 4.9-4.9 4.9a1 1 0 1 0 1.4 1.4l4.9-4.9 4.9 4.9a1 1 0 0 0 1.4-1.4L13.4 12l4.9-4.9a1 1 0 0 0 0-1.4z"
+                  />
+                </svg>
+              </button>
+            </div>
+            <label className="popsing-field">
+              Nome
+              <input
+                value={nome}
+                onChange={(e) => {
+                  setNome(e.target.value)
+                  if (!slugTouched) setSlug(slugify(e.target.value))
+                }}
+                required
+                placeholder="Ex.: Don Salerno"
+                autoFocus
+              />
+            </label>
+            <label className="popsing-field">
+              Identificador
+              <input
+                value={slug}
+                onChange={(e) => {
+                  setSlugTouched(true)
+                  setSlug(slugify(e.target.value))
+                }}
+                required
+              />
+              <span className="field-hint">Gerado automaticamente a partir do nome</span>
+            </label>
+            <div className="popsing-actions">
+              <button className="btn" type="submit">
+                Criar empresa
+              </button>
+            </div>
+          </form>
+        </div>
       )}
 
       <div className="catalog-toolbar">

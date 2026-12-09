@@ -85,6 +85,8 @@ function Shell({ children }: { children: ReactNode }) {
     inboxTitulo: 'Inbox',
     painelTitulo: 'Painel',
     campanhasTitulo: 'Campanhas',
+    pedidosTitulo: 'Pedidos',
+    conexaoTitulo: 'Conexão',
     lojaTitulo: 'Loja',
     catalogoTitulo: 'Catálogo',
   })
@@ -151,6 +153,8 @@ function Shell({ children }: { children: ReactNode }) {
             inboxTitulo: String(t.inboxTitulo || '').trim() || 'Inbox',
             painelTitulo: String(t.painelTitulo || '').trim() || 'Painel',
             campanhasTitulo: String(t.campanhasTitulo || '').trim() || 'Campanhas',
+            pedidosTitulo: String(t.pedidosTitulo || '').trim() || 'Pedidos',
+            conexaoTitulo: String(t.conexaoTitulo || '').trim() || 'Conexão',
             lojaTitulo: String(t.lojaTitulo || '').trim() || 'Loja',
             catalogoTitulo: String(t.catalogoTitulo || '').trim() || 'Catálogo',
           })
@@ -365,17 +369,17 @@ function Shell({ children }: { children: ReactNode }) {
             <Icon d={I.megaphone} />
             <span className="rail-label">{navLabels.campanhasTitulo}</span>
           </NavLink>
-          <NavLink to="/pedidos" className={linkClass} title="Pedidos">
+          <NavLink to="/pedidos" className={linkClass} title={navLabels.pedidosTitulo}>
             <Icon d={I.orders} />
-            <span className="rail-label">Pedidos</span>
+            <span className="rail-label">{navLabels.pedidosTitulo}</span>
           </NavLink>
           <div className="rail-sep" />
           <div className="rail-section" aria-hidden="true">
             Negócio
           </div>
-          <NavLink to="/whatsapp" className={linkClass} title="Conexão">
+          <NavLink to="/whatsapp" className={linkClass} title={navLabels.conexaoTitulo}>
             <Icon d={I.wa} />
-            <span className="rail-label">Conexão</span>
+            <span className="rail-label">{navLabels.conexaoTitulo}</span>
           </NavLink>
           <NavLink to="/config" className={linkClass} title={navLabels.lojaTitulo}>
             <Icon d={I.store} />

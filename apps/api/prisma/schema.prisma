@@ -195,16 +195,18 @@ model Campanha {
 }
 
 model Mensagem {
-  id            String   @id @default(cuid())
+  id            String    @id @default(cuid())
   empresaId     String
-  telefone      String   @default("")
+  telefone      String    @default("")
   waMessageId   String
   direcao       String // in | out
   tipo          String
   texto         String?
-  status        String? // sent | delivered | read | failed
+  status        String? // pending | sent | delivered | read | failed
   payloadJson   String?
-  createdAt     DateTime @default(now())
+  /** Preenchido no REVOKE (apagar para todos) — conteúdo permanece no painel */
+  apagadaEm     DateTime?
+  createdAt     DateTime  @default(now())
 
   empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
 

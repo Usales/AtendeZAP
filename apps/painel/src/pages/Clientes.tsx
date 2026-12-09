@@ -637,7 +637,28 @@ export function ClientesPage() {
             const editing = editId === c.id && form
             const nomeUser = c.usuario?.nome || 'Sem usuário'
             return (
-              <article key={c.id} className={`empresa-row cliente-row ${c.podeComunicar ? '' : 'off'}`}>
+              <article
+                key={c.id}
+                className={`empresa-row cliente-row ${c.podeComunicar ? '' : 'off'} ${editing ? 'is-editing' : ''}`}
+              >
+                {editing && (
+                  <button
+                    type="button"
+                    className="btn-icon-x cliente-row-close"
+                    aria-label="Fechar"
+                    onClick={() => {
+                      setEditId(null)
+                      setForm(null)
+                    }}
+                  >
+                    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                      <path
+                        fill="currentColor"
+                        d="M18.3 5.7a1 1 0 0 0-1.4 0L12 10.6 7.1 5.7a1 1 0 0 0-1.4 1.4l4.9 4.9-4.9 4.9a1 1 0 1 0 1.4 1.4l4.9-4.9 4.9 4.9a1 1 0 0 0 1.4-1.4L13.4 12l4.9-4.9a1 1 0 0 0 0-1.4z"
+                      />
+                    </svg>
+                  </button>
+                )}
                 <div className="cliente-avatar" aria-hidden>
                   {c.usuario?.hasFoto ? (
                     <UserAvatar
@@ -918,7 +939,23 @@ export function ClientesPage() {
             aria-labelledby="cliente-create-title"
             onClick={(e) => e.stopPropagation()}
           >
-            <h3 id="cliente-create-title">Novo cliente</h3>
+            <div className="perfil-modal-head">
+              <h3 id="cliente-create-title">Novo cliente</h3>
+              <button
+                type="button"
+                className="btn-icon-x"
+                aria-label="Fechar"
+                disabled={saving}
+                onClick={() => setShowCreate(false)}
+              >
+                <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                  <path
+                    fill="currentColor"
+                    d="M18.3 5.7a1 1 0 0 0-1.4 0L12 10.6 7.1 5.7a1 1 0 0 0-1.4 1.4l4.9 4.9-4.9 4.9a1 1 0 1 0 1.4 1.4l4.9-4.9 4.9 4.9a1 1 0 0 0 1.4-1.4L13.4 12l4.9-4.9a1 1 0 0 0 0-1.4z"
+                  />
+                </svg>
+              </button>
+            </div>
             <p className="muted" style={{ marginTop: -4, marginBottom: 12, fontSize: '0.88rem' }}>
               Cria a empresa (tenant), o dono de acesso e os dados de adesão.
             </p>
