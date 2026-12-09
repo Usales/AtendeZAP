@@ -52,7 +52,7 @@ export async function buildApp() {
   app.addHook('onRequest', async (req, reply) => {
     const path = req.url.split('?')[0] ?? ''
     if (!path.startsWith('/api')) return
-    if (path === '/api/public/info') return
+    if (path === '/api/public/info' || path === '/api/events') return
     const ip = clientIp(req as { ip?: string; headers: Record<string, unknown> })
     if (!checkRateLimit(`api:${ip}`, env.rateLimitPerMin)) {
       return reply.code(429).send({ error: 'Muitas requisições. Aguarde um minuto.' })

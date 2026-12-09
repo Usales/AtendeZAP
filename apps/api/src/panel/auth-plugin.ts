@@ -93,7 +93,7 @@ export async function registerAuthRoutes(app: FastifyInstance) {
   app.get('/api/auth/me', { preHandler: [requireAuth] }, async (req) => {
     const row = await prisma.usuarioPainel.findUnique({
       where: { id: req.user!.id },
-      select: { fotoFile: true, aceiteTermosAt: true, aceiteBaileysAt: true },
+      select: { fotoFile: true, aceiteTermosAt: true, aceiteBaileysAt: true, prefsJson: true },
     })
     return {
       user: {
@@ -105,6 +105,35 @@ export async function registerAuthRoutes(app: FastifyInstance) {
         aceiteBaileysAt: row?.aceiteBaileysAt ?? null,
       },
     }
+  })
+
+  app.get('/api/auth/me/prefs', { preHandler: [requireAuth] }, async (req) => {
+    const row = await prisma.usuarioPainel.findUnique({
+      where: { id: req.user!.id },
+      select: { prefsJson: true },
+    })
+    let prefs: Record<string, unknown> = {}
+    try {
+      prefs = JSON.parse(row?.prefsJson || '{}') as Record<string, unknown>
+    } catch {
+      prefs = {}
+    }
+    return { prefs }
+  })
+
+  app.put('/api/auth/me/prefs', { preHandler: [requireAuth] }, async (req, reply) => {
+    const body = req.body as { prefs?: Record<string, unknown> }
+    if (!body.prefs || typeof body.prefs !== 'object') {
+      return reply.code(400).send({ error: 'prefs obrigatório' })
+    }
+    // ponytail: sem schema rígido — painel normaliza no cliente; cap tamanho
+    const raw = JSON.stringify(body.prefs)
+    if (raw.length > 20_000) return reply.code(400).send({ error: 'prefs grande demais' })
+    await prisma.usuarioPainel.update({
+      where: { id: req.user!.id },
+      data: { prefsJson: raw },
+    })
+    return { ok: true }
   })
 
   app.post('/api/auth/me/aceite', { preHandler: [requireAuth] }, async (req, reply) => {

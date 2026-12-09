@@ -12,7 +12,7 @@ import {
 import type { TenantSnap } from './tenant-cache.js'
 import { sendText } from './wa-ui.js'
 import { sendWhatsApp } from './whatsapp-client.js'
-import { isLikelyLid } from './peer-identity.js'
+import { applyPeerNome, isLikelyLid, isNonDmPeer, recallContactName } from './peer-identity.js'
 import {
   handleAutomacaoIncoming,
   pickPrimaryAutomacao,
@@ -40,6 +40,8 @@ function toDigits(telefone: string) {
 }
 
 export async function ensureConversation(tenant: TenantSnap, telefone: string, nome?: string) {
+  const nomeResolved =
+    (nome || recallContactName(tenant.empresaId, telefone) || '').trim() || null
   let cliente = await prisma.cliente.findUnique({
     where: { empresaId_telefone: { empresaId: tenant.empresaId, telefone } },
   })
@@ -48,14 +50,24 @@ export async function ensureConversation(tenant: TenantSnap, telefone: string, n
       data: {
         empresaId: tenant.empresaId,
         telefone,
-        nome: nome ?? null,
+        nome: nomeResolved,
         waLid: isLikelyLid(telefone) ? telefone : null,
       },
     })
-  } else if (nome && !cliente.nome) {
-    cliente = await prisma.cliente.update({ where: { id: cliente.id }, data: { nome } })
-  } else if (isLikelyLid(telefone) && !cliente.waLid) {
-    cliente = await prisma.cliente.update({ where: { id: cliente.id }, data: { waLid: telefone } })
+  } else {
+    if (nomeResolved) {
+      await applyPeerNome(tenant.empresaId, {
+        nome: nomeResolved,
+        telefone,
+        waLid: cliente.waLid,
+      })
+      if (!cliente.nome) {
+        cliente = await prisma.cliente.findUniqueOrThrow({ where: { id: cliente.id } })
+      }
+    }
+    if (isLikelyLid(telefone) && !cliente.waLid) {
+      cliente = await prisma.cliente.update({ where: { id: cliente.id }, data: { waLid: telefone } })
+    }
   }
 
   let conv = await prisma.conversas.findUnique({
@@ -224,6 +236,19 @@ export async function handleIncoming(
   incoming: Incoming,
   profileName?: string,
 ) {
+  // canais / grupos / comunidades: nunca bot, fora de hora ou atendimento automático
+  if (isNonDmPeer(telefone)) return
+  {
+    const digits = telefone.replace(/\D/g, '')
+    const peerTipo = await prisma.cliente.findFirst({
+      where: {
+        empresaId: tenant.empresaId,
+        OR: [{ telefone: digits }, { waLid: digits }],
+      },
+      select: { tipoContato: true },
+    })
+    if (peerTipo?.tipoContato === 'canal' || peerTipo?.tipoContato === 'grupo') return
+  }
   const { cliente, conv } = await ensureConversation(tenant, telefone, profileName)
   const now = Date.now()
   const stale =

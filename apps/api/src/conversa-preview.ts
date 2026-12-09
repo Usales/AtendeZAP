@@ -21,6 +21,7 @@ export async function touchPreview(
   })
   if (!conv) return null
 
+  const inboundAt = opts.dir === 'in' ? { ultimaMsgClienteAt: new Date() } : {}
   const updated = opts.bumpUnread
     ? await prisma.conversas.update({
         where: { id: conv.id },
@@ -32,6 +33,7 @@ export async function touchPreview(
           naoLidas: { increment: 1 },
           pendentePainel: opts.pendente ?? true,
           escondidaPainel: false,
+          ...inboundAt,
         },
       })
     : await prisma.conversas.update({
@@ -43,6 +45,7 @@ export async function touchPreview(
           ultimaPreviewStatus: opts.status ?? null,
           ...(opts.clearUnread ? { naoLidas: 0 } : {}),
           ...(opts.pendente != null ? { pendentePainel: opts.pendente } : {}),
+          ...inboundAt,
         },
       })
 

@@ -65,7 +65,8 @@ export const env = {
   pixBeneficiario: process.env.PIX_BENEFICIARIO || 'Gabriel Henriques Sales',
   maxAtendentes: Number(process.env.MAX_ATENDENTES_PADRAO || 5),
   maxNumeros: Number(process.env.MAX_NUMEROS_WA_PADRAO || 1),
-  rateLimitPerMin: Number(process.env.API_RATE_LIMIT_PER_MIN || 180),
+  // Inbox + WhatsApp fazem vários polls; 180/min estoura fácil no painel.
+  rateLimitPerMin: Number(process.env.API_RATE_LIMIT_PER_MIN || 900),
   donSalerno: {
     phoneNumberId: process.env.DON_SALERNO_PHONE_NUMBER_ID ?? 'don-salerno-phone-id',
     accessToken: process.env.DON_SALERNO_ACCESS_TOKEN ?? 'don-salerno-token',

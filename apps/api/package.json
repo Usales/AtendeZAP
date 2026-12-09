@@ -10,7 +10,7 @@
     "start:prod": "tsx src/index.ts",
     "db:push": "prisma db push",
     "db:seed": "tsx prisma/seed.ts",
-    "test": "tsx --test tests/signature.test.ts && tsx --test tests/webhook-flow.test.ts && tsx --test tests/order-flow.test.ts && tsx --test tests/conversas-panel.test.ts && tsx --test tests/horario.test.ts && tsx --test tests/comando-direto.test.ts && tsx --test tests/quiz-preco.test.ts && tsx --test tests/history-sync.test.ts",
+    "test": "tsx --test tests/signature.test.ts && tsx --test tests/webhook-flow.test.ts && tsx --test tests/order-flow.test.ts && tsx --test tests/conversas-panel.test.ts && tsx --test tests/horario.test.ts && tsx --test tests/comando-direto.test.ts && tsx --test tests/quiz-preco.test.ts && tsx --test tests/history-sync.test.ts && tsx --test tests/pending-menu.test.ts && tsx --test tests/peer-identity.test.ts",
     "simulate:webhook": "tsx scripts/simulate-webhook.ts"
   },
   "dependencies": {

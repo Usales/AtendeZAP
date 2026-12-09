@@ -119,7 +119,7 @@ describe('painel conversas etapa 4', () => {
     assert.ok(out)
   })
 
-  it('encerrar esconde da lista e bloquear marca cliente', async () => {
+  it('encerrar mantém a conversa na lista e bloquear marca cliente', async () => {
     const t = await tenantByPhoneNumberId(env.donSalerno.phoneNumberId)
     await handleIncoming(t!, phone, { kind: 'text', text: 'atendente' })
     const conv = await prisma.conversas.findUniqueOrThrow({
@@ -145,7 +145,9 @@ describe('painel conversas etapa 4', () => {
     })
     assert.equal(end.statusCode, 200)
     const after = await prisma.conversas.findUniqueOrThrow({ where: { id: conv.id } })
-    assert.equal(after.escondidaPainel, true)
+    assert.equal(after.escondidaPainel, false)
+    assert.equal(after.atendimentoHumano, false)
+    assert.equal(after.estado, 'idle')
 
     const list = await app.inject({
       method: 'GET',
@@ -154,7 +156,7 @@ describe('painel conversas etapa 4', () => {
     })
     assert.equal(list.statusCode, 200)
     const rows = list.json() as { id: string }[]
-    assert.equal(rows.some((r) => r.id === conv.id), false)
+    assert.equal(rows.some((r) => r.id === conv.id), true)
 
     await app.inject({
       method: 'POST',

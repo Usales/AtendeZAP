@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { api } from '../api'
+import { api, authFetchHeaders, getUser } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
 import { UserAvatar } from '../EditPerfilModal'
 
@@ -22,9 +22,37 @@ type Dash = {
   whatsapp: { status: string; phoneE164: string | null; msgsMes: number }
 }
 
+async function baixarRelatorioAtendente(atendenteId: string) {
+  const res = await fetch(`/api/dashboard/atendentes/${atendenteId}/relatorio?dias=30`, {
+    credentials: 'include',
+    headers: authFetchHeaders(),
+  })
+  if (res.status === 401) {
+    window.location.href = '/login'
+    throw new Error('Não autenticado')
+  }
+  if (!res.ok) {
+    const data = (await res.json().catch(() => ({}))) as { error?: string }
+    throw new Error(data.error || `Erro ${res.status}`)
+  }
+  const blob = await res.blob()
+  const cd = res.headers.get('Content-Disposition') || ''
+  const m = /filename="([^"]+)"/.exec(cd)
+  const filename = m?.[1] || `relatorio_${atendenteId}.txt`
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  a.click()
+  URL.revokeObjectURL(url)
+}
+
 export function DashboardPage() {
   const [d, setD] = useState<Dash | null>(null)
   const [erro, setErro] = useState('')
+  const [baixando, setBaixando] = useState<string | null>(null)
+  const me = getUser()
+  const podeBaixarTodos = me?.perfil === 'dono' || me?.perfil === 'super_admin'
 
   useEffect(() => {
     api<Dash>('/api/dashboard')
@@ -77,27 +105,58 @@ export function DashboardPage() {
             <tr>
               <th>Atendente</th>
               <th>Conversas</th>
+              <th>Relatório</th>
             </tr>
           </thead>
           <tbody>
-            {d.porAtendente.map((p) => (
-              <tr key={p.atendenteId || 'fila'}>
-                <td>
-                  <div className="dash-atendente">
-                    <UserAvatar
-                      userId={p.atendenteId}
-                      nome={p.nome}
-                      fotoUrl={p.fotoUrl}
-                      hasFoto={Boolean(p.fotoUrl)}
-                    />
-                    <span>{p.nome}</span>
-                  </div>
-                </td>
-                <td>{p.conversas}</td>
-              </tr>
-            ))}
+            {d.porAtendente.map((p) => {
+              const pode =
+                Boolean(p.atendenteId) &&
+                (podeBaixarTodos || me?.id === p.atendenteId)
+              return (
+                <tr key={p.atendenteId || 'fila'}>
+                  <td>
+                    <div className="dash-atendente">
+                      <UserAvatar
+                        userId={p.atendenteId}
+                        nome={p.nome}
+                        fotoUrl={p.fotoUrl}
+                        hasFoto={Boolean(p.fotoUrl)}
+                      />
+                      <span>{p.nome}</span>
+                    </div>
+                  </td>
+                  <td>{p.conversas}</td>
+                  <td>
+                    {pode ? (
+                      <button
+                        type="button"
+                        className="btn ghost"
+                        disabled={baixando === p.atendenteId}
+                        onClick={async () => {
+                          if (!p.atendenteId) return
+                          setBaixando(p.atendenteId)
+                          try {
+                            await baixarRelatorioAtendente(p.atendenteId)
+                          } catch (e) {
+                            setErro(e instanceof Error ? e.message : 'Falha no download')
+                          } finally {
+                            setBaixando(null)
+                          }
+                        }}
+                      >
+                        {baixando === p.atendenteId ? 'Gerando…' : 'Baixar (30d)'}
+                      </button>
+                    ) : (
+                      <span className="muted">—</span>
+                    )}
+                  </td>
+                </tr>
+              )
+            })}
           </tbody>
         </table>
+        {erro && <p className="muted" style={{ color: 'var(--danger, #c44)', marginTop: '0.75rem' }}>{erro}</p>}
       </div>
     </div>
   )

@@ -72,6 +72,7 @@ model UsuarioPainel {
   perfil       String // super_admin | dono | atendente
   fotoFile     String?
   fotoMime     String?
+  prefsJson    String   @default("{}") // preferências de UI sincronizadas
   aceiteTermosAt  DateTime?
   aceiteBaileysAt DateTime?
   onlineAt     DateTime?
@@ -95,7 +96,7 @@ model Cliente {
   waLid          String? // dígitos do @lid
   nome           String?
   empresaNome    String? // empresa do contato (texto livre)
-  tipoContato    String   @default("humano") // humano | robo | lead | outro
+  tipoContato    String   @default("humano") // humano | robo | lead | outro | canal | grupo
   salvo          Boolean  @default(false)
   fotoUrl        String?
   ultimoEndereco String?
@@ -133,6 +134,7 @@ model Conversas {
   pendentePainel       Boolean  @default(false)
   alertaJanela24h      Boolean  @default(false)
   escondidaPainel      Boolean  @default(false)
+  fixada               Boolean  @default(false)
   createdAt            DateTime @default(now())
   updatedAt            DateTime @updatedAt
 
@@ -145,6 +147,7 @@ model Conversas {
   @@index([empresaId, atendimentoHumano])
   @@index([empresaId, pendentePainel])
   @@index([empresaId, escondidaPainel])
+  @@index([empresaId, fixada])
   @@index([empresaId, atendenteId])
 }
 

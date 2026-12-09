@@ -144,7 +144,14 @@ export function WhatsAppPage() {
           </div>
           {msg && <p className="ok">{msg}</p>}
           {erro && <p className="error">{erro}</p>}
-          {wa?.lastError && wa.status !== 'open' && <p className="error">{wa.lastError}</p>}
+          {wa?.lastError &&
+            wa.status !== 'open' &&
+            wa.status !== 'qr' &&
+            wa.status !== 'connecting' &&
+            // Baileys/técnico: nunca mostrar (conflict, restart required, Stream Errored…)
+            !/stream errored|connection (terminated|closed|lost)|restart required|conflict|boom/i.test(
+              wa.lastError,
+            ) && <p className="muted">{wa.lastError}</p>}
         </div>
 
         <div className="card">

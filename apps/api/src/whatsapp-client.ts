@@ -1,6 +1,7 @@
 import { env } from './config.js'
 import { prisma } from './db.js'
 import { isBaileysOpen, sendBaileysText } from './baileys/manager.js'
+import { isNonDmPeer } from './peer-identity.js'
 import type { TenantSnap } from './tenant-cache.js'
 
 export type SendResult = { id: string; dryRun?: boolean; blocked24h?: boolean }
@@ -89,6 +90,23 @@ export async function sendWhatsApp(
   const { assertOutboundAllowed } = await import('./billing.js')
   await assertOutboundAllowed(tenant.empresaId)
   const telefone = to.replace(/\D/g, '')
+  if (isNonDmPeer(to) || isNonDmPeer(telefone)) {
+    // silencioso: bot/fora de hora não devem cair em canal/grupo
+    return { id: `skip.nondm.${Date.now()}`, dryRun: true }
+  }
+  {
+    const { prisma } = await import('./db.js')
+    const peer = await prisma.cliente.findFirst({
+      where: {
+        empresaId: tenant.empresaId,
+        OR: [{ telefone }, { waLid: telefone }],
+      },
+      select: { tipoContato: true },
+    })
+    if (peer?.tipoContato === 'canal' || peer?.tipoContato === 'grupo') {
+      return { id: `skip.nondm.${Date.now()}`, dryRun: true }
+    }
+  }
   // Preferência: sessão QR (Baileys) aberta
   if (isBaileysOpen(tenant.empresaId)) {
     if (payload.type === 'location' && payload.location && typeof payload.location === 'object') {
@@ -152,7 +170,7 @@ export async function sendWhatsApp(
           (s.rows ?? []).map((r) => ({ id: r.id, title: r.title, description: r.description })),
         )
       }
-      if (choices.length) setPendingChoices(tenant.empresaId, telefone, choices)
+      if (choices.length) await setPendingChoices(tenant.empresaId, telefone, choices)
     }
     const r = await sendBaileysText(tenant.empresaId, telefone, plain)
     await bumpOutboundCount(tenant.empresaId)
@@ -233,13 +251,16 @@ export async function sendFromPanel(
   tenant: TenantSnap,
   to: string,
   texto: string,
+  opts?: { panelUserId?: string | null },
 ): Promise<SendResult & { queuedAlert?: boolean }> {
   const { assertOutboundAllowed } = await import('./billing.js')
   await assertOutboundAllowed(tenant.empresaId)
   const telefone = to.replace(/\D/g, '')
 
   if (isBaileysOpen(tenant.empresaId)) {
-    const r = await sendBaileysText(tenant.empresaId, telefone, texto)
+    const r = await sendBaileysText(tenant.empresaId, telefone, texto, {
+      panelUserId: opts?.panelUserId,
+    })
     await bumpOutboundCount(tenant.empresaId)
     return r
   }

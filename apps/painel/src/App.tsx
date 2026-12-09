@@ -15,6 +15,7 @@ import { DashboardPage } from './pages/Dashboard'
 import { CampanhasPage } from './pages/Campanhas'
 import { MensalidadePage } from './pages/Mensalidade'
 import { SuporteChatPage } from './pages/SuporteChat'
+import { PreferenciasPage } from './pages/Preferencias'
 import { AvatarImg, EditPerfilModal } from './EditPerfilModal'
 import { AceiteModal } from './AceiteModal'
 import {
@@ -24,6 +25,7 @@ import {
   AvisoWhatsappPage,
   SuportePage,
 } from './pages/Legal'
+import { applyUiPrefs, loadUiPrefs, normalizeUiPrefs, saveUiPrefs, type UiPrefs } from './ui-prefs'
 
 type Counts = { andamento: number; foraHora: number }
 type WaBrief = { status: string }
@@ -53,6 +55,8 @@ const I = {
   menu:
     'M3 6h18v2H3V6zm0 5h18v2H3v-2zm0 5h18v2H3v-2z',
   gear: 'M19.1 12.9a7.5 7.5 0 0 0 .1-1.8l2-1.5-2-3.4-2.4.9a7.4 7.4 0 0 0-1.5-.9L14.8 2h-4l-.5 2.6c-.5.2-1 .5-1.5.9l-2.4-.9-2 3.4 2 1.5a7.5 7.5 0 0 0 0 1.8l-2 1.5 2 3.4 2.4-.9c.5.4 1 .7 1.5.9l.5 2.6h4l.5-2.6c.5-.2 1-.5 1.5-.9l2.4.9 2-3.4-2-1.5zM12 15.5A3.5 3.5 0 1 1 12 8a3.5 3.5 0 0 1 0 7.5z',
+  robot:
+    'M12 2a2 2 0 0 1 2 2v1h3a3 3 0 0 1 3 3v2h1a1 1 0 1 1 0 2h-1v2a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-2H3a1 1 0 1 1 0-2h1V8a3 3 0 0 1 3-3h3V4a2 2 0 0 1 2-2zm-3.2 8.2a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 0 0 0-2.6zm6.4 0a1.3 1.3 0 1 0 0 2.6 1.3 1.3 0 0 0 0-2.6zM9 15.2h6a.8.8 0 0 1 0 1.6H9a.8.8 0 0 1 0-1.6z',
   building:
     'M12 7V3H2v18h20V7H12zM6 19H4v-2h2v2zm0-4H4v-2h2v2zm0-4H4V9h2v2zm0-4H4V5h2v2zm4 12H8v-2h2v2zm0-4H8v-2h2v2zm0-4H8V9h2v2zm0-4H8V5h2v2zm10 12h-8v-2h2v-2h-2v-2h2v-2h-2V9h8v10zm-2-8h-2v2h2v-2zm0 4h-2v2h2v-2z',
   users:
@@ -103,6 +107,14 @@ function Shell({ children }: { children: ReactNode }) {
         if (!r.user) return
         const next = patchUser(r.user)
         if (next) setUser(next)
+      })
+      .catch(() => {})
+    // merge preferencias da conta (se existirem) por cima do local
+    api<{ prefs: Partial<UiPrefs> }>('/api/auth/me/prefs')
+      .then((r) => {
+        if (!r.prefs || !Object.keys(r.prefs).length) return
+        const merged = normalizeUiPrefs({ ...loadUiPrefs(), ...r.prefs })
+        saveUiPrefs(merged)
       })
       .catch(() => {})
   }, [])
@@ -345,6 +357,9 @@ function Shell({ children }: { children: ReactNode }) {
             <span className="rail-label">Pedidos</span>
           </NavLink>
           <div className="rail-sep" />
+          <div className="rail-section" aria-hidden="true">
+            Negócio
+          </div>
           <NavLink to="/whatsapp" className={linkClass} title="Conexão">
             <Icon d={I.wa} />
             <span className="rail-label">Conexão</span>
@@ -358,7 +373,7 @@ function Shell({ children }: { children: ReactNode }) {
             <span className="rail-label">{navLabels.catalogoTitulo}</span>
           </NavLink>
           <NavLink to="/automacao" className={linkClass} title="Fluxos">
-            <Icon d={I.gear} />
+            <Icon d={I.robot} />
             <span className="rail-label">Fluxos</span>
           </NavLink>
           <NavLink to="/mensalidade" className={linkClass} title="Mensalidade">
@@ -368,6 +383,14 @@ function Shell({ children }: { children: ReactNode }) {
           <NavLink to="/suporte-chat" className={linkClass} title="Suporte">
             <Icon d={I.support} />
             <span className="rail-label">Suporte</span>
+          </NavLink>
+          <div className="rail-sep" />
+          <div className="rail-section" aria-hidden="true">
+            Sistema
+          </div>
+          <NavLink to="/preferencias" className={linkClass} title="Configuração">
+            <Icon d={I.gear} />
+            <span className="rail-label">Configuração</span>
           </NavLink>
           {user?.perfil === 'super_admin' && (
             <>
@@ -446,6 +469,10 @@ function Private({ children }: { children: ReactNode }) {
 }
 
 export function App() {
+  useEffect(() => {
+    applyUiPrefs()
+  }, [])
+
   return (
     <Routes>
       <Route path="/login" element={<LoginPage />} />
@@ -467,6 +494,7 @@ export function App() {
       <Route path="/automacao/:id/montar" element={<Private><MontarAutomacaoPage /></Private>} />
       <Route path="/mensalidade" element={<Private><MensalidadePage /></Private>} />
       <Route path="/suporte-chat" element={<Private><SuporteChatPage /></Private>} />
+      <Route path="/preferencias" element={<Private><PreferenciasPage /></Private>} />
       <Route path="/empresas" element={<Private><EmpresasPage /></Private>} />
       <Route path="/clientes" element={<Private><ClientesPage /></Private>} />
       <Route path="*" element={<Navigate to="/" replace />} />

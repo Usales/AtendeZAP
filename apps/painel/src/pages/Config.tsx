@@ -19,10 +19,10 @@ type Config = {
   lng?: number | null
 }
 
-type StatusKey = 'novo' | 'preparo' | 'saiu' | 'pronto' | 'entregue' | 'cancelado'
-type StatusMsgs = Record<StatusKey, string>
+export type StatusKey = 'novo' | 'preparo' | 'saiu' | 'pronto' | 'entregue' | 'cancelado'
+export type StatusMsgs = Record<StatusKey, string>
 
-const STATUS_MSG_DEFAULT: StatusMsgs = {
+export const STATUS_MSG_DEFAULT: StatusMsgs = {
   novo: 'Recebemos seu pedido e já vamos preparar!',
   preparo: 'Seu pedido entrou em preparo.',
   saiu: 'Seu pedido saiu para entrega!',
@@ -31,16 +31,16 @@ const STATUS_MSG_DEFAULT: StatusMsgs = {
   cancelado: 'Seu pedido foi cancelado. Qualquer dúvida, digite *atendente*.',
 }
 
-const STATUS_FIELDS: { key: StatusKey; label: string }[] = [
-  { key: 'novo', label: 'Novo' },
-  { key: 'preparo', label: 'Em preparo' },
-  { key: 'saiu', label: 'Saiu para entrega' },
-  { key: 'pronto', label: 'Pronto (retirada)' },
-  { key: 'entregue', label: 'Entregue' },
-  { key: 'cancelado', label: 'Cancelado' },
+export const STATUS_FIELDS: { key: StatusKey; label: string; hint: string }[] = [
+  { key: 'novo', label: 'Recebido', hint: 'Quando o pedido entra no kanban' },
+  { key: 'preparo', label: 'Em preparo', hint: 'Situação: preparando' },
+  { key: 'saiu', label: 'Saiu para entrega', hint: 'Situação: a caminho' },
+  { key: 'pronto', label: 'Pronto (retirada)', hint: 'Situação: aguardando retirada' },
+  { key: 'entregue', label: 'Finalização (entregue)', hint: 'Mensagem de conclusão' },
+  { key: 'cancelado', label: 'Cancelado', hint: 'Quando o pedido é cancelado' },
 ]
 
-function parseTextos(raw?: string | null): Record<string, unknown> {
+export function parseTextos(raw?: string | null): Record<string, unknown> {
   try {
     const p = JSON.parse(raw || '{}') as unknown
     return p && typeof p === 'object' ? (p as Record<string, unknown>) : {}
@@ -49,7 +49,7 @@ function parseTextos(raw?: string | null): Record<string, unknown> {
   }
 }
 
-function parseStatusMsgs(textosJson?: string | null): StatusMsgs {
+export function parseStatusMsgs(textosJson?: string | null): StatusMsgs {
   const t = parseTextos(textosJson)
   const raw = t.pedidoStatusMsgs
   const src =

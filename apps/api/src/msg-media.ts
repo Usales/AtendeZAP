@@ -59,6 +59,55 @@ export function parseMsgMedia(payloadJson: string | null | undefined): MsgMediaM
   }
 }
 
+export type MsgSenderMeta = { nome: string; telefone: string }
+
+export function parseMsgSender(payloadJson: string | null | undefined): MsgSenderMeta | null {
+  try {
+    const p = JSON.parse(payloadJson || '{}') as { sender?: { nome?: string; telefone?: string } }
+    const nome = (p.sender?.nome || '').trim()
+    const telefone = (p.sender?.telefone || '').replace(/\D/g, '')
+    if (!nome && !telefone) return null
+    return { nome, telefone }
+  } catch {
+    return null
+  }
+}
+
+/** Mescla `{ sender }` no payload sem apagar media/outros campos. */
+export function withMsgSender(
+  payloadJson: string | null | undefined,
+  sender: MsgSenderMeta | null | undefined,
+): string | null {
+  if (!sender?.nome && !sender?.telefone) return payloadJson ?? null
+  let base: Record<string, unknown> = {}
+  try {
+    base = payloadJson ? (JSON.parse(payloadJson) as Record<string, unknown>) : {}
+  } catch {
+    base = {}
+  }
+  base.sender = {
+    nome: (sender.nome || '').trim().slice(0, 120),
+    telefone: (sender.telefone || '').replace(/\D/g, '').slice(0, 20),
+  }
+  return JSON.stringify(base)
+}
+
 export function msgMediaUrl(mensagemId: string) {
   return `/api/mensagens/${mensagemId}/media`
+}
+
+/** Grava media no payload sem apagar sender/outros campos. */
+export function withMsgMedia(
+  payloadJson: string | null | undefined,
+  media: MsgMediaMeta,
+): string {
+  let base: Record<string, unknown> = {}
+  try {
+    base = payloadJson ? (JSON.parse(payloadJson) as Record<string, unknown>) : {}
+  } catch {
+    base = {}
+  }
+  base.media = media
+  delete base.mediaStatus
+  return JSON.stringify(base)
 }

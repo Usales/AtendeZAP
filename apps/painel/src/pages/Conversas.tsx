@@ -1,10 +1,16 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, authFetchHeaders, getEmpresaId, openEvents } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
+import { EMOJI_CATS, loadRecentEmojis, pushRecentEmoji } from '../emoji-data'
 import { UserAvatar } from '../EditPerfilModal'
-
-const DENSITY_KEY = 'az_density'
+import {
+  loadUiPrefs,
+  playNotifBeep,
+  saveUiPrefs,
+  setOpenInboxConversaId,
+  type UiPrefs,
+} from '../ui-prefs'
 
 type Conversa = {
   id: string
@@ -21,6 +27,8 @@ type Conversa = {
   statusTexto?: string
   bloqueado?: boolean
   isLid?: boolean
+  isCanal?: boolean
+  isGrupo?: boolean
   waLid?: string | null
   empresaNome?: string | null
   tipoContato?: string
@@ -34,6 +42,7 @@ type Conversa = {
   ultimaPreviewStatus?: string | null
   atendenteId?: string | null
   atendenteNome?: string | null
+  fixada?: boolean
   ultimaMsgClienteAt: string | null
   cliente: {
     id?: string
@@ -48,6 +57,16 @@ type Conversa = {
   }
 }
 
+type InboxAba = 'conversas' | 'atualizacoes' | 'comunidades'
+
+type WaComunidade = {
+  id: string
+  nome: string
+  participantes: number
+  anuncios: boolean
+  fotoUrl?: string | null
+}
+
 type Mensagem = {
   id: string
   direcao: string
@@ -58,6 +77,8 @@ type Mensagem = {
   mediaUrl?: string | null
   mediaMime?: string | null
   mediaNome?: string | null
+  remetenteNome?: string | null
+  remetenteTelefone?: string | null
 }
 
 type Nota = {
@@ -130,12 +151,61 @@ function IconMore() {
   )
 }
 
+function IconPin({ size = 16 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+      <path fill="currentColor" d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z" />
+    </svg>
+  )
+}
+
 function IconAttach() {
   return (
     <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
       <path fill="currentColor" d="M16.5 6.5v10.2a4.5 4.5 0 0 1-9 0V6.1a2.9 2.9 0 0 1 5.8 0v9.7a1.3 1.3 0 0 1-2.6 0V7.2h1.5v8.6a2.8 2.8 0 0 0 5.6 0V6.1a4.4 4.4 0 0 0-8.8 0v10.6a5.9 5.9 0 0 0 11.8 0V6.5h-1.5z" />
     </svg>
   )
+}
+
+function IconEmoji() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-3.2 8.2a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4zm6.4 0a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4zM12 17.2c-2.2 0-4.1-1.2-5-3h10c-.9 1.8-2.8 3-5 3z"
+      />
+    </svg>
+  )
+}
+
+function IconRecent({ size = 16 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8zm.5-13H11v6l5.2 3.1.8-1.3-4.5-2.7z"
+      />
+    </svg>
+  )
+}
+
+function splitEmojis(s: string): string[] {
+  const Seg = (Intl as unknown as { Segmenter?: new (l?: string, o?: { granularity: string }) => { segment: (t: string) => Iterable<{ segment: string }> } }).Segmenter
+  if (Seg) {
+    return [...new Seg(undefined, { granularity: 'grapheme' }).segment(s)]
+      .map((x) => x.segment)
+      .filter((g) => g.trim() && (/\p{Extended_Pictographic}/u.test(g) || /\p{Emoji_Presentation}/u.test(g)))
+  }
+  return Array.from(s).filter((g) => /\p{Extended_Pictographic}/u.test(g))
+}
+
+/** Texto só com 1–3 emojis (bolha grande estilo WA). */
+function isEmojiOnlyText(text: string) {
+  const t = text.trim()
+  if (!t || t.length > 24) return false
+  if (/[A-Za-z0-9\u00C0-\u024F]/.test(t)) return false
+  const parts = splitEmojis(t)
+  return parts.length > 0 && parts.length <= 3
 }
 
 function IconSearch() {
@@ -150,6 +220,46 @@ function IconSend() {
   return (
     <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
       <path fill="currentColor" d="M2 21 23 12 2 3v7l15 2-15 2v7z" />
+    </svg>
+  )
+}
+
+function IconAbaConversas() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <path fill="currentColor" d="M4 4h11a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H9l-4 3v-3H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm13 5h1a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-1v2l-3-2.2H11.5" />
+    </svg>
+  )
+}
+
+function IconAbaAtualizacoes() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <path fill="currentColor" d="M12 3a7 7 0 0 1 7 7c0 2.4-1.2 4.5-3 5.7V18a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-2.3A7 7 0 0 1 12 3zm-2 17h4v1a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1v-1z" />
+    </svg>
+  )
+}
+
+function IconAbaComunidades() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <path fill="currentColor" d="M8.5 13a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7zm7-1a3 3 0 1 1 0-6 3 3 0 0 1 0 6zM3 19.2C3 16.5 6.1 15 8.5 15s5.5 1.5 5.5 4.2V20H3v-.8zM14 20v-.6c0-1.5.6-2.7 1.6-3.5.9-.6 2.1-.9 3.4-.9 2.1 0 5 1.2 5 3.5V20H14z" />
+    </svg>
+  )
+}
+
+function IconCanal() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <path fill="currentColor" d="M12 3 4.5 6.2v5.1C4.5 16.1 7.7 20.3 12 21.5c4.3-1.2 7.5-5.4 7.5-10.2V6.2L12 3zm0 2.1 5.5 2.3v4c0 3.7-2.4 7-5.5 8.1-3.1-1.1-5.5-4.4-5.5-8.1v-4L12 5.1z" />
+    </svg>
+  )
+}
+
+function IconGrupo() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <path fill="currentColor" d="M8.5 13a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7zm7-1a3 3 0 1 1 0-6 3 3 0 0 1 0 6zM3 19.2C3 16.5 6.1 15 8.5 15s5.5 1.5 5.5 4.2V20H3v-.8zM14 20v-.6c0-1.5.6-2.7 1.6-3.5.9-.6 2.1-.9 3.4-.9 2.1 0 5 1.2 5 3.5V20H14z" />
     </svg>
   )
 }
@@ -177,36 +287,54 @@ function iniciais(nome: string) {
     .join('')
 }
 
+/** Cache de blob por URL — evita piscar iniciais a cada poll da inbox. */
+const authBlobCache = new Map<string, string>()
+
 function useAuthBlobUrl(url: string | null | undefined) {
-  const [src, setSrc] = useState<string | null>(null)
+  const [src, setSrc] = useState<string | null>(() => {
+    if (!url) return null
+    if (url.startsWith('data:') || /^https?:\/\//i.test(url)) return url
+    return authBlobCache.get(url) ?? null
+  })
   const [failed, setFailed] = useState(false)
 
   useEffect(() => {
-    setFailed(false)
-    setSrc(null)
-    if (!url) return
-    if (url.startsWith('data:') || /^https?:\/\//i.test(url)) {
-      setSrc(url)
+    if (!url) {
+      setSrc(null)
+      setFailed(false)
       return
     }
-    let objectUrl = ''
+    if (url.startsWith('data:') || /^https?:\/\//i.test(url)) {
+      setSrc(url)
+      setFailed(false)
+      return
+    }
+    const cached = authBlobCache.get(url)
+    if (cached) {
+      setSrc(cached)
+      setFailed(false)
+      return
+    }
+    // não zera src antigo → mantém foto enquanto busca (sem flash de iniciais)
+    setFailed(false)
     let cancelled = false
     ;(async () => {
       const res = await fetch(url, { headers: authFetchHeaders(), credentials: 'include' })
       if (!res.ok || cancelled) {
-        if (!cancelled) setFailed(true)
+        if (!cancelled && !authBlobCache.has(url)) setFailed(true)
         return
       }
       const blob = await res.blob()
       const type = (res.headers.get('content-type') || blob.type || '').split(';')[0]!.trim()
-      objectUrl = URL.createObjectURL(type ? new Blob([blob], { type }) : blob)
+      const objectUrl = URL.createObjectURL(type ? new Blob([blob], { type }) : blob)
+      authBlobCache.set(url, objectUrl)
       if (!cancelled) setSrc(objectUrl)
     })().catch(() => {
-      if (!cancelled) setFailed(true)
+      if (!cancelled && !authBlobCache.has(url)) setFailed(true)
     })
     return () => {
       cancelled = true
-      if (objectUrl) URL.revokeObjectURL(objectUrl)
+      // ponytail: não revoke — cache global; upgrade = LRU se memória apertar
     }
   }, [url])
 
@@ -224,12 +352,29 @@ function ChatAvatar({
   online: boolean
   size?: 'sm'
 }) {
-  const { src, failed, setFailed } = useAuthBlobUrl(foto)
-  const showImg = Boolean(src) && !failed
+  const { src } = useAuthBlobUrl(foto)
+  // com foto carregada: mantém; iniciais só se nunca houve src
   return (
     <div className={`appchat-ava ${online ? 'online' : ''} ${size || ''}`}>
-      {showImg ? <img src={src!} alt="" onError={() => setFailed(true)} /> : iniciais(nome)}
+      {src ? <img src={src} alt="" /> : iniciais(nome)}
       {online && <span className="dot-online" />}
+    </div>
+  )
+}
+
+function PeerAvatar({
+  foto,
+  className,
+  fallback,
+}: {
+  foto: string | null
+  className?: string
+  fallback: ReactNode
+}) {
+  const { src } = useAuthBlobUrl(foto)
+  return (
+    <div className={`appchat-ava ${className || ''}`} aria-hidden="true">
+      {src ? <img src={src} alt="" /> : fallback}
     </div>
   )
 }
@@ -244,7 +389,134 @@ function mediaElementSrc(url: string) {
   return `${u.pathname}${u.search}`
 }
 
-function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; nome: string | null }) {
+const URL_SPLIT_RE = /(https?:\/\/[^\s<>"'`]+)/gi
+
+function formatTelBr(digits: string) {
+  const d = digits.replace(/\D/g, '')
+  if (d.length >= 12 && d.startsWith('55')) {
+    const rest = d.slice(2)
+    if (rest.length === 11) return `+55 ${rest.slice(0, 2)} ${rest.slice(2, 7)}-${rest.slice(7)}`
+    if (rest.length === 10) return `+55 ${rest.slice(0, 2)} ${rest.slice(2, 6)}-${rest.slice(6)}`
+  }
+  return d ? `+${d}` : ''
+}
+
+/** Links clicáveis; http:// em vermelho (não seguro). */
+function LinkifiedText({ text }: { text: string }) {
+  const parts = text.split(URL_SPLIT_RE)
+  return (
+    <>
+      {parts.map((part, i) => {
+        if (!/^https?:\/\//i.test(part)) return <span key={i}>{part}</span>
+        const clean = part.replace(/[),.;:!?\]>]+$/g, '')
+        const trail = part.slice(clean.length)
+        const insecure = /^http:\/\//i.test(clean)
+        return (
+          <span key={i}>
+            <a
+              href={clean}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={insecure ? 'msg-link insecure' : 'msg-link'}
+              title={insecure ? 'HTTP — conexão não totalmente segura' : undefined}
+            >
+              {clean}
+            </a>
+            {trail}
+          </span>
+        )
+      })}
+    </>
+  )
+}
+
+function MediaLightbox({
+  src,
+  nome,
+  onClose,
+}: {
+  src: string
+  nome: string
+  onClose: () => void
+}) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose])
+
+  return (
+    <div className="media-lightbox" role="dialog" aria-modal="true" aria-label="Imagem" onClick={onClose}>
+      <button type="button" className="media-lightbox-x" aria-label="Fechar" onClick={onClose}>
+        ×
+      </button>
+      <a
+        className="media-lightbox-dl"
+        href={src}
+        download={nome || 'imagem.jpg'}
+        onClick={(e) => e.stopPropagation()}
+      >
+        Baixar
+      </a>
+      <img src={src} alt={nome || ''} onClick={(e) => e.stopPropagation()} />
+    </div>
+  )
+}
+
+function isStickerMsg(tipo?: string | null, mime?: string | null, nome?: string | null) {
+  if ((tipo || '').toLowerCase() === 'sticker') return true
+  const nomeL = (nome || '').toLowerCase()
+  if (nomeL.startsWith('sticker.')) return true
+  return (mime || '').toLowerCase().includes('webp') && nomeL.includes('sticker')
+}
+
+function AudioBubble({
+  src,
+  type,
+  onError,
+  autoplay,
+}: {
+  src: string
+  type?: string
+  onError: () => void
+  autoplay?: boolean
+}) {
+  const ref = useRef<HTMLAudioElement | null>(null)
+  useEffect(() => {
+    if (!autoplay || !ref.current) return
+    void ref.current.play().catch(() => {})
+  }, [autoplay, src])
+  return (
+    <audio
+      ref={ref}
+      className="bubble-media-audio"
+      controls
+      preload={autoplay ? 'auto' : 'metadata'}
+      onError={onError}
+    >
+      <source src={src} type={type} />
+      Seu navegador não reproduz este áudio.
+    </audio>
+  )
+}
+
+function BubbleMedia({
+  url,
+  mime,
+  nome,
+  sticker,
+  onOpenImage,
+  autoplay,
+}: {
+  url: string
+  mime: string | null
+  nome: string | null
+  sticker?: boolean
+  onOpenImage?: (src: string, nome: string) => void
+  autoplay?: boolean
+}) {
   const mimeL = (mime || '').toLowerCase().split(';')[0]!.trim()
   const nomeL = (nome || '').toLowerCase()
   const isImg =
@@ -271,10 +543,12 @@ function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; no
       ? 'audio/ogg; codecs=opus'
       : mimeL || undefined
     return (
-      <audio className="bubble-media-audio" controls preload="metadata" onError={() => setFailed(true)}>
-        <source src={mediaElementSrc(url)} type={type} />
-        Seu navegador não reproduz este áudio.
-      </audio>
+      <AudioBubble
+        src={mediaElementSrc(url)}
+        type={type}
+        autoplay={autoplay}
+        onError={() => setFailed(true)}
+      />
     )
   }
   if (isVideo) {
@@ -294,9 +568,13 @@ function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; no
   }
   if (isImg) {
     return (
-      <a className="bubble-media" href={src} target="_blank" rel="noreferrer">
+      <button
+        type="button"
+        className={`bubble-media ${sticker ? 'sticker' : ''}`}
+        onClick={() => onOpenImage?.(src, nome || (sticker ? 'sticker.webp' : 'imagem.jpg'))}
+      >
         <img src={src} alt={nome || ''} onError={() => setFailed(true)} />
-      </a>
+      </button>
     )
   }
   return (
@@ -309,25 +587,47 @@ function BubbleMedia({ url, mime, nome }: { url: string; mime: string | null; no
 export function ConversasPage() {
   const [params, setParams] = useSearchParams()
   const modo = params.get('fila') === 'fora' ? 'fora' : 'andamento'
+  const aba: InboxAba =
+    params.get('aba') === 'atualizacoes'
+      ? 'atualizacoes'
+      : params.get('aba') === 'comunidades'
+        ? 'comunidades'
+        : 'conversas'
   const [lista, setLista] = useState<Conversa[]>([])
   const [loadingLista, setLoadingLista] = useState(true)
   const [loadingSala, setLoadingSala] = useState(false)
   const [countsFila, setCountsFila] = useState({ andamento: 0, fora: 0 })
+  const [comunidades, setComunidades] = useState<WaComunidade[]>([])
+  const [comunidadesOk, setComunidadesOk] = useState(false)
+  const [comunidadesCache, setComunidadesCache] = useState(false)
   const [sel, setSel] = useState<string | null>(null)
-  const [density, setDensity] = useState<'compact' | 'comfortable'>(() =>
-    localStorage.getItem(DENSITY_KEY) === 'comfortable' ? 'comfortable' : 'compact',
-  )
+  const [uiPrefs, setUiPrefs] = useState<UiPrefs>(() => loadUiPrefs())
+  const [density, setDensity] = useState<'compact' | 'comfortable'>(() => loadUiPrefs().density)
   const [mensagens, setMensagens] = useState<Mensagem[]>([])
+  const [hasMore, setHasMore] = useState(false)
+  const loadedFor = useRef<string | null>(null)
+  const loadingOlder = useRef(false)
   const [notas, setNotas] = useState<Nota[]>([])
   const [conv, setConv] = useState<Conversa | null>(null)
   const [texto, setTexto] = useState('')
+  const [emojiOpen, setEmojiOpen] = useState(false)
+  const [emojiCat, setEmojiCat] = useState<'recentes' | string>('smileys')
+  const [emojiRecent, setEmojiRecent] = useState<string[]>(() => loadRecentEmojis())
+  const composeTaRef = useRef<HTMLTextAreaElement | null>(null)
+  const emojiItems = useMemo(() => {
+    if (emojiCat === 'recentes') return emojiRecent
+    return EMOJI_CATS.find((c) => c.id === emojiCat)?.items ?? []
+  }, [emojiCat, emojiRecent])
   const [notaTxt, setNotaTxt] = useState('')
   const [atalhos, setAtalhos] = useState<Atalho[]>([])
   const [atalhoPasta, setAtalhoPasta] = useState('todas')
   const [atendentes, setAtendentes] = useState<Atendente[]>([])
   const [busca, setBusca] = useState('')
   const [filtroTag, setFiltroTag] = useState('')
-  const [filtroModo, setFiltroModo] = useState<'todos' | 'humano' | 'bot' | 'naoLidas'>('todos')
+  const [filtroModo, setFiltroModo] = useState<'todos' | 'humano' | 'bot' | 'naoLidas'>(
+    () => loadUiPrefs().inboxFiltro,
+  )
+  const inboxDefaultsApplied = useRef(false)
   const [filtrosOpen, setFiltrosOpen] = useState(false)
   const [roomMenuOpen, setRoomMenuOpen] = useState(false)
   const [erro, setErro] = useState('')
@@ -337,7 +637,11 @@ export function ConversasPage() {
   const [selected, setSelected] = useState<Set<string>>(new Set())
   const [popsing, setPopsing] = useState<PopsingState | null>(null)
   const [popsingBusy, setPopsingBusy] = useState(false)
+  const [lightbox, setLightbox] = useState<{ src: string; nome: string } | null>(null)
+  const [perfilOpen, setPerfilOpen] = useState(false)
+  const [limparBusy, setLimparBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
+  const [rebaixando, setRebaixando] = useState<string | null>(null)
   const [qrOpen, setQrOpen] = useState(false)
   const [wa, setWa] = useState<WaStatus | null>(null)
   const [waBusy, setWaBusy] = useState(false)
@@ -354,43 +658,122 @@ export function ConversasPage() {
   const fileRef = useRef<HTMLInputElement>(null)
   const selRef = useRef<string | null>(null)
   const selectModeRef = useRef(false)
+  const listaRef = useRef<Conversa[]>([])
   selRef.current = sel
   selectModeRef.current = selectMode
+  listaRef.current = lista
 
   function setFila(fila: 'andamento' | 'fora') {
-    if (fila === 'fora') setParams({ fila: 'fora' })
-    else setParams({})
+    const next = new URLSearchParams(params)
+    next.delete('aba')
+    if (fila === 'fora') next.set('fila', 'fora')
+    else next.delete('fila')
+    setParams(next)
+  }
+
+  function setAba(nextAba: InboxAba) {
+    const next = new URLSearchParams(params)
+    if (nextAba === 'conversas') next.delete('aba')
+    else next.set('aba', nextAba)
+    if (nextAba !== 'conversas') next.delete('fila')
+    setSel(null)
+    setConv(null)
+    setMensagens([])
+    setHasMore(false)
+    loadedFor.current = null
+    setSelectMode(false)
+    setSelected(new Set())
+    setMenuId(null)
+    setLista([])
+    setComunidades([])
+    setLoadingLista(true)
+    setParams(next)
   }
 
   function toggleDensity() {
     setDensity((d) => {
-      const next = d === 'compact' ? 'comfortable' : 'compact'
-      localStorage.setItem(DENSITY_KEY, next)
+      const next = (d === 'compact' ? 'comfortable' : 'compact') as 'compact' | 'comfortable'
+      const prefs = { ...loadUiPrefs(), density: next }
+      saveUiPrefs(prefs)
+      setUiPrefs(prefs)
       return next
     })
   }
 
+  useEffect(() => {
+    function onPrefs(e: Event) {
+      const next = (e as CustomEvent<UiPrefs>).detail || loadUiPrefs()
+      setUiPrefs(next)
+      setDensity(next.density)
+    }
+    window.addEventListener('az-ui-prefs', onPrefs)
+    return () => window.removeEventListener('az-ui-prefs', onPrefs)
+  }, [])
+
+  useEffect(() => {
+    setOpenInboxConversaId(sel)
+    return () => setOpenInboxConversaId(null)
+  }, [sel])
+
+  useEffect(() => {
+    if (inboxDefaultsApplied.current) return
+    if (params.get('aba') || params.get('fila')) {
+      inboxDefaultsApplied.current = true
+      return
+    }
+    const p = loadUiPrefs()
+    inboxDefaultsApplied.current = true
+    if (p.inboxAba !== 'conversas') setAba(p.inboxAba)
+  }, [])
+
+  async function loadComunidades() {
+    setLoadingLista(true)
+    try {
+      const data = await api<{ connected: boolean; items: WaComunidade[]; cached?: boolean }>(
+        '/api/whatsapp/comunidades',
+      )
+      setComunidadesOk(Boolean(data.connected))
+      setComunidadesCache(Boolean(data.cached) && !data.connected)
+      setComunidades(data.items || [])
+    } catch {
+      setComunidadesOk(false)
+      setComunidadesCache(false)
+      setComunidades([])
+    } finally {
+      setLoadingLista(false)
+    }
+  }
+
   async function loadLista(qOverride?: string) {
+    if (aba === 'comunidades') {
+      await loadComunidades()
+      return [] as Conversa[]
+    }
     const qsParams = new URLSearchParams()
-    if (modo === 'fora') qsParams.set('filtro', 'janela24h')
+    if (aba === 'atualizacoes') qsParams.set('escopo', 'canais')
+    else if (modo === 'fora') qsParams.set('filtro', 'janela24h')
     const q = qOverride ?? busca
     if (q.trim()) qsParams.set('q', q.trim())
-    if (filtroTag) qsParams.set('tag', filtroTag)
-    if (filtroModo === 'humano') qsParams.set('filtro', 'humano')
-    if (filtroModo === 'bot') qsParams.set('filtro', 'bot')
-    if (filtroModo === 'naoLidas') qsParams.set('naoLidas', '1')
+    if (aba === 'conversas') {
+      if (filtroTag) qsParams.set('tag', filtroTag)
+      if (filtroModo === 'humano') qsParams.set('filtro', 'humano')
+      if (filtroModo === 'bot') qsParams.set('filtro', 'bot')
+      if (filtroModo === 'naoLidas') qsParams.set('naoLidas', '1')
+    }
     const qs = qsParams.toString()
     setLoadingLista(true)
     try {
-      const [rows, all, fora] = await Promise.all([
-        api<Conversa[]>(`/api/conversas${qs ? `?${qs}` : ''}`),
-        api<Conversa[]>('/api/conversas').catch(() => [] as Conversa[]),
-        api<Conversa[]>('/api/conversas?filtro=janela24h').catch(() => [] as Conversa[]),
-      ])
-      setCountsFila({
-        andamento: all.length,
-        fora: fora.length,
-      })
+      const rows = await api<Conversa[]>(`/api/conversas${qs ? `?${qs}` : ''}`)
+      if (aba === 'conversas') {
+        const [all, fora] = await Promise.all([
+          api<Conversa[]>('/api/conversas').catch(() => [] as Conversa[]),
+          api<Conversa[]>('/api/conversas?filtro=janela24h').catch(() => [] as Conversa[]),
+        ])
+        setCountsFila({
+          andamento: all.length,
+          fora: fora.length,
+        })
+      }
       setLista(rows)
       return rows
     } finally {
@@ -409,11 +792,24 @@ export function ConversasPage() {
     setErro('')
     setLoadingSala(true)
     try {
-      const data = await api<{ conversa: Conversa; mensagens: Mensagem[]; notas?: Nota[] }>(
-        `/api/conversas/${id}`,
-      )
+      const data = await api<{
+        conversa: Conversa
+        mensagens: Mensagem[]
+        notas?: Nota[]
+        hasMore?: boolean
+      }>(`/api/conversas/${id}`)
+      const first = loadedFor.current !== id
+      if (first) loadedFor.current = id
       setConv(data.conversa)
-      setMensagens(data.mensagens)
+      setMensagens((prev) => {
+        if (first) return data.mensagens
+        const oldest = data.mensagens[0]?.createdAt
+        const older = oldest ? prev.filter((m) => m.createdAt < oldest) : []
+        const byId = new Map(older.map((m) => [m.id, m]))
+        for (const m of data.mensagens) byId.set(m.id, m)
+        return [...byId.values()].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      })
+      if (first) setHasMore(Boolean(data.hasMore))
       setNotas(data.notas || [])
       setLista((prev) => prev.map((c) => (c.id === id ? { ...c, naoLidas: 0 } : c)))
     } catch (e) {
@@ -431,10 +827,55 @@ export function ConversasPage() {
     }
   }
 
+  async function loadOlder() {
+    const id = selRef.current
+    const oldest = mensagens[0]
+    if (!id || !oldest || !hasMore || loadingOlder.current) return
+    loadingOlder.current = true
+    const el = logRef.current
+    const prevH = el?.scrollHeight ?? 0
+    try {
+      const data = await api<{ mensagens: Mensagem[]; hasMore?: boolean }>(
+        `/api/conversas/${id}?before=${oldest.id}`,
+      )
+      if (selRef.current !== id) return
+      setHasMore(Boolean(data.hasMore))
+      setMensagens((prev) => {
+        const ids = new Set(prev.map((m) => m.id))
+        const older = data.mensagens.filter((m) => !ids.has(m.id))
+        return [...older, ...prev]
+      })
+      requestAnimationFrame(() => {
+        if (el) el.scrollTop = el.scrollHeight - prevH
+      })
+    } catch {
+      /* mantém o que já está na tela */
+    } finally {
+      loadingOlder.current = false
+    }
+  }
+
+  useEffect(() => {
+    if (!emojiOpen) return
+    const onDoc = (e: MouseEvent) => {
+      const t = e.target as HTMLElement | null
+      if (t?.closest('.emoji-wrap')) return
+      setEmojiOpen(false)
+    }
+    document.addEventListener('mousedown', onDoc)
+    return () => document.removeEventListener('mousedown', onDoc)
+  }, [emojiOpen])
+
+  useEffect(() => {
+    setEmojiOpen(false)
+  }, [sel])
+
   useEffect(() => {
     setSel(null)
     setConv(null)
     setMensagens([])
+    setHasMore(false)
+    loadedFor.current = null
     setSelectMode(false)
     setSelected(new Set())
     setMenuId(null)
@@ -450,23 +891,22 @@ export function ConversasPage() {
         const id = selRef.current
         if (id) openConv(id).catch(() => {})
         if (name === 'inbox') {
-          const d = data as { dir?: string; naoLidas?: number }
+          const d = data as {
+            dir?: string
+            naoLidas?: number
+            conversaId?: string
+            nome?: string
+            preview?: string
+          }
           if (d.dir === 'in' && (d.naoLidas ?? 0) > 0) {
-            try {
-              // ponytail: WebAudio beep; upgrade = arquivo custom no config
-              const Ctx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
-              const ctx = new Ctx()
-              const o = ctx.createOscillator()
-              const g = ctx.createGain()
-              o.connect(g)
-              g.connect(ctx.destination)
-              o.frequency.value = 880
-              g.gain.value = 0.04
-              o.start()
-              o.stop(ctx.currentTime + 0.08)
-            } catch {
-              /* ignore */
-            }
+            const fromList = d.conversaId
+              ? listaRef.current.find((c) => c.id === d.conversaId)
+              : undefined
+            playNotifBeep({
+              conversaId: d.conversaId || null,
+              title: d.nome || fromList?.nomeExibicao || fromList?.telefoneFmt || 'Nova mensagem',
+              body: d.preview || 'Mensagem recebida',
+            })
           }
         }
       }
@@ -504,19 +944,21 @@ export function ConversasPage() {
       clearInterval(poll)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modo])
+  }, [modo, aba])
 
   useEffect(() => {
+    if (aba === 'comunidades') return
     const t = setTimeout(() => {
       loadLista().catch(() => {})
     }, 280)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [busca, filtroTag, filtroModo])
+  }, [busca, filtroTag, filtroModo, aba])
 
+  const tailId = mensagens[mensagens.length - 1]?.id
   useEffect(() => {
     if (logRef.current) logRef.current.scrollTop = logRef.current.scrollHeight
-  }, [mensagens])
+  }, [tailId, sel])
 
   useEffect(() => {
     function close(e: MouseEvent) {
@@ -531,13 +973,74 @@ export function ConversasPage() {
 
   useEffect(() => {
     function onKey(e: KeyboardEvent) {
-      if (e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement) {
+      const prefs = loadUiPrefs()
+      const inField =
+        e.target instanceof HTMLTextAreaElement || e.target instanceof HTMLInputElement
+
+      if (inField && e.target instanceof HTMLTextAreaElement) {
+        if (e.key === 'Enter' && !e.shiftKey && prefs.enterEnvia && texto.trim() && sel) {
+          e.preventDefault()
+          void enviar()
+          return
+        }
         if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && texto.trim() && sel) {
           e.preventDefault()
           void enviar()
+          return
         }
         return
       }
+      if (inField) return
+
+      if (!prefs.atalhosTeclado) {
+        if (e.altKey && e.key.length === 1) {
+          const a = atalhos.find((x) => (x.tecla || '').toLowerCase() === e.key.toLowerCase())
+          if (a && sel) {
+            e.preventDefault()
+            void enviar(a.id)
+          }
+        }
+        return
+      }
+
+      if (e.key === 'Escape') {
+        if (emojiOpen) {
+          setEmojiOpen(false)
+          return
+        }
+        if (lightbox) {
+          setLightbox(null)
+          return
+        }
+        if (perfilOpen) {
+          setPerfilOpen(false)
+          return
+        }
+        if (roomMenuOpen) {
+          setRoomMenuOpen(false)
+          return
+        }
+        if (sel) {
+          setSel(null)
+          setConv(null)
+          setMensagens([])
+        }
+        return
+      }
+
+      if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && aba !== 'comunidades') {
+        e.preventDefault()
+        const ids = listaExibida.map((c) => c.id)
+        if (!ids.length) return
+        const idx = sel ? ids.indexOf(sel) : -1
+        const next =
+          e.key === 'ArrowDown'
+            ? ids[Math.min(ids.length - 1, Math.max(0, idx + 1))]
+            : ids[Math.max(0, idx <= 0 ? 0 : idx - 1)]
+        if (next) void openConv(next)
+        return
+      }
+
       if (e.altKey && e.key.length === 1) {
         const a = atalhos.find((x) => (x.tecla || '').toLowerCase() === e.key.toLowerCase())
         if (a && sel) {
@@ -590,6 +1093,7 @@ export function ConversasPage() {
 
   function abrirPopsing(c: Conversa, mode: 'salvar' | 'renomear') {
     setMenuId(null)
+    setPerfilOpen(false)
     setPopsing({
       conversaId: c.id,
       mode,
@@ -599,6 +1103,28 @@ export function ConversasPage() {
       tipoContato: c.tipoContato || c.cliente.tipoContato || 'humano',
       isLid: Boolean(c.isLid),
     })
+  }
+
+  async function limparConversaMsgs() {
+    if (!conv) return
+    if (
+      loadUiPrefs().confirmLimpar &&
+      !window.confirm('Limpar todas as mensagens desta conversa no painel? (não apaga no WhatsApp do celular)')
+    ) {
+      return
+    }
+    setLimparBusy(true)
+    try {
+      await api(`/api/conversas/${conv.id}/limpar`, { method: 'POST', body: '{}' })
+      setMensagens([])
+      setMsg('Conversa limpa no painel.')
+      setPerfilOpen(false)
+      await loadLista()
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha ao limpar')
+    } finally {
+      setLimparBusy(false)
+    }
   }
 
   function abrirNovoContato() {
@@ -673,8 +1199,10 @@ export function ConversasPage() {
       if (selRef.current) await openConv(selRef.current).catch(() => {})
       if (r.needsRescan) {
         setMsg(
-          'Esta sessão já foi pareada: o WhatsApp não reenvia as conversas antigas. Desconecte e escaneie o QR de novo para puxar todas.',
+          'Para trazer o histórico antigo, escaneie o QR de novo. O celular só reenvia o passado numa sessão nova.',
         )
+        setQrOpen(true)
+        await waConectar(true)
         return
       }
       const parts = [
@@ -714,6 +1242,8 @@ export function ConversasPage() {
   async function waConectar(force: boolean) {
     setWaBusy(true)
     setWaErro('')
+    // limpa erro velho na hora — senão "Connection Terminated" parece travar o modal
+    setWa((cur) => (cur ? { ...cur, lastError: null, status: 'connecting', qrDataUrl: null } : cur))
     try {
       const link = await api<WaStatus>('/api/whatsapp/conectar', {
         method: 'POST',
@@ -722,6 +1252,9 @@ export function ConversasPage() {
       setWa(link)
       if (link.status === 'qr' && link.qrDataUrl) setMsg('QR pronto — escaneie no celular.')
       else if (link.status === 'open') setMsg('WhatsApp conectado.')
+      else if (link.status === 'close' || link.lastError) {
+        setWaErro(link.lastError || 'Ainda desconectado. Tente Reiniciar para gerar QR novo.')
+      }
       await loadWa()
     } catch (e) {
       setWaErro(e instanceof Error ? e.message : 'Falha ao conectar')
@@ -797,16 +1330,31 @@ export function ConversasPage() {
   function encerrarUma(id: string) {
     const c = lista.find((x) => x.id === id) || pendingRemove[id]?.conversa
     if (!c) return
+    if (loadUiPrefs().confirmEncerrar && !window.confirm(`Encerrar conversa com ${c.nomeExibicao || c.telefoneFmt || c.telefone}?`)) {
+      return
+    }
     agendarEncerrar(c)
   }
 
   function finalizar() {
     if (!sel || !conv) return
+    if (
+      loadUiPrefs().confirmEncerrar &&
+      !window.confirm(`Encerrar conversa com ${conv.nomeExibicao || conv.telefoneFmt || conv.telefone}?`)
+    ) {
+      return
+    }
     agendarEncerrar(conv)
   }
 
   function encerrarSelecionadas() {
     if (!selected.size) return
+    if (
+      loadUiPrefs().confirmEncerrar &&
+      !window.confirm(`Encerrar ${selected.size} conversa(s) selecionada(s)?`)
+    ) {
+      return
+    }
     const ids = [...selected]
     for (const id of ids) {
       const c = lista.find((x) => x.id === id)
@@ -834,8 +1382,34 @@ export function ConversasPage() {
     for (const [id, p] of Object.entries(pendingRemove)) {
       if (!map.has(id)) map.set(id, p.conversa)
     }
-    return [...map.values()]
+    // fixadas no topo, depois mais recentes (como WhatsApp)
+    return [...map.values()].sort((a, b) => {
+      const fa = a.fixada ? 1 : 0
+      const fb = b.fixada ? 1 : 0
+      if (fb !== fa) return fb - fa
+      const ta = a.ultimaPreviewAt ? new Date(a.ultimaPreviewAt).getTime() : 0
+      const tb = b.ultimaPreviewAt ? new Date(b.ultimaPreviewAt).getTime() : 0
+      if (tb !== ta) return tb - ta
+      return (b.naoLidas ?? 0) - (a.naoLidas ?? 0)
+    })
   }, [lista, pendingRemove])
+
+  async function toggleFixar(c: Conversa) {
+    setMenuId(null)
+    setRoomMenuOpen(false)
+    try {
+      const res = await api<{ conversa: Conversa }>(`/api/conversas/${c.id}/fixar`, {
+        method: 'POST',
+        body: JSON.stringify({ fixada: !c.fixada }),
+      })
+      const next = res.conversa
+      setLista((prev) => prev.map((x) => (x.id === c.id ? { ...x, fixada: next.fixada } : x)))
+      if (conv?.id === c.id) setConv((cur) => (cur ? { ...cur, fixada: next.fixada } : cur))
+      setMsg(next.fixada ? 'Conversa fixada.' : 'Conversa desafixada.')
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha ao fixar')
+    }
+  }
 
   async function toggleBloqueio(c: Conversa) {
     setMenuId(null)
@@ -849,9 +1423,25 @@ export function ConversasPage() {
     await loadLista()
   }
 
+  function insertEmoji(emoji: string) {
+    const ta = composeTaRef.current
+    const start = ta?.selectionStart ?? texto.length
+    const end = ta?.selectionEnd ?? texto.length
+    const next = `${texto.slice(0, start)}${emoji}${texto.slice(end)}`
+    setTexto(next)
+    setEmojiRecent(pushRecentEmoji(emoji))
+    requestAnimationFrame(() => {
+      if (!ta) return
+      ta.focus()
+      const pos = start + emoji.length
+      ta.setSelectionRange(pos, pos)
+    })
+  }
+
   async function enviar(atalhoId?: string) {
     if (!sel) return
     setErro('')
+    setEmojiOpen(false)
     try {
       await assumirSePreciso()
       const res = await api<{ blocked24h?: boolean; message: string }>(`/api/conversas/${sel}/responder`, {
@@ -914,6 +1504,12 @@ export function ConversasPage() {
 
   async function transferir(atendenteId: string | null) {
     if (!sel) return
+    if (loadUiPrefs().confirmTransferir) {
+      const quem = atendenteId
+        ? atendentes.find((a) => a.id === atendenteId)?.nome || 'atendente'
+        : 'a fila'
+      if (!window.confirm(`Transferir conversa para ${quem}?`)) return
+    }
     const updated = await api<Conversa>(`/api/conversas/${sel}/transferir`, {
       method: 'POST',
       body: JSON.stringify({ atendenteId }),
@@ -955,28 +1551,36 @@ export function ConversasPage() {
             <EditableStoreTitle field="inboxTitulo" defaultLabel="Inbox" className="inbox-title" />
           </div>
           <div className="list-head-row">
-            <div className="fila-tabs" role="tablist" aria-label="Filas">
-              <button
-                type="button"
-                role="tab"
-                className={`fila-tab ${modo === 'andamento' ? 'on' : ''}`}
-                aria-selected={modo === 'andamento'}
-                onClick={() => setFila('andamento')}
-              >
-                Ativas
-                {countsFila.andamento > 0 && <span className="fila-count">{countsFila.andamento}</span>}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                className={`fila-tab ${modo === 'fora' ? 'on' : ''}`}
-                aria-selected={modo === 'fora'}
-                onClick={() => setFila('fora')}
-              >
-                Fora de hora
-                {countsFila.fora > 0 && <span className="fila-count">{countsFila.fora}</span>}
-              </button>
-            </div>
+            {aba === 'conversas' ? (
+              <div className="fila-tabs" role="tablist" aria-label="Filas">
+                <button
+                  type="button"
+                  role="tab"
+                  className={`fila-tab ${modo === 'andamento' ? 'on' : ''}`}
+                  aria-selected={modo === 'andamento'}
+                  onClick={() => setFila('andamento')}
+                >
+                  Ativas
+                  {countsFila.andamento > 0 && <span className="fila-count">{countsFila.andamento}</span>}
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  className={`fila-tab ${modo === 'fora' ? 'on' : ''}`}
+                  aria-selected={modo === 'fora'}
+                  onClick={() => setFila('fora')}
+                >
+                  Fora de hora
+                  {countsFila.fora > 0 && <span className="fila-count">{countsFila.fora}</span>}
+                </button>
+              </div>
+            ) : (
+              <p className="inbox-aba-hint">
+                {aba === 'atualizacoes'
+                  ? 'Canais e packs que você acompanha'
+                  : 'Comunidades do WhatsApp conectado'}
+              </p>
+            )}
             {selectMode ? (
               <div className="select-actions">
                 <button type="button" className="btn-ghost" onClick={() => { setSelectMode(false); setSelected(new Set()) }}>
@@ -998,57 +1602,66 @@ export function ConversasPage() {
                     <path fill="currentColor" d="M3 3h8v8H3V3zm2 2v4h4V5H5zm8-2h8v8h-8V3zm2 2v4h4V5h-4zM3 13h8v8H3v-8zm2 2v4h4v-4H5zm13-2h-3v2h2v2h-2v2h2v-2h2v-2h-2v-2zm0 6h2v2h-2v-2zm-3 0h2v2h-2v-2z" />
                   </svg>
                 </button>
-                <button
-                  ref={filterBtnRef}
-                  type="button"
-                  data-filter-btn
-                  className={`head-icon-btn ${filtrosOpen || filtroModo !== 'todos' || filtroTag ? 'active' : ''}`}
-                  title="Filtros"
-                  aria-label="Filtros"
-                  aria-expanded={filtrosOpen}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    setFiltrosOpen((v) => !v)
-                  }}
-                >
-                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                    <path fill="currentColor" d="M10 18h4v-2h-4v2zM3 6v2h18V6H3zm3 7h12v-2H6v2z" />
-                  </svg>
-                  {(filtroModo !== 'todos' || filtroTag) && <span className="head-icon-dot" />}
-                </button>
-                {filtrosOpen && (
-                  <div className="filter-pop" id="inbox-filter-row" onClick={(e) => e.stopPropagation()}>
-                    <label>
-                      Situação
-                      <select value={filtroModo} onChange={(e) => setFiltroModo(e.target.value as typeof filtroModo)}>
-                        <option value="todos">Todos</option>
-                        <option value="humano">Humano</option>
-                        <option value="bot">Bot</option>
-                        <option value="naoLidas">Não lidas</option>
-                      </select>
-                    </label>
-                    <label>
-                      Etiqueta
-                      <select value={filtroTag} onChange={(e) => setFiltroTag(e.target.value)}>
-                        <option value="">Qualquer</option>
-                        {TAG_PRESETS.map((t) => (
-                          <option key={t} value={t}>{t}</option>
-                        ))}
-                      </select>
-                    </label>
-                    {(filtroModo !== 'todos' || filtroTag) && (
-                      <button
-                        type="button"
-                        className="btn-ghost"
-                        onClick={() => {
-                          setFiltroModo('todos')
-                          setFiltroTag('')
-                        }}
-                      >
-                        Limpar filtros
-                      </button>
+                {aba === 'conversas' && (
+                  <>
+                    <button
+                      ref={filterBtnRef}
+                      type="button"
+                      data-filter-btn
+                      className={`head-icon-btn ${filtrosOpen || filtroModo !== 'todos' || filtroTag ? 'active' : ''}`}
+                      title="Filtros"
+                      aria-label="Filtros"
+                      aria-expanded={filtrosOpen}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        setFiltrosOpen((v) => !v)
+                      }}
+                    >
+                      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                        <path fill="currentColor" d="M10 18h4v-2h-4v2zM3 6v2h18V6H3zm3 7h12v-2H6v2z" />
+                      </svg>
+                      {(filtroModo !== 'todos' || filtroTag) && <span className="head-icon-dot" />}
+                    </button>
+                    {filtrosOpen && (
+                      <div className="filter-pop" id="inbox-filter-row" onClick={(e) => e.stopPropagation()}>
+                        <label>
+                          Situação
+                          <select value={filtroModo} onChange={(e) => setFiltroModo(e.target.value as typeof filtroModo)}>
+                            <option value="todos">Todos</option>
+                            <option value="humano">Humano</option>
+                            <option value="bot">Bot</option>
+                            <option value="naoLidas">Não lidas</option>
+                          </select>
+                        </label>
+                        <label>
+                          Etiqueta
+                          <select value={filtroTag} onChange={(e) => setFiltroTag(e.target.value)}>
+                            <option value="">Qualquer</option>
+                            {TAG_PRESETS.map((t) => (
+                              <option key={t} value={t}>{t}</option>
+                            ))}
+                          </select>
+                        </label>
+                        {(filtroModo !== 'todos' || filtroTag) && (
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            onClick={() => {
+                              setFiltroModo('todos')
+                              setFiltroTag('')
+                            }}
+                          >
+                            Limpar filtros
+                          </button>
+                        )}
+                      </div>
                     )}
-                  </div>
+                    <button type="button" className="head-icon-btn" title="Novo contato" aria-label="Novo contato" onClick={() => abrirNovoContato()}>
+                      <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+                        <path fill="currentColor" d="M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z" />
+                      </svg>
+                    </button>
+                  </>
                 )}
                 <button
                   type="button"
@@ -1061,27 +1674,132 @@ export function ConversasPage() {
                     <path fill="currentColor" d="M3 5h18v2H3V5zm0 6h18v2H3v-2zm0 6h18v2H3v-2z" />
                   </svg>
                 </button>
-                <button type="button" className="head-icon-btn" title="Novo contato" aria-label="Novo contato" onClick={() => abrirNovoContato()}>
-                  <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-                    <path fill="currentColor" d="M15 12c2.21 0 4-1.79 4-4s-1.79-4-4-4-4 1.79-4 4 1.79 4 4 4zm-9-2V7H4v3H1v2h3v3h2v-3h3v-2H6zm9 4c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z" />
-                  </svg>
-                </button>
               </div>
             )}
           </div>
-          <div className="inbox-search-wrap">
-            <span className="search-ico"><IconSearch /></span>
-            <input
-              className="inbox-search"
-              placeholder="Buscar conversas"
-              value={busca}
-              onChange={(e) => setBusca(e.target.value)}
-              aria-label="Buscar conversas"
-            />
-          </div>
+          {aba !== 'comunidades' && (
+            <div className="inbox-search-wrap">
+              <span className="search-ico"><IconSearch /></span>
+              <input
+                className="inbox-search"
+                placeholder={aba === 'atualizacoes' ? 'Buscar canais' : 'Buscar conversas'}
+                value={busca}
+                onChange={(e) => setBusca(e.target.value)}
+                aria-label={aba === 'atualizacoes' ? 'Buscar canais' : 'Buscar conversas'}
+              />
+            </div>
+          )}
+          <nav className="inbox-page-tabs" role="tablist" aria-label="Páginas da inbox">
+            <button
+              type="button"
+              role="tab"
+              className={`inbox-page-tab ${aba === 'conversas' ? 'on' : ''}`}
+              aria-selected={aba === 'conversas'}
+              onClick={() => setAba('conversas')}
+            >
+              <IconAbaConversas />
+              <span>Conversas</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className={`inbox-page-tab ${aba === 'atualizacoes' ? 'on' : ''}`}
+              aria-selected={aba === 'atualizacoes'}
+              onClick={() => setAba('atualizacoes')}
+            >
+              <IconAbaAtualizacoes />
+              <span>Atualizações</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              className={`inbox-page-tab ${aba === 'comunidades' ? 'on' : ''}`}
+              aria-selected={aba === 'comunidades'}
+              onClick={() => setAba('comunidades')}
+            >
+              <IconAbaComunidades />
+              <span>Comunidades</span>
+            </button>
+          </nav>
         </div>
 
         <div className="appchat-scroll">
+          {aba === 'comunidades' ? (
+            <>
+              <button
+                type="button"
+                className="comunidade-create"
+                onClick={() =>
+                  window.open('https://faq.whatsapp.com/495856382285115/?locale=pt_BR', '_blank', 'noreferrer')
+                }
+              >
+                <span className="comunidade-create-ico" aria-hidden="true">+</span>
+                <span>
+                  <strong>Nova comunidade</strong>
+                  <small>Crie pelo app WhatsApp no celular</small>
+                </span>
+              </button>
+              {loadingLista && comunidades.length === 0 && (
+                <div className="skel-list" aria-hidden="true">
+                  {[0, 1, 2].map((i) => (
+                    <div key={i} className="skel-item">
+                      <div className="skel circle" />
+                      <div className="skel-lines">
+                        <div className="skel line w70" />
+                        <div className="skel line w40" />
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {!loadingLista && !comunidadesOk && comunidades.length === 0 && (
+                <div className="appchat-list-empty">
+                  <strong style={{ display: 'block', color: 'var(--ink)', marginBottom: '0.25rem' }}>
+                    WhatsApp desconectado
+                  </strong>
+                  Conecte o QR para ver as comunidades desta conta.
+                </div>
+              )}
+              {!loadingLista && !comunidadesOk && comunidadesCache && comunidades.length > 0 && (
+                <div className="comunidade-stale" role="status">
+                  Lista em cache — reconecte o WhatsApp para atualizar.
+                </div>
+              )}
+              {!loadingLista && comunidadesOk && comunidades.length === 0 && (
+                <div className="appchat-list-empty">
+                  <strong style={{ display: 'block', color: 'var(--ink)', marginBottom: '0.25rem' }}>
+                    Nenhuma comunidade
+                  </strong>
+                  Esta conta ainda não participa de comunidades no WhatsApp.
+                </div>
+              )}
+              {comunidades.map((g) => (
+                <div key={g.id} className="appchat-item-wrap comunidade-item">
+                  <div className="appchat-item comunidade-row">
+                    <PeerAvatar
+                      foto={g.fotoUrl || null}
+                      className="comunidade-ava"
+                      fallback={<IconAbaComunidades />}
+                    />
+                    <div className="item-body">
+                      <div className="item-top">
+                        <strong>{g.nome}</strong>
+                      </div>
+                      <div className="item-preview">
+                        <span className="preview-txt">
+                          {g.participantes > 0
+                            ? `${g.participantes} participante${g.participantes === 1 ? '' : 's'}`
+                            : 'Comunidade'}
+                          {g.anuncios ? ' · Anúncios' : ''}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </>
+          ) : (
+            <>
           {loadingLista && listaExibida.length === 0 && (
             <div className="skel-list" aria-hidden="true">
               {[0, 1, 2, 3, 4].map((i) => (
@@ -1098,9 +1816,11 @@ export function ConversasPage() {
           {!loadingLista && listaExibida.length === 0 && (
             <div className="appchat-list-empty">
               <strong style={{ display: 'block', color: 'var(--ink)', marginBottom: '0.25rem' }}>
-                Fila vazia
+                {aba === 'atualizacoes' ? 'Sem canais' : 'Fila vazia'}
               </strong>
-              Nenhuma conversa nesta fila no momento.
+              {aba === 'atualizacoes'
+                ? 'Nenhum canal ou pack de figurinhas sincronizado ainda.'
+                : 'Nenhuma conversa nesta fila no momento.'}
             </div>
           )}
           {listaExibida.map((c) => {
@@ -1115,7 +1835,7 @@ export function ConversasPage() {
             return (
               <div
                 key={c.id}
-                className={`appchat-item-wrap ${selectMode ? 'selecting' : ''} ${sel === c.id ? 'active' : ''} ${unread ? 'unread' : ''} ${selected.has(c.id) ? 'picked' : ''} ${removing ? 'removing' : ''}`}
+                className={`appchat-item-wrap ${selectMode ? 'selecting' : ''} ${sel === c.id ? 'active' : ''} ${unread ? 'unread' : ''} ${c.fixada ? 'pinned' : ''} ${selected.has(c.id) ? 'picked' : ''} ${removing ? 'removing' : ''}`}
               >
                 {selectMode && !removing && (
                   <label className="item-check" onClick={(e) => e.stopPropagation()}>
@@ -1128,10 +1848,31 @@ export function ConversasPage() {
                   onClick={() => { if (!removing) openConv(c.id).catch(() => {}) }}
                   disabled={Boolean(removing)}
                 >
-                  <Avatar c={c} />
+                  {c.isCanal || aba === 'atualizacoes' ? (
+                    <PeerAvatar
+                      foto={fotoDe(c)}
+                      className="canal-ava"
+                      fallback={<IconCanal />}
+                    />
+                  ) : c.isGrupo ? (
+                    <PeerAvatar
+                      foto={fotoDe(c)}
+                      className="grupo-ava"
+                      fallback={<IconGrupo />}
+                    />
+                  ) : (
+                    <Avatar c={c} />
+                  )}
                   <div className="item-body">
                     <div className="item-top">
-                      <strong>{nome}</strong>
+                      <strong>
+                        {c.fixada ? (
+                          <span className="item-pin" title="Fixada" aria-hidden="true">
+                            <IconPin size={12} />
+                          </span>
+                        ) : null}
+                        {nome}
+                      </strong>
                       {hora && <span className="item-time">{hora}</span>}
                       {unread && !removing && <span className="unread-badge">{c.naoLidas}</span>}
                     </div>
@@ -1167,6 +1908,10 @@ export function ConversasPage() {
                     </button>
                     {menuId === c.id && (
                       <div className="item-menu" role="menu">
+                        <button type="button" className="item-menu-pin" onClick={() => void toggleFixar(c)}>
+                          <IconPin size={15} />
+                          {c.fixada ? 'Desafixar' : 'Fixar'}
+                        </button>
                         <button type="button" onClick={() => encerrarUma(c.id)}>Encerrar</button>
                         <button type="button" onClick={() => { setSelectMode(true); setSelected(new Set([c.id])); setMenuId(null) }}>Selecionar</button>
                         <button type="button" onClick={() => abrirPopsing(c, c.salvo || c.cliente.salvo ? 'renomear' : 'salvar')}>
@@ -1182,6 +1927,8 @@ export function ConversasPage() {
               </div>
             )
           })}
+            </>
+          )}
         </div>
       </aside>
 
@@ -1207,10 +1954,16 @@ export function ConversasPage() {
               </div>
               <h2>AtendeZap</h2>
               <p className="muted">
-                Escolha uma conversa à esquerda, ou inicie um atendimento novo.
+                {aba === 'atualizacoes'
+                  ? 'Abra um canal à esquerda para acompanhar as atualizações.'
+                  : aba === 'comunidades'
+                    ? 'Comunidades são gerenciadas no WhatsApp. Use Nova comunidade para começar no celular.'
+                    : 'Escolha uma conversa à esquerda, ou inicie um atendimento novo.'}
               </p>
               <div className="empty-actions">
-                <button type="button" className="btn" onClick={() => abrirNovoContato()}>Iniciar atendimento</button>
+                {aba === 'conversas' && (
+                  <button type="button" className="btn" onClick={() => abrirNovoContato()}>Iniciar atendimento</button>
+                )}
                 <button type="button" className="btn secondary" onClick={() => abrirQrPopup()}>Conexão WhatsApp</button>
               </div>
             </div>
@@ -1219,14 +1972,39 @@ export function ConversasPage() {
           <>
             <div className="appchat-room-head">
               <div className="who">
-                <button type="button" className="btn-ghost back-mobile" aria-label="Voltar à lista" onClick={() => { setSel(null); setConv(null); setMensagens([]) }}>←</button>
-                <Avatar c={conv} />
-                <div style={{ minWidth: 0 }}>
-                  <strong>{nomeDe(conv)}</strong>
-                  <div className={`presenca-head ${statusDe(conv) === 'online' || statusDe(conv) === 'digitando…' ? 'on' : ''}`}>
-                    {statusDe(conv)}
+                <button type="button" className="btn-ghost back-mobile" aria-label="Voltar à lista" onClick={() => { setSel(null); setConv(null); setMensagens([]); setPerfilOpen(false) }}>←</button>
+                <button
+                  type="button"
+                  className="who-hit"
+                  onClick={() => setPerfilOpen(true)}
+                  title="Ver perfil"
+                >
+                  {conv.isCanal ? (
+                    <PeerAvatar
+                      foto={fotoDe(conv)}
+                      className="canal-ava"
+                      fallback={<IconCanal />}
+                    />
+                  ) : conv.isGrupo ? (
+                    <PeerAvatar
+                      foto={fotoDe(conv)}
+                      className="grupo-ava"
+                      fallback={<IconGrupo />}
+                    />
+                  ) : (
+                    <Avatar c={conv} />
+                  )}
+                  <div style={{ minWidth: 0, textAlign: 'left' }}>
+                    <strong>{nomeDe(conv)}</strong>
+                    <div className={`presenca-head ${statusDe(conv) === 'online' || statusDe(conv) === 'digitando…' ? 'on' : ''}`}>
+                      {conv.isCanal
+                        ? 'Canal · só leitura'
+                        : conv.isGrupo
+                          ? 'Grupo'
+                          : statusDe(conv)}
+                    </div>
                   </div>
-                </div>
+                </button>
               </div>
               <div className="room-actions">
                 <button type="button" className="btn-ghost hide-sm" onClick={() => setShowNotas((v) => !v)}>
@@ -1296,6 +2074,10 @@ export function ConversasPage() {
                           {(conv.tags || []).includes(t) ? '✓ ' : ''}{t}
                         </button>
                       ))}
+                      <button type="button" className="item-menu-pin" onClick={() => void toggleFixar(conv)}>
+                        <IconPin size={15} />
+                        {conv.fixada ? 'Desafixar conversa' : 'Fixar conversa'}
+                      </button>
                       <button
                         type="button"
                         onClick={() => {
@@ -1346,7 +2128,13 @@ export function ConversasPage() {
               </div>
             )}
 
-            <div className="appchat-log" ref={logRef}>
+            <div
+              className="appchat-log"
+              ref={logRef}
+              onScroll={(e) => {
+                if (e.currentTarget.scrollTop < 48) void loadOlder()
+              }}
+            >
               {loadingSala && mensagens.length === 0 && (
                 <div className="skel-sala" aria-hidden="true">
                   <div className="skel bubble-skel in" />
@@ -1358,42 +2146,75 @@ export function ConversasPage() {
                 const dk = dayKey(m.createdAt)
                 const showDay = dk !== lastDay
                 lastDay = dk
+                const sticker = isStickerMsg(m.tipo, m.mediaMime, m.mediaNome)
+                const emojiOnly = !m.mediaUrl && !sticker && isEmojiOnlyText(m.texto || '')
                 return (
                   <div key={m.id} className="msg-block">
                     {showDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
-                    <div className={`bubble ${m.direcao === 'out' ? 'out' : 'in'} ${m.tipo === 'blocked_24h' ? 'blocked' : ''} ${m.tipo === 'system' ? 'system' : ''}`}>
+                    <div
+                      className={`bubble ${m.direcao === 'out' ? 'out' : 'in'} ${m.mediaUrl && !sticker ? 'has-media' : ''} ${sticker ? 'sticker' : ''} ${emojiOnly ? 'emoji-only' : ''} ${m.tipo === 'blocked_24h' ? 'blocked' : ''} ${m.tipo === 'system' ? 'system' : ''}`}
+                    >
+                      {m.direcao === 'in' && (m.remetenteNome || m.remetenteTelefone) && (
+                        <div className="bubble-sender">
+                          <span className="bubble-sender-name">
+                            {m.remetenteNome ? `~ ${m.remetenteNome}` : 'Participante'}
+                          </span>
+                          {m.remetenteTelefone ? (
+                            <span className="bubble-sender-tel">{formatTelBr(m.remetenteTelefone)}</span>
+                          ) : null}
+                        </div>
+                      )}
                       {m.mediaUrl && (
-                        <BubbleMedia url={m.mediaUrl} mime={m.mediaMime || null} nome={m.mediaNome || m.texto} />
+                        <BubbleMedia
+                          url={m.mediaUrl}
+                          mime={m.mediaMime || null}
+                          nome={m.mediaNome || (sticker ? 'sticker.webp' : 'imagem.jpg')}
+                          sticker={sticker}
+                          autoplay={
+                            uiPrefs.audioAutoplay &&
+                            m.direcao === 'in' &&
+                            m.id === mensagens[mensagens.length - 1]?.id
+                          }
+                          onOpenImage={(src, nome) => setLightbox({ src, nome })}
+                        />
                       )}
-                      {!m.mediaUrl && m.tipo === 'sticker' && (
-                        <div className="bubble-media-fallback">Figurinha</div>
-                      )}
-                      {!m.mediaUrl && m.tipo === 'image' && (
-                        <div className="bubble-media-fallback">Imagem</div>
-                      )}
-                      {!m.mediaUrl && m.tipo === 'audio' && (
-                        <div className="bubble-media-fallback">Áudio</div>
-                      )}
-                      {!m.mediaUrl && m.tipo === 'video' && (
-                        <div className="bubble-media-fallback">Vídeo</div>
+                      {!m.mediaUrl && (m.tipo === 'sticker' || m.tipo === 'image' || m.tipo === 'audio' || m.tipo === 'video') && (
+                        <div className="bubble-media-fallback">
+                          Não foi possível baixar
+                          <button
+                            type="button"
+                            className="btn-ghost"
+                            disabled={rebaixando === m.id}
+                            onClick={() => {
+                              setRebaixando(m.id)
+                              api<{ ok: boolean }>(`/api/mensagens/${m.id}/rebaixar`, { method: 'POST' })
+                                .then(async () => {
+                                  if (selRef.current) await openConv(selRef.current)
+                                })
+                                .catch((e) => setErro(e instanceof Error ? e.message : 'Não foi possível baixar'))
+                                .finally(() => setRebaixando(null))
+                            }}
+                          >
+                            {rebaixando === m.id ? 'Baixando…' : 'Tentar de novo'}
+                          </button>
+                        </div>
                       )}
                       {(() => {
                         const caption = (m.texto || '').trim()
+                        if (!caption) return null
                         const nome = (m.mediaNome || '').trim()
-                        const isFileOnly =
-                          m.tipo === 'sticker' ||
-                          m.tipo === 'image' ||
-                          m.tipo === 'audio' ||
-                          m.tipo === 'video' ||
-                          /^(imagem\.jpe?g|sticker\.(webp|png)|video\.mp4|audio\.(ogg|opus|mp3|m4a)|Áudio|Figurinha|Imagem|Vídeo)$/i.test(
+                        // só esconde placeholders de arquivo — legenda de imagem/promo aparece
+                        const placeholderOnly =
+                          (nome && caption === nome) ||
+                          /^(imagem\.jpe?g|preview\.jpe?g|sticker\.(webp|png)|video\.mp4|audio\.(ogg|opus|mp3|m4a)|Áudio|Figurinha|Imagem|Vídeo)$/i.test(
                             caption,
                           )
-                        const hideNameOnly =
-                          isFileOnly ||
-                          (Boolean(m.mediaUrl) && caption && nome && caption === nome)
-                        if (hideNameOnly) return null
-                        if (!caption && m.mediaUrl) return null
-                        return <div>{caption || `[${m.tipo}]`}</div>
+                        if (placeholderOnly) return null
+                        return (
+                          <div className="bubble-text">
+                            <LinkifiedText text={caption} />
+                          </div>
+                        )
                       })()}
                       <small>
                         {new Date(m.createdAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
@@ -1429,6 +2250,16 @@ export function ConversasPage() {
               </div>
             )}
 
+            {conv.isCanal ? (
+              <div className="canal-readonly" role="status">
+                <IconCanal />
+                <div>
+                  <strong>Canal — só leitura</strong>
+                  <p>Você só acompanha as atualizações. Respostas pelo painel ficam bloqueadas.</p>
+                </div>
+              </div>
+            ) : (
+              <>
             <div className="atalhos-bar">
               <select className="pasta-select" value={atalhoPasta} onChange={(e) => setAtalhoPasta(e.target.value)} aria-label="Pasta de atalhos">
                 {pastas.map((p) => (
@@ -1468,15 +2299,85 @@ export function ConversasPage() {
                   e.target.value = ''
                 }}
               />
-              <button type="button" className="attach-btn" title="Anexar" aria-label="Anexar arquivo" onClick={() => fileRef.current?.click()}>
+              <button
+                type="button"
+                className="attach-btn"
+                title="Anexar"
+                aria-label="Anexar arquivo"
+                onClick={() => {
+                  setEmojiOpen(false)
+                  fileRef.current?.click()
+                }}
+              >
                 <IconAttach />
               </button>
+              <div className="emoji-wrap">
+                <button
+                  type="button"
+                  className={`attach-btn emoji-btn ${emojiOpen ? 'on' : ''}`}
+                  title="Emojis"
+                  aria-label="Abrir emojis"
+                  aria-expanded={emojiOpen}
+                  onClick={() => setEmojiOpen((v) => !v)}
+                >
+                  <IconEmoji />
+                </button>
+                {emojiOpen && (
+                  <div className="emoji-panel" role="dialog" aria-label="Emojis">
+                    <div className="emoji-cats" role="tablist">
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={emojiCat === 'recentes'}
+                        className={`emoji-cat-icon ${emojiCat === 'recentes' ? 'on' : ''}`}
+                        onClick={() => setEmojiCat('recentes')}
+                        title="Recentes"
+                      >
+                        <IconRecent />
+                      </button>
+                      {EMOJI_CATS.map((c) => (
+                        <button
+                          key={c.id}
+                          type="button"
+                          role="tab"
+                          aria-selected={emojiCat === c.id}
+                          className={emojiCat === c.id ? 'on' : ''}
+                          onClick={() => setEmojiCat(c.id)}
+                          title={c.id}
+                        >
+                          {c.label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="emoji-grid">
+                      {emojiItems.length === 0 ? (
+                        <p className="emoji-empty muted">
+                          {emojiCat === 'recentes' ? 'Nenhum recente ainda — escolha um emoji.' : 'Sem emojis nesta categoria.'}
+                        </p>
+                      ) : (
+                        emojiItems.map((em, i) => (
+                          <button
+                            key={`${emojiCat}-${i}-${em}`}
+                            type="button"
+                            className="emoji-item"
+                            onClick={() => insertEmoji(em)}
+                          >
+                            {em}
+                          </button>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                )}
+              </div>
               <textarea
+                ref={composeTaRef}
                 rows={1}
                 value={texto}
                 onChange={(e) => setTexto(e.target.value)}
                 placeholder="Mensagem"
                 onKeyDown={(e) => {
+                  if (e.key === 'Escape') setEmojiOpen(false)
                   if (e.key === 'Enter' && !e.shiftKey) {
                     e.preventDefault()
                     if (texto.trim()) enviar()
@@ -1487,9 +2388,98 @@ export function ConversasPage() {
                 <IconSend />
               </button>
             </form>
+              </>
+            )}
           </>
         )}
       </section>
+
+      {lightbox && (
+        <MediaLightbox
+          src={lightbox.src}
+          nome={lightbox.nome}
+          onClose={() => setLightbox(null)}
+        />
+      )}
+
+      {perfilOpen && conv && (
+        <div className="popsing-backdrop" role="presentation" onClick={() => setPerfilOpen(false)}>
+          <div
+            className="perfil-sheet"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Perfil do contato"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              className="perfil-sheet-x"
+              aria-label="Fechar perfil"
+              onClick={() => setPerfilOpen(false)}
+            >
+              ×
+            </button>
+            <div className="perfil-sheet-hero">
+              {conv.isCanal ? (
+                <PeerAvatar foto={fotoDe(conv)} className="perfil-sheet-ava canal-ava" fallback={<IconCanal />} />
+              ) : conv.isGrupo ? (
+                <PeerAvatar foto={fotoDe(conv)} className="perfil-sheet-ava grupo-ava" fallback={<IconGrupo />} />
+              ) : (
+                <div className="perfil-sheet-ava-wrap">
+                  <Avatar c={conv} />
+                </div>
+              )}
+              <h3>{nomeDe(conv)}</h3>
+              <p className="perfil-sheet-status">
+                {conv.isCanal
+                  ? 'Canal · só leitura'
+                  : conv.isGrupo
+                    ? 'Grupo do WhatsApp'
+                    : statusDe(conv)}
+              </p>
+            </div>
+            <div className="perfil-sheet-rows">
+              <div className="perfil-sheet-row">
+                <span className="muted">Número</span>
+                <strong>{telefoneDe(conv)}</strong>
+              </div>
+              {(conv.empresaNome || conv.cliente.empresaNome) && (
+                <div className="perfil-sheet-row">
+                  <span className="muted">Empresa</span>
+                  <strong>{conv.empresaNome || conv.cliente.empresaNome}</strong>
+                </div>
+              )}
+              <div className="perfil-sheet-row">
+                <span className="muted">Tipo</span>
+                <strong>
+                  {conv.isCanal ? 'Canal' : conv.isGrupo ? 'Grupo' : conv.tipoContato || conv.cliente.tipoContato || 'humano'}
+                </strong>
+              </div>
+            </div>
+            <div className="perfil-sheet-actions">
+              {!conv.isCanal && !conv.isGrupo && (
+                <button
+                  type="button"
+                  className="btn secondary"
+                  onClick={() =>
+                    abrirPopsing(conv, conv.salvo || conv.cliente.salvo ? 'renomear' : 'salvar')
+                  }
+                >
+                  ✎ Editar perfil
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn danger"
+                disabled={limparBusy}
+                onClick={() => void limparConversaMsgs()}
+              >
+                {limparBusy ? 'Limpando…' : 'Limpar conversa'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {popsing && (
         <div className="popsing-backdrop" role="presentation" onClick={() => !popsingBusy && setPopsing(null)}>
@@ -1563,12 +2553,23 @@ export function ConversasPage() {
               <input type="checkbox" checked={manterLigacao} onChange={(e) => toggleManterLigacao(e.target.checked)} />
               Manter ligação
             </label>
-            {waErro && <p className="error">{waErro}</p>}
-            {wa?.lastError && wa.status !== 'open' && <p className="error">{wa.lastError}</p>}
+            {waErro && !waBusy && <p className="error">{waErro}</p>}
+            {wa?.lastError && wa.status !== 'open' && wa.status !== 'connecting' && !waBusy && (
+              <p className="error">{wa.lastError}</p>
+            )}
             <div className="popsing-actions" style={{ flexWrap: 'wrap' }}>
               <button type="button" className="btn-ghost" disabled={waBusy} onClick={() => setQrOpen(false)}>Fechar</button>
-              <button type="button" className="btn secondary" disabled={waBusy} onClick={() => waConectar(true)}>Reiniciar</button>
-              <button type="button" className="btn" disabled={waBusy} onClick={() => waConectar(!manterLigacao)}>Conectar</button>
+              <button type="button" className="btn secondary" disabled={waBusy} onClick={() => waConectar(true)}>
+                {waBusy ? 'Aguardando…' : 'Reiniciar'}
+              </button>
+              <button
+                type="button"
+                className="btn"
+                disabled={waBusy}
+                onClick={() => waConectar(manterLigacao ? false : true)}
+              >
+                {waBusy ? 'Aguardando…' : 'Conectar'}
+              </button>
             </div>
           </div>
         </div>

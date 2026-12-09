@@ -1,5 +1,6 @@
 import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { api, authFetchHeaders, getUser, openEvents } from '../api'
+import { EMOJI_CATS, loadRecentEmojis, pushRecentEmoji } from '../emoji-data'
 import { UserAvatar } from '../EditPerfilModal'
 
 type Msg = {
@@ -26,6 +27,28 @@ function IconAttach() {
       <path
         fill="currentColor"
         d="M16.5 6.5v10.2a4.5 4.5 0 0 1-9 0V6.1a2.9 2.9 0 0 1 5.8 0v9.7a1.3 1.3 0 0 1-2.6 0V7.2h1.5v8.6a2.8 2.8 0 0 0 5.6 0V6.1a4.4 4.4 0 0 0-8.8 0v10.6a5.9 5.9 0 0 0 11.8 0V6.5h-1.5z"
+      />
+    </svg>
+  )
+}
+
+function IconEmoji() {
+  return (
+    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-3.2 8.2a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4zm6.4 0a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4zM12 17.2c-2.2 0-4.1-1.2-5-3h10c-.9 1.8-2.8 3-5 3z"
+      />
+    </svg>
+  )
+}
+
+function IconRecent({ size = 16 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8zm.5-13H11v6l5.2 3.1.8-1.3-4.5-2.7z"
       />
     </svg>
   )
@@ -119,11 +142,20 @@ export function SuporteChatPage() {
   const [busy, setBusy] = useState(false)
   const [wa, setWa] = useState('')
   const [typingPeers, setTypingPeers] = useState<TypingPeer[]>([])
+  const [emojiOpen, setEmojiOpen] = useState(false)
+  const [emojiCat, setEmojiCat] = useState<'recentes' | string>('smileys')
+  const [emojiRecent, setEmojiRecent] = useState<string[]>(() => loadRecentEmojis())
   const bottomRef = useRef<HTMLDivElement>(null)
   const fileRef = useRef<HTMLInputElement>(null)
+  const composeTaRef = useRef<HTMLTextAreaElement | null>(null)
   const typingTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const typingStop = useRef<ReturnType<typeof setTimeout> | null>(null)
   const peerTimers = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map())
+
+  const emojiItems = useMemo(() => {
+    if (emojiCat === 'recentes') return emojiRecent
+    return EMOJI_CATS.find((c) => c.id === emojiCat)?.items ?? []
+  }, [emojiCat, emojiRecent])
 
   async function load() {
     const list = await api<Msg[]>('/api/suporte/mensagens')
@@ -204,12 +236,28 @@ export function SuporteChatPage() {
     typingStop.current = setTimeout(() => pingTyping(false), 2200)
   }
 
+  function insertEmoji(emoji: string) {
+    const ta = composeTaRef.current
+    const start = ta?.selectionStart ?? texto.length
+    const end = ta?.selectionEnd ?? texto.length
+    const next = `${texto.slice(0, start)}${emoji}${texto.slice(end)}`
+    onTextoChange(next)
+    setEmojiRecent(pushRecentEmoji(emoji))
+    requestAnimationFrame(() => {
+      if (!ta) return
+      ta.focus()
+      const pos = start + emoji.length
+      ta.setSelectionRange(pos, pos)
+    })
+  }
+
   async function enviar(e?: FormEvent) {
     e?.preventDefault()
     const t = texto.trim()
     if (!t || busy) return
     setBusy(true)
     setErro('')
+    setEmojiOpen(false)
     pingTyping(false)
     try {
       const created = await api<Msg>('/api/suporte/mensagens', {
@@ -376,17 +424,11 @@ export function SuporteChatPage() {
       <form
         className="appchat-compose"
         onSubmit={(e) => void enviar(e)}
-        onKeyDown={(e) => {
-          if (e.key === 'Enter' && !e.shiftKey) {
-            e.preventDefault()
-            if (texto.trim()) void enviar()
-          }
-        }}
       >
         <input
           ref={fileRef}
           type="file"
-          accept="image/*,audio/*,.pdf,.doc,.docx,.png,.jpg,.jpeg,.webp"
+          accept="image/*,audio/*,.pdf,.doc,.docx"
           hidden
           onChange={(e) => {
             void onFile(e.target.files)
@@ -399,17 +441,90 @@ export function SuporteChatPage() {
           title="Anexar"
           aria-label="Anexar arquivo"
           disabled={busy}
-          onClick={() => fileRef.current?.click()}
+          onClick={() => {
+            setEmojiOpen(false)
+            fileRef.current?.click()
+          }}
         >
           <IconAttach />
         </button>
+        <div className="emoji-wrap">
+          <button
+            type="button"
+            className={`attach-btn emoji-btn ${emojiOpen ? 'on' : ''}`}
+            title="Emojis"
+            aria-label="Abrir emojis"
+            aria-expanded={emojiOpen}
+            disabled={busy}
+            onClick={() => setEmojiOpen((v) => !v)}
+          >
+            <IconEmoji />
+          </button>
+          {emojiOpen && (
+            <div className="emoji-panel" role="dialog" aria-label="Emojis">
+              <div className="emoji-cats" role="tablist">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={emojiCat === 'recentes'}
+                  className={`emoji-cat-icon ${emojiCat === 'recentes' ? 'on' : ''}`}
+                  onClick={() => setEmojiCat('recentes')}
+                  title="Recentes"
+                >
+                  <IconRecent />
+                </button>
+                {EMOJI_CATS.map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={emojiCat === c.id}
+                    className={emojiCat === c.id ? 'on' : ''}
+                    onClick={() => setEmojiCat(c.id)}
+                    title={c.id}
+                  >
+                    {c.label}
+                  </button>
+                ))}
+              </div>
+              <div className="emoji-grid">
+                {emojiItems.length === 0 ? (
+                  <p className="emoji-empty muted">
+                    {emojiCat === 'recentes'
+                      ? 'Nenhum recente ainda — escolha um emoji.'
+                      : 'Sem emojis nesta categoria.'}
+                  </p>
+                ) : (
+                  emojiItems.map((em, i) => (
+                    <button
+                      key={`${emojiCat}-${i}-${em}`}
+                      type="button"
+                      className="emoji-item"
+                      onClick={() => insertEmoji(em)}
+                    >
+                      {em}
+                    </button>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+        </div>
         <textarea
+          ref={composeTaRef}
           rows={1}
           value={texto}
           onChange={(e) => onTextoChange(e.target.value)}
           placeholder="Mensagem"
           disabled={busy}
           maxLength={4000}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') setEmojiOpen(false)
+            if (e.key === 'Enter' && !e.shiftKey) {
+              e.preventDefault()
+              if (texto.trim()) void enviar()
+            }
+          }}
         />
         <button className="send-btn" type="submit" disabled={busy || !texto.trim()} aria-label="Enviar">
           <IconSend />

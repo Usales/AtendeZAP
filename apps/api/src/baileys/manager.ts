@@ -23,8 +23,24 @@ import { handleIncoming, type Incoming } from '../fsm.js'
 import { resolvePendingChoice } from '../pending-choices.js'
 import type { TenantSnap } from '../tenant-cache.js'
 import { tenantByPhoneNumberId } from '../tenant-cache.js'
-import { isLikelyLid, mergePeerIdentity } from '../peer-identity.js'
+import {
+  applyPeerNome,
+  isCanalTipo,
+  isGrupoTipo,
+  isLikelyLid,
+  isNonDmPeer,
+  isUsefulWaName,
+  isWaChannelPeer,
+  isWaGroupPeer,
+  listNamelessClientes,
+  mergePeerIdentity,
+  recallContactName,
+  setPeerTipo,
+} from '../peer-identity.js'
 import { historySyncSettled } from './history-sync.js'
+import { inboxCutoffDate, isRecentInboxActivity } from '../inbox-window.js'
+
+export { inboxCutoffDate, isRecentInboxActivity, INBOX_MAX_IDLE_MS } from '../inbox-window.js'
 
 export type WaLinkStatus = 'idle' | 'connecting' | 'qr' | 'open' | 'close'
 
@@ -279,6 +295,136 @@ function mediaPreviewLabel(kind: MediaKind, caption: string, nome: string) {
   return nome || `[${kind}]`
 }
 
+type CtxAdReply = {
+  jpegThumbnail?: unknown
+  thumbnail?: unknown
+  thumbnailUrl?: string | null
+  mediaUrl?: string | null
+  sourceUrl?: string | null
+  title?: string | null
+}
+
+/** Preview de link / thumbnail embutido (promo com imagem + URL no texto). */
+function linkPreviewMeta(msg: WAMessage): {
+  thumb: Buffer | null
+  thumbUrl: string | null
+  hq?: {
+    mediaKey?: unknown
+    directPath?: string | null
+    url?: string | null
+    mimetype?: string | null
+    jpegThumbnail?: unknown
+  }
+} {
+  const content = extractMessageContent(msg.message) || msg.message
+  const ext = content?.extendedTextMessage || msg.message?.extendedTextMessage
+  const ad = (ext?.contextInfo?.externalAdReply ||
+    content?.imageMessage?.contextInfo?.externalAdReply ||
+    content?.videoMessage?.contextInfo?.externalAdReply ||
+    null) as CtxAdReply | null
+  const thumb =
+    asBytes(ad?.jpegThumbnail) ||
+    asBytes(ad?.thumbnail) ||
+    asBytes(ext?.jpegThumbnail) ||
+    null
+  const thumbUrl =
+    (typeof ad?.thumbnailUrl === 'string' && ad.thumbnailUrl) ||
+    (typeof ad?.mediaUrl === 'string' && ad.mediaUrl) ||
+    null
+  const hq = (ext as { highQualityThumbnail?: Record<string, unknown> } | undefined)
+    ?.highQualityThumbnail as
+    | {
+        mediaKey?: unknown
+        directPath?: string | null
+        url?: string | null
+        mimetype?: string | null
+        jpegThumbnail?: unknown
+      }
+    | undefined
+  return { thumb: thumb && thumb.length > 200 ? thumb : null, thumbUrl, hq }
+}
+
+/** Baixa/extrai imagem de preview quando a msg veio como texto (comum em grupos/canais). */
+async function extractPreviewImage(
+  empresaId: string,
+  msg: WAMessage,
+  waId: string,
+): Promise<{ buffer: Buffer; mime: string; nome: string } | null> {
+  const meta = linkPreviewMeta(msg)
+  if (meta.hq && (asBytes(meta.hq.mediaKey) || meta.hq.directPath)) {
+    const got = await downloadNodeBytes(empresaId, msg, meta.hq, 'image', 'preview.jpg')
+    if (got?.buffer.length) return got
+  }
+  if (meta.thumb) return { buffer: meta.thumb, mime: 'image/jpeg', nome: 'preview.jpg' }
+  if (meta.thumbUrl) {
+    try {
+      const res = await withTimeout(fetch(meta.thumbUrl), 8_000)
+      if (res?.ok) {
+        const buf = Buffer.from(await res.arrayBuffer())
+        if (buf.length > 200) {
+          const mime = res.headers.get('content-type')?.split(';')[0] || 'image/jpeg'
+          return { buffer: buf, mime, nome: 'preview.jpg' }
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return null
+}
+
+const OG_MAX_HTML = 400_000
+const OG_MAX_IMG = 1_500_000
+
+async function readResponseCapped(res: Response, maxBytes: number): Promise<Buffer | null> {
+  const len = Number(res.headers.get('content-length') || 0)
+  if (len > maxBytes) return null
+  const buf = Buffer.from(await res.arrayBuffer())
+  if (buf.length > maxBytes) return null
+  return buf
+}
+
+/** Fallback: baixa og:image da 1ª URL https do texto (mensagens antigas sem thumb WA). */
+async function fetchOgImageFromText(texto: string): Promise<Buffer | null> {
+  const m = texto.match(/https:\/\/[^\s<>"'`]+/i)
+  if (!m) return null
+  const url = m[0]!.replace(/[),.;:!?\]>]+$/g, '')
+  try {
+    const res = await withTimeout(
+      fetch(url, {
+        redirect: 'follow',
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AtendeZap/1.0)' },
+      }),
+      8_000,
+    )
+    if (!res) return null
+    const ct = (res.headers.get('content-type') || '').toLowerCase()
+    if (ct.startsWith('image/')) {
+      const buf = await readResponseCapped(res, OG_MAX_IMG)
+      return buf && buf.length > 200 ? buf : null
+    }
+    const rawHtml = await readResponseCapped(res, OG_MAX_HTML)
+    if (!rawHtml) return null
+    const html = rawHtml.toString('utf8')
+    const og =
+      html.match(/property=["']og:image["'][^>]*content=["']([^"']+)/i)?.[1] ||
+      html.match(/content=["']([^"']+)["'][^>]*property=["']og:image["']/i)?.[1]
+    if (!og) return null
+    const img = await withTimeout(
+      fetch(og, {
+        redirect: 'follow',
+        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AtendeZap/1.0)' },
+      }),
+      8_000,
+    )
+    if (!img?.ok) return null
+    const buf = await readResponseCapped(img, OG_MAX_IMG)
+    return buf && buf.length > 200 ? buf : null
+  } catch {
+    return null
+  }
+}
+
 async function attachMediaLater(
   empresaId: string,
   telefone: string,
@@ -312,9 +458,8 @@ async function attachMediaLater(
       if (!found) continue
       const got = await downloadNodeBytes(empresaId, latest, found.node!, found.kind, found.nome)
       if (!got?.buffer.length) continue
-      const { saveMsgMedia, parseMsgMedia } = await import('../msg-media.js')
+      const { saveMsgMedia, parseMsgMedia, withMsgMedia } = await import('../msg-media.js')
       const media = saveMsgMedia(empresaId, waId, got.mime, got.buffer, got.nome)
-      const payloadJson = JSON.stringify({ media })
       const row = await prisma.mensagem.findFirst({
         where: { empresaId, waMessageId: waId },
         select: { id: true, payloadJson: true },
@@ -324,7 +469,7 @@ async function attachMediaLater(
       await prisma.mensagem.update({
         where: { id: row.id },
         data: {
-          payloadJson,
+          payloadJson: withMsgMedia(row.payloadJson, media),
           tipo: found.kind,
           texto,
         },
@@ -341,9 +486,83 @@ async function attachMediaLater(
       console.log(`[baileys] ${kind} recuperado após ${wait}ms`, waId)
       return
     }
+    await markMediaFailed(empresaId, waId)
   } finally {
     mediaRetrying.delete(key)
   }
+}
+
+async function tryPersistMedia(
+  empresaId: string,
+  telefone: string,
+  waId: string,
+  msg: WAMessage,
+): Promise<boolean> {
+  const sock = getSocket(empresaId)
+  let latest = recallMsg(empresaId, msg.key) || msg
+  try {
+    if (sock?.updateMediaMessage) {
+      latest = (await sock.updateMediaMessage(latest)) || latest
+      rememberMsg(empresaId, latest)
+    }
+  } catch {
+    /* ignore */
+  }
+  const found = mediaNodeFromMsg(latest)
+  if (!found) return false
+  const got = await downloadNodeBytes(empresaId, latest, found.node!, found.kind, found.nome)
+  if (!got?.buffer.length) return false
+  const { saveMsgMedia, parseMsgMedia, withMsgMedia } = await import('../msg-media.js')
+  const media = saveMsgMedia(empresaId, waId, got.mime, got.buffer, got.nome)
+  const row = await prisma.mensagem.findFirst({
+    where: { empresaId, waMessageId: waId },
+    select: { id: true, payloadJson: true },
+  })
+  if (!row || parseMsgMedia(row.payloadJson)) return Boolean(row)
+  const texto = mediaPreviewLabel(found.kind, found.caption, got.nome)
+  await prisma.mensagem.update({
+    where: { id: row.id },
+    data: { payloadJson: withMsgMedia(row.payloadJson, media), tipo: found.kind, texto },
+  })
+  try {
+    const { touchPreview } = await import('../conversa-preview.js')
+    await touchPreview(empresaId, telefone, { preview: texto, dir: 'in', bumpUnread: false })
+  } catch {
+    /* ignore */
+  }
+  void import('../events.js').then(({ publishEmpresa }) =>
+    publishEmpresa(empresaId, 'inbox', { telefone, mediaReady: waId }),
+  )
+  return true
+}
+
+async function markMediaFailed(empresaId: string, waId: string) {
+  const { parseMsgMedia } = await import('../msg-media.js')
+  const row = await prisma.mensagem.findFirst({
+    where: { empresaId, waMessageId: waId },
+    select: { id: true, payloadJson: true },
+  })
+  if (!row || parseMsgMedia(row.payloadJson)) return
+  await prisma.mensagem.update({
+    where: { id: row.id },
+    data: { payloadJson: JSON.stringify({ mediaStatus: 'failed' }) },
+  })
+}
+
+/** Botão do painel: tenta baixar de novo a mídia que chegou sem arquivo. */
+export async function retryMessageMedia(empresaId: string, mensagemId: string): Promise<boolean> {
+  const row = await prisma.mensagem.findFirst({
+    where: { id: mensagemId, empresaId },
+    select: { id: true, waMessageId: true, telefone: true, payloadJson: true },
+  })
+  if (!row?.waMessageId) return false
+  const { parseMsgMedia } = await import('../msg-media.js')
+  if (parseMsgMedia(row.payloadJson)) return true
+  const msg = msgStore.get(empresaId)?.get(row.waMessageId)
+  if (!msg) return false
+  const ok = await tryPersistMedia(empresaId, row.telefone, row.waMessageId, msg)
+  if (!ok) await markMediaFailed(empresaId, row.waMessageId)
+  return ok
 }
 
 /** Presence em memória por empresa → telefone. */
@@ -437,6 +656,25 @@ export type LinkStatusDto = {
   lastError: string | null
 }
 
+/**
+ * Baileys joga "Stream Errored (conflict|restart required)" no close —
+ * isso é ciclo normal de reconnect, não defeito. Só devolve texto quando
+ * o cliente precisa agir; o resto fica undefined (UI não mostra).
+ */
+function publicWaDisconnectHint(code?: number): string | undefined {
+  if (code === DisconnectReason.loggedOut || code === DisconnectReason.forbidden) {
+    return 'Sessão encerrada no celular. Clique em Gerar QR para parear de novo.'
+  }
+  if (code === DisconnectReason.connectionReplaced) {
+    return 'WhatsApp abriu em outro lugar. Clique em Gerar QR para reconectar aqui.'
+  }
+  if (code === DisconnectReason.multideviceMismatch || code === DisconnectReason.badSession) {
+    return 'Sessão inválida. Use Desconectar e depois Gerar QR.'
+  }
+  // restartRequired / connectionClosed / connectionLost / timedOut / etc. → silêncio
+  return undefined
+}
+
 /** Sem `sock` — não pode ir no JSON (circular). */
 export function getLinkStatus(empresaId: string): LinkStatusDto {
   const s = sessions.get(empresaId)
@@ -511,10 +749,34 @@ function resolveSendJid(empresaId: string, to: string): string {
   return `${digits}@s.whatsapp.net`
 }
 
-function peerFromMessage(msg: WAMessage): { lid?: string; telefone: string; replyJid: string } | null {
+type PeerKind = 'dm' | 'canal' | 'grupo'
+
+function peerFromMessage(
+  msg: WAMessage,
+): { lid?: string; telefone: string; replyJid: string; peerKind: PeerKind } | null {
   const jid = msg.key.remoteJid
-  if (!jid || jid.endsWith('@g.us') || jid === 'status@broadcast') return null
+  if (!jid || jid === 'status@broadcast') return null
   const alt = msg.key.remoteJidAlt || undefined
+
+  // grupo → Conversas (sem bot)
+  if (isWaGroupPeer(jid)) {
+    const digits = jidToPhone(jid)
+    if (!digits) return null
+    return { lid: digits, telefone: digits, replyJid: jid, peerKind: 'grupo' }
+  }
+
+  // canal/newsletter → Atualizações (sem bot)
+  if (jid.includes('@newsletter') || (alt && String(alt).includes('@newsletter'))) {
+    const src = jid.includes('@newsletter') ? jid : String(alt)
+    const digits = jidToPhone(src)
+    if (!digits) return null
+    return {
+      lid: digits,
+      telefone: digits,
+      replyJid: src.includes('@') ? src : `${digits}@newsletter`,
+      peerKind: 'canal',
+    }
+  }
   if (jid.endsWith('@lid')) {
     const lid = jidToPhone(jid)
     const pn = alt && (alt.includes('@s.whatsapp.net') || alt.includes('@c.us')) ? jidToPhone(alt) : ''
@@ -523,15 +785,16 @@ function peerFromMessage(msg: WAMessage): { lid?: string; telefone: string; repl
         lid,
         telefone: pn,
         replyJid: `${pn}@s.whatsapp.net`,
+        peerKind: 'dm',
       }
     }
-    return { lid, telefone: lid, replyJid: jid }
+    return { lid, telefone: lid, replyJid: jid, peerKind: 'dm' }
   }
   const telefone = jidToPhone(jid)
   if (!telefone) return null
   const lid =
     alt && alt.endsWith('@lid') ? jidToPhone(alt) : isLikelyLid(telefone) ? telefone : undefined
-  return { lid, telefone, replyJid: `${telefone}@s.whatsapp.net` }
+  return { lid, telefone, replyJid: `${telefone}@s.whatsapp.net`, peerKind: 'dm' }
 }
 
 async function persistChatLine(
@@ -619,18 +882,34 @@ async function downloadInboundMedia(
   return { tipo, mime, nome, caption, payloadJson }
 }
 
+async function withTimeout<T>(p: Promise<T>, ms: number): Promise<T | null> {
+  let t: ReturnType<typeof setTimeout> | undefined
+  try {
+    return await Promise.race([
+      p,
+      new Promise<null>((resolve) => {
+        t = setTimeout(() => resolve(null), ms)
+      }),
+    ])
+  } finally {
+    if (t) clearTimeout(t)
+  }
+}
+
 async function downloadProfilePic(sock: WASocket, jids: string[]) {
   for (const jid of jids) {
     if (!jid) continue
-    try {
-      const url = await sock.profilePictureUrl(jid, 'image')
-      if (!url) continue
-      const res = await fetch(url)
-      if (!res.ok) continue
-      const buf = Buffer.from(await res.arrayBuffer())
-      if (buf.length > 200) return buf
-    } catch {
-      /* tenta próximo jid */
+    for (const kind of ['image', 'preview'] as const) {
+      try {
+        const url = await withTimeout(sock.profilePictureUrl(jid, kind), 8_000)
+        if (!url) continue
+        const res = await withTimeout(fetch(url), 8_000)
+        if (!res || !res.ok) continue
+        const buf = Buffer.from(await res.arrayBuffer())
+        if (buf.length > 200) return buf
+      } catch {
+        /* tenta próximo tipo/jid */
+      }
     }
   }
   return null
@@ -640,7 +919,7 @@ async function downloadProfilePic(sock: WASocket, jids: string[]) {
 export async function ensureClienteFoto(
   empresaId: string,
   clienteId: string,
-  opts?: { telefone?: string; waLid?: string | null; force?: boolean },
+  opts?: { telefone?: string; waLid?: string | null; force?: boolean; tipoContato?: string | null },
 ) {
   const { isLocalClienteFoto, saveClienteFoto, clienteFotoUrl, hasClienteFoto } = await import(
     '../cliente-foto.js'
@@ -664,11 +943,17 @@ export async function ensureClienteFoto(
   const tel = (opts?.telefone || cliente.telefone || '').replace(/\D/g, '')
   const lid = (opts?.waLid || cliente.waLid || '').replace(/\D/g, '')
   const remembered = replyJidByPeer.get(peerKey(empresaId, tel))
+  const tipo = opts?.tipoContato || cliente.tipoContato
+  const canal =
+    isCanalTipo(tipo) || Boolean(remembered?.includes('@newsletter')) || isWaChannelPeer(remembered)
+  const grupo = isGrupoTipo(tipo) || Boolean(remembered && isWaGroupPeer(remembered))
   const jids = [
     remembered,
-    tel && !isLikelyLid(tel) ? `${tel}@s.whatsapp.net` : '',
-    lid ? `${lid}@lid` : '',
-    isLikelyLid(tel) ? `${tel}@lid` : '',
+    canal && tel ? `${tel}@newsletter` : '',
+    grupo && tel ? `${tel}@g.us` : '',
+    !canal && !grupo && tel && !isLikelyLid(tel) ? `${tel}@s.whatsapp.net` : '',
+    !canal && !grupo && lid ? `${lid}@lid` : '',
+    !canal && !grupo && isLikelyLid(tel) ? `${tel}@lid` : '',
   ].filter(Boolean) as string[]
 
   const buf = await downloadProfilePic(sock, jids)
@@ -698,12 +983,22 @@ async function maybeFetchFoto(empresaId: string, telefone: string, jid: string) 
 /** Enfileira fetch de fotos faltantes (lista do painel). */
 export function voidFetchMissingFotos(
   empresaId: string,
-  rows: { id: string; telefone: string; waLid?: string | null; fotoUrl?: string | null }[],
+  rows: {
+    id: string
+    telefone: string
+    waLid?: string | null
+    fotoUrl?: string | null
+    tipoContato?: string | null
+  }[],
 ) {
   void import('../cliente-foto.js').then(({ hasClienteFoto }) => {
-    const missing = rows.filter((c) => !hasClienteFoto(empresaId, c.id)).slice(0, 12)
+    const missing = rows.filter((c) => !hasClienteFoto(empresaId, c.id)).slice(0, 40)
     for (const c of missing) {
-      void ensureClienteFoto(empresaId, c.id, { telefone: c.telefone, waLid: c.waLid })
+      void ensureClienteFoto(empresaId, c.id, {
+        telefone: c.telefone,
+        waLid: c.waLid,
+        tipoContato: c.tipoContato,
+      })
     }
   })
 }
@@ -711,7 +1006,12 @@ export function voidFetchMissingFotos(
 async function resolvePeer(empresaId: string, msg: WAMessage) {
   const peer = peerFromMessage(msg)
   if (!peer) return null
-  let { lid, telefone, replyJid } = peer
+  let { lid, telefone, replyJid, peerKind } = peer
+  if (peerKind !== 'dm') {
+    rememberReplyJid(empresaId, telefone, replyJid)
+    await setPeerTipo(empresaId, telefone, peerKind).catch(() => {})
+    return { telefone, replyJid, lid, peerKind }
+  }
   if (replyJid.endsWith('@lid') || isLikelyLid(telefone)) {
     const sock = getSocket(empresaId)
     const lidJid = replyJid.endsWith('@lid') ? replyJid : `${telefone}@lid`
@@ -736,7 +1036,7 @@ async function resolvePeer(empresaId: string, msg: WAMessage) {
       .catch(() => {})
   }
   rememberReplyJid(empresaId, telefone, replyJid)
-  return { telefone, replyJid, lid }
+  return { telefone, replyJid, lid, peerKind: 'dm' as PeerKind }
 }
 
 async function onMessage(empresaId: string, msg: WAMessage) {
@@ -745,7 +1045,7 @@ async function onMessage(empresaId: string, msg: WAMessage) {
   rememberMsg(empresaId, msg)
   const peer = await resolvePeer(empresaId, msg)
   if (!peer) return
-  const { telefone } = peer
+  const { telefone, peerKind } = peer
 
   const tenant = await ensureTenantSnap(empresaId)
   const pushName = msg.pushName || undefined
@@ -796,7 +1096,7 @@ async function onMessage(empresaId: string, msg: WAMessage) {
   } else if (text) {
     // Mensagem do celular não consome o menu numerado do cliente.
     if (!fromDevice) {
-      const mapped = resolvePendingChoice(empresaId, telefone, text)
+      const mapped = await resolvePendingChoice(empresaId, telefone, text)
       if (mapped) {
         incoming = { kind: 'button', id: mapped, title: text }
       }
@@ -831,6 +1131,42 @@ async function onMessage(empresaId: string, msg: WAMessage) {
         previewTxt = mediaPreviewLabel(found.kind, found.caption, found.nome)
       }
     }
+  } else if (incoming.kind === 'text') {
+    // promo/grupo: texto + imagem (thumb WA ou og:image do link — thumb sozinho fica minúsculo)
+    let imgBuf: Buffer | null = null
+    let imgMime = 'image/jpeg'
+    const preview = await extractPreviewImage(empresaId, msg, waId)
+    if (preview?.buffer.length) {
+      imgBuf = preview.buffer
+      imgMime = preview.mime
+    }
+    if (!imgBuf || imgBuf.length < 12_000) {
+      const og = await fetchOgImageFromText(incoming.text)
+      if (og && (!imgBuf || og.length > imgBuf.length)) {
+        imgBuf = og
+        imgMime = 'image/jpeg'
+      }
+    }
+    if (imgBuf) {
+      const { saveMsgMedia } = await import('../msg-media.js')
+      const media = saveMsgMedia(empresaId, waId, imgMime, imgBuf, 'preview.jpg')
+      payloadJson = JSON.stringify({ media })
+      persistTipo = 'image'
+      previewTxt = incoming.text
+    }
+  }
+
+  // grupo/canal: guarda quem mandou (nome + número) no payload — bolha estilo WA
+  if (!fromDevice && peerKind !== 'dm') {
+    const { withMsgSender } = await import('../msg-media.js')
+    const part =
+      msg.key.participant ||
+      (msg.key as { participantAlt?: string }).participantAlt ||
+      ''
+    payloadJson = withMsgSender(payloadJson, {
+      nome: pushName || '',
+      telefone: part ? jidToPhone(part) : '',
+    })
   }
 
   // Reentrega (resend): já existe msg sem mídia → só atualiza payload e sai
@@ -840,11 +1176,18 @@ async function onMessage(empresaId: string, msg: WAMessage) {
   })
   if (existing) {
     if (payloadJson) {
-      const { parseMsgMedia } = await import('../msg-media.js')
+      const { parseMsgMedia, withMsgMedia, parseMsgSender, withMsgSender } = await import(
+        '../msg-media.js',
+      )
       if (!parseMsgMedia(existing.payloadJson)) {
+        const media = parseMsgMedia(payloadJson)
+        let next = existing.payloadJson
+        if (media) next = withMsgMedia(next, media)
+        const sender = parseMsgSender(payloadJson)
+        if (sender) next = withMsgSender(next, sender)
         await prisma.mensagem.update({
           where: { id: existing.id },
-          data: { payloadJson, tipo: persistTipo, texto: previewTxt },
+          data: { payloadJson: next, tipo: persistTipo, texto: previewTxt },
         })
         void import('../events.js').then(({ publishEmpresa }) =>
           publishEmpresa(empresaId, 'inbox', { telefone, mediaReady: waId }),
@@ -866,6 +1209,11 @@ async function onMessage(empresaId: string, msg: WAMessage) {
     await ensureConversaFromSync(empresaId, telefone, null, {
       preview: previewTxt,
       dir: 'out',
+      peerTipo: peerKind === 'dm' ? undefined : peerKind,
+    })
+  } else if (peerKind !== 'dm') {
+    await ensureConversaFromSync(empresaId, telefone, pushName || null, {
+      peerTipo: peerKind,
     })
   }
 
@@ -894,6 +1242,8 @@ async function onMessage(empresaId: string, msg: WAMessage) {
   if (fromDevice) return
 
   void maybeFetchFoto(empresaId, telefone, peer.replyJid)
+  // canal / grupo: sem bot, fora de hora ou atendimento auto
+  if (peerKind !== 'dm' || isNonDmPeer(peer.replyJid)) return
   await handleIncoming(tenant, telefone, incoming, pushName)
 }
 
@@ -926,7 +1276,7 @@ function finishHistoryWaiters(empresaId: string) {
 function isPersonalJid(jid: string | null | undefined): jid is string {
   if (!jid) return false
   if (jid === 'status@broadcast') return false
-  if (jid.endsWith('@g.us') || jid.includes('@newsletter') || jid.endsWith('@broadcast')) return false
+  if (isWaGroupPeer(jid) || jid.includes('@newsletter') || jid.endsWith('@broadcast')) return false
   return jid.endsWith('@s.whatsapp.net') || jid.endsWith('@lid') || jid.endsWith('@c.us')
 }
 
@@ -967,34 +1317,61 @@ async function ensureConversaFromSync(
   empresaId: string,
   telefone: string,
   nome?: string | null,
-  opts?: { preview?: string; previewAt?: Date; dir?: 'in' | 'out' },
+  opts?: {
+    preview?: string
+    previewAt?: Date
+    dir?: 'in' | 'out'
+    peerTipo?: 'canal' | 'grupo'
+    /** false = só atualiza se já existir (não cria stub de co-participante de grupo) */
+    createIfMissing?: boolean
+  },
 ) {
   const digits = telefone.replace(/\D/g, '')
-  if (!digits) return null
+  if (!digits || digits === '0') return null
   let cliente = await prisma.cliente.findUnique({
     where: { empresaId_telefone: { empresaId, telefone: digits } },
   })
+  const nomeResolved = (nome || recallContactName(empresaId, digits) || '').trim() || null
   if (!cliente) {
+    if (opts?.createIfMissing === false) return null
     cliente = await prisma.cliente.create({
       data: {
         empresaId,
         telefone: digits,
-        nome: nome?.trim() || null,
-        waLid: isLikelyLid(digits) ? digits : null,
+        nome: nomeResolved,
+        waLid: isLikelyLid(digits) || opts?.peerTipo ? digits : null,
+        ...(opts?.peerTipo ? { tipoContato: opts.peerTipo } : {}),
       },
     })
-  } else if (nome?.trim() && !cliente.nome) {
-    cliente = await prisma.cliente.update({
-      where: { id: cliente.id },
-      data: { nome: nome.trim() },
-    })
+  } else {
+    if (opts?.peerTipo && cliente.tipoContato !== opts.peerTipo) {
+      await prisma.cliente.update({
+        where: { id: cliente.id },
+        data: { tipoContato: opts.peerTipo },
+      })
+      cliente = { ...cliente, tipoContato: opts.peerTipo }
+    }
+    if (nomeResolved) {
+      await applyPeerNome(empresaId, {
+        nome: nomeResolved,
+        telefone: digits,
+        waLid: cliente.waLid,
+        fromAddressBook: Boolean(opts?.peerTipo),
+      })
+      if (!cliente.nome) {
+        cliente = await prisma.cliente.findUniqueOrThrow({ where: { id: cliente.id } })
+      }
+    }
   }
 
   let conv = await prisma.conversas.findUnique({
     where: { empresaId_telefone: { empresaId, telefone: digits } },
   })
   const preview = (opts?.preview || '').trim()
+  const at = opts?.previewAt
+  const newerAt = Boolean(at && (!conv?.ultimaPreviewAt || at > conv.ultimaPreviewAt))
   if (!conv) {
+    if (opts?.createIfMissing === false) return null
     conv = await prisma.conversas.create({
       data: {
         empresaId,
@@ -1005,27 +1382,32 @@ async function ensureConversaFromSync(
         ...(preview
           ? {
               ultimaPreview: preview.slice(0, 160),
-              ultimaPreviewAt: opts?.previewAt || new Date(),
+              ultimaPreviewAt: at || new Date(),
               ultimaPreviewDir: opts?.dir || 'in',
             }
-          : {}),
+          : at
+            ? { ultimaPreviewAt: at }
+            : {}),
       },
     })
   } else {
+    const patch: {
+      escondidaPainel: boolean
+      ultimaPreview?: string
+      ultimaPreviewAt?: Date
+      ultimaPreviewDir?: string
+    } = { escondidaPainel: false }
+    if (preview && newerAt) {
+      patch.ultimaPreview = preview.slice(0, 160)
+      patch.ultimaPreviewAt = at || new Date()
+      patch.ultimaPreviewDir = opts?.dir || conv.ultimaPreviewDir || 'in'
+    } else if (!preview && newerAt && at) {
+      // só timestamp do chat WA — necessário p/ ordenar como o WhatsApp
+      patch.ultimaPreviewAt = at
+    }
     conv = await prisma.conversas.update({
       where: { id: conv.id },
-      data: {
-        escondidaPainel: false,
-        ...(preview &&
-        (!conv.ultimaPreviewAt ||
-          (opts?.previewAt && opts.previewAt > conv.ultimaPreviewAt))
-          ? {
-              ultimaPreview: preview.slice(0, 160),
-              ultimaPreviewAt: opts?.previewAt || new Date(),
-              ultimaPreviewDir: opts?.dir || conv.ultimaPreviewDir || 'in',
-            }
-          : {}),
-      },
+      data: patch,
     })
   }
   return conv
@@ -1046,14 +1428,63 @@ async function persistHistoryMessage(empresaId: string, msg: WAMessage): Promise
 
   const ts = Number(msg.messageTimestamp)
   const createdAt = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000) : new Date()
+  // histórico antigo (>6 meses): não cria/atualiza conversa no painel
+  if (!isRecentInboxActivity(createdAt)) return false
 
+  const digits = peer.telefone.replace(/\D/g, '')
   await ensureConversaFromSync(empresaId, peer.telefone, msg.pushName || null, {
     preview: texto || `[${tipo}]`,
     previewAt: createdAt,
     dir: direcao,
+    peerTipo: peer.peerKind === 'dm' ? undefined : peer.peerKind,
   })
+  if (direcao === 'in' && digits) {
+    await prisma.conversas.updateMany({
+      where: {
+        empresaId,
+        telefone: digits,
+        OR: [{ ultimaMsgClienteAt: null }, { ultimaMsgClienteAt: { lt: createdAt } }],
+      },
+      data: { ultimaMsgClienteAt: createdAt },
+    })
+  }
   rememberReplyJid(empresaId, peer.telefone, peer.replyJid)
   if (peer.lid) rememberReplyJid(empresaId, peer.lid, peer.replyJid)
+
+  let histTipo = tipo
+  let histTexto = texto || null
+  let histPayload: string | null = null
+
+  // histórico: só imagem/figurinha (vídeo/áudio estouram heap no sync em lote)
+  if (tipo === 'image' || tipo === 'sticker') {
+    const media = await downloadInboundMedia(empresaId, msg, waId)
+    if (media?.payloadJson) {
+      histPayload = media.payloadJson
+      histTipo = media.tipo
+      histTexto = mediaPreviewLabel(media.tipo, media.caption, media.nome)
+    }
+  } else if (tipo === 'text' && texto) {
+    const preview = await extractPreviewImage(empresaId, msg, waId)
+    if (preview) {
+      const { saveMsgMedia } = await import('../msg-media.js')
+      const media = saveMsgMedia(empresaId, waId, preview.mime, preview.buffer, preview.nome)
+      histPayload = JSON.stringify({ media })
+      histTipo = 'image'
+      histTexto = texto
+    }
+  }
+
+  if (direcao === 'in' && peer.peerKind !== 'dm') {
+    const { withMsgSender } = await import('../msg-media.js')
+    const part =
+      msg.key.participant ||
+      (msg.key as { participantAlt?: string }).participantAlt ||
+      ''
+    histPayload = withMsgSender(histPayload, {
+      nome: msg.pushName || '',
+      telefone: part ? jidToPhone(part) : '',
+    })
+  }
 
   try {
     await prisma.mensagem.create({
@@ -1062,16 +1493,59 @@ async function persistHistoryMessage(empresaId: string, msg: WAMessage): Promise
         telefone: peer.telefone.replace(/\D/g, ''),
         waMessageId: waId,
         direcao,
-        tipo,
-        texto: texto || null,
+        tipo: histTipo,
+        texto: histTexto,
         status: direcao === 'out' ? 'sent' : 'received',
         createdAt,
+        ...(histPayload ? { payloadJson: histPayload } : {}),
       },
     })
   } catch {
     return false
   }
   return true
+}
+
+/** Preenche/substitui preview minúsculo por og:image — 1 por vez, teto baixo. */
+let ogBackfillBusy = false
+export function voidBackfillTextImages(
+  empresaId: string,
+  rows: { id: string; texto?: string | null; payloadJson?: string | null; tipo?: string }[],
+) {
+  if (ogBackfillBusy) return
+  void (async () => {
+    ogBackfillBusy = true
+    try {
+      const { parseMsgMedia, withMsgMedia, saveMsgMedia, readMsgMedia } = await import('../msg-media.js')
+      const candidates = rows
+        .filter((r) => /https:\/\//i.test(r.texto || ''))
+        .filter((r) => {
+          const media = parseMsgMedia(r.payloadJson)
+          if (!media) return true
+          const buf = readMsgMedia(empresaId, media.file)
+          // thumb WA costuma ser <12KB; troca pela capa do anúncio
+          return !buf || buf.length < 12_000
+        })
+        .slice(0, 3)
+      for (const r of candidates) {
+        const buf = await fetchOgImageFromText(r.texto || '')
+        if (!buf || buf.length < 12_000) continue
+        const media = saveMsgMedia(empresaId, r.id, 'image/jpeg', buf, 'preview.jpg')
+        await prisma.mensagem.update({
+          where: { id: r.id },
+          data: {
+            payloadJson: withMsgMedia(r.payloadJson, media),
+            tipo: r.tipo === 'text' || !r.tipo ? 'image' : r.tipo,
+          },
+        })
+        void import('../events.js').then(({ publishEmpresa }) =>
+          publishEmpresa(empresaId, 'inbox', { mediaReady: r.id }),
+        )
+      }
+    } finally {
+      ogBackfillBusy = false
+    }
+  })()
 }
 
 async function importHistoryChunk(
@@ -1084,28 +1558,60 @@ async function importHistoryChunk(
 ) {
   const names = new Map<string, string>()
   for (const c of data.contacts || []) {
-    const raw = c.id || c.lid || c.phoneNumber || ''
-    const jid = raw.includes('@') ? raw : raw ? `${raw.replace(/\D/g, '')}@s.whatsapp.net` : ''
-    if (!isPersonalJid(jid)) continue
-    const phone = jidToPhone(jid)
-    const nome = c.notify || c.name || c.verifiedName
-    if (phone && nome) names.set(phone, nome)
+    const nome = (c.name || c.verifiedName || c.notify || '').trim()
+    if (!nome) continue
+    const rawIds = [c.id, c.lid, c.phoneNumber].filter(Boolean) as string[]
+    for (const raw of rawIds) {
+      const jid = raw.includes('@') ? raw : `${raw.replace(/\D/g, '')}@s.whatsapp.net`
+      if (!isPersonalJid(jid) && !raw.includes('@lid')) continue
+      const phone = jidToPhone(jid)
+      if (!phone) continue
+      names.set(phone, nome)
+      void applyPeerNome(empresaId, {
+        nome,
+        telefone: phone,
+        waLid: c.lid ? jidToPhone(c.lid) : isLikelyLid(phone) ? phone : null,
+        fromAddressBook: Boolean(c.name),
+      })
+    }
   }
 
   let chatN = 0
   for (const chat of data.chats || []) {
-    const jid = chat.id
-    if (!isPersonalJid(jid)) continue
+    const jid = chat.id || ''
+    const isCanal = jid.includes('@newsletter')
+    const isGrupo = isWaGroupPeer(jid)
+    if (!isPersonalJid(jid) && !isCanal && !isGrupo) continue
     const phone = jidToPhone(jid)
     if (!phone) continue
+    if (isCanal || isGrupo) rememberReplyJid(empresaId, phone, jid)
     const ts = Number(chat.conversationTimestamp || chat.lastMessageRecvTimestamp || 0)
-    const previewAt = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000) : undefined
-    const chatName = typeof (chat as { name?: string }).name === 'string' ? (chat as { name?: string }).name : null
-    await ensureConversaFromSync(empresaId, phone, names.get(phone) || chatName || null, {
+    // sem atividade recente: não puxa (agenda/WA manda chats velhos demais)
+    if (!isRecentInboxActivity(ts)) continue
+    const previewAt = new Date(ts < 1e12 ? ts * 1000 : ts)
+    const chatName =
+      typeof (chat as { name?: string }).name === 'string' ? (chat as { name?: string }).name : null
+    const subject =
+      typeof (chat as { subject?: string }).subject === 'string'
+        ? (chat as { subject?: string }).subject
+        : null
+    const nome = names.get(phone) || chatName || subject || null
+    // DM: não cria conversa só porque o WA listou o chat (co-participantes de grupo vazam aqui)
+    await ensureConversaFromSync(empresaId, phone, nome, {
       preview: undefined,
       previewAt,
       dir: 'in',
+      peerTipo: isCanal ? 'canal' : isGrupo ? 'grupo' : undefined,
+      createIfMissing: isCanal || isGrupo,
     })
+    if ((isCanal || isGrupo) && nome) {
+      await applyPeerNome(empresaId, {
+        nome,
+        telefone: phone,
+        waLid: phone,
+        fromAddressBook: true,
+      })
+    }
     chatN += 1
   }
 
@@ -1234,9 +1740,10 @@ export async function startLink(
     auth: state,
     logger,
     printQRInTerminal: false,
-    // Mac OS + Desktop é o par que faz o WhatsApp enviar o histórico FULL no pareamento.
-    browser: Browsers.macOS('Desktop'),
-    syncFullHistory: true,
+    // Chrome/Ubuntu: estável no pareamento. Desktop/Darwin derrubava sessão com Connection Terminated.
+    browser: Browsers.ubuntu('Chrome'),
+    // FULL no pareamento deixa o celular lento/falhando; RECENT/bootstrap ainda entram.
+    syncFullHistory: false,
     shouldSyncHistoryMessage: () => true,
     markOnlineOnConnect: false,
     getMessage: async (key) => recallMsg(empresaId, key)?.message ?? undefined,
@@ -1253,6 +1760,9 @@ export async function startLink(
       session.qrDataUrl = await qrcode.toDataURL(qr)
       session.lastError = undefined
       sessions.set(empresaId, { ...session })
+      void import('../events.js').then(({ publishEmpresa }) =>
+        publishEmpresa(empresaId, 'wa', { status: 'qr', qrDataUrl: session.qrDataUrl ?? null }),
+      )
     }
     if (connection === 'open') {
       session.status = 'open'
@@ -1271,17 +1781,27 @@ export async function startLink(
       void import('../events.js').then(({ publishEmpresa }) =>
         publishEmpresa(empresaId, 'wa', { status: 'open', phoneE164: me ?? null }),
       )
+      // classifica canal vs grupo (120363 ambíguo) + agenda/notify até 5000
+      setTimeout(() => {
+        voidClassifyPeerKinds(empresaId)
+        void backfillPeerNames(empresaId, 5000).catch((e) =>
+          console.error('[baileys] backfill nomes', e),
+        )
+      }, 4_000)
     }
     if (connection === 'close') {
       const code = (lastDisconnect?.error as Boom | undefined)?.output?.statusCode
       const loggedOut = code === DisconnectReason.loggedOut
+      // QR morre junto com o socket — manter na tela faz o celular falhar com "verifique a internet".
       session.status = 'close'
       session.qrDataUrl = undefined
-      session.lastError = lastDisconnect?.error?.message
+      // nunca expor Boom cru ("Stream Errored…") — cliente acha que a plataforma quebrou
+      session.lastError = publicWaDisconnectHint(code)
       sessions.set(empresaId, { ...session })
       void import('../events.js').then(({ publishEmpresa }) =>
         publishEmpresa(empresaId, 'wa', {
           status: 'close',
+          qrDataUrl: null,
           lastError: session.lastError ?? null,
           loggedOut,
         }),
@@ -1290,6 +1810,7 @@ export async function startLink(
       else if (linkEpoch.get(empresaId) === epoch) {
         setTimeout(() => {
           if (linkEpoch.get(empresaId) !== epoch) return
+          if (sessions.get(empresaId)?.status === 'open') return
           startLink(empresaId).catch((e) => console.error('[baileys] reconnect', e))
         }, 2000)
       }
@@ -1329,11 +1850,61 @@ export async function startLink(
     if (linkEpoch.get(empresaId) !== epoch) return
     void (async () => {
       for (const chat of chats) {
-        if (!isPersonalJid(chat.id)) continue
-        const phone = jidToPhone(chat.id!)
+        const jid = chat.id || ''
+        const isCanal = jid.includes('@newsletter')
+        const isGrupo = isWaGroupPeer(jid)
+        if (!isPersonalJid(jid) && !isCanal && !isGrupo) continue
+        const phone = jidToPhone(jid)
         if (!phone) continue
         try {
-          await ensureConversaFromSync(empresaId, phone, chat.name || null)
+          if (isCanal || isGrupo) rememberReplyJid(empresaId, phone, jid)
+          const chatName =
+            (
+              (typeof (chat as { name?: string }).name === 'string'
+                ? (chat as { name?: string }).name
+                : '') ||
+              (typeof (chat as { subject?: string }).subject === 'string'
+                ? (chat as { subject?: string }).subject
+                : '') ||
+              ''
+            ).trim()
+          if (chatName) {
+            await applyPeerNome(empresaId, {
+              nome: chatName,
+              telefone: phone,
+              waLid: isCanal || isGrupo || isLikelyLid(phone) ? phone : null,
+              fromAddressBook: isCanal || isGrupo,
+            })
+          }
+          const chatTs = Number(
+            (chat as { conversationTimestamp?: number }).conversationTimestamp ||
+              (chat as { lastMessageRecvTimestamp?: number }).lastMessageRecvTimestamp ||
+              0,
+          )
+          // upsert ao vivo: se tiver ts antigo (>6m), ignora; sem ts = atividade corrente
+          if (chatTs > 0 && !isRecentInboxActivity(chatTs)) continue
+          const previewAt =
+            chatTs > 0 ? new Date(chatTs < 1e12 ? chatTs * 1000 : chatTs) : new Date()
+          // DM: não cria stub — só canal/grupo; 1:1 entra via mensagem real
+          await ensureConversaFromSync(empresaId, phone, chatName || null, {
+            peerTipo: isCanal ? 'canal' : isGrupo ? 'grupo' : undefined,
+            previewAt,
+            dir: 'in',
+            createIfMissing: isCanal || isGrupo,
+          })
+          if (isCanal) void enrichChannelMeta(empresaId, phone).catch(() => null)
+          if (isGrupo) {
+            const cli = await prisma.cliente.findFirst({
+              where: { empresaId, telefone: phone },
+              select: { id: true },
+            })
+            if (cli) {
+              void ensureClienteFoto(empresaId, cli.id, {
+                telefone: phone,
+                tipoContato: 'grupo',
+              }).catch(() => null)
+            }
+          }
           historyState(empresaId).chats += 1
           historyState(empresaId).lastAt = Date.now()
         } catch {
@@ -1343,17 +1914,57 @@ export async function startLink(
     })()
   })
 
+  async function ingestContactName(c: Contact) {
+    const nome = (c.name || c.verifiedName || c.notify || '').trim()
+    if (!nome) return
+    const pn = c.phoneNumber
+      ? jidToPhone(c.phoneNumber)
+      : c.id?.includes('@s.whatsapp.net') || c.id?.includes('@c.us')
+        ? jidToPhone(c.id)
+        : ''
+    const lid = c.lid
+      ? jidToPhone(c.lid)
+      : c.id?.endsWith('@lid')
+        ? jidToPhone(c.id)
+        : ''
+    if (!pn && !lid) return
+    if (isWaChannelPeer(pn || lid) || isWaGroupPeer(pn || lid)) return
+    if (pn && lid && pn !== lid) {
+      await mergePeerIdentity(empresaId, lid, pn).catch(() => {})
+    }
+    // só nome da agenda — NÃO cria conversa (senão a inbox enche com contatos sem chat recente)
+    const changed = await applyPeerNome(empresaId, {
+      nome,
+      telefone: pn || null,
+      waLid: lid || null,
+      fromAddressBook: Boolean(c.name),
+    })
+    if (changed > 0) {
+      void import('../events.js').then(({ publishEmpresa }) =>
+        publishEmpresa(empresaId, 'inbox', { nomeAtualizado: true }),
+      )
+    }
+  }
+
   sock.ev.on('contacts.upsert', (contacts) => {
     if (linkEpoch.get(empresaId) !== epoch) return
     void (async () => {
       for (const c of contacts) {
-        const jid = c.id
-        if (!isPersonalJid(jid)) continue
-        const phone = jidToPhone(jid)
-        const nome = c.notify || c.name || c.verifiedName
-        if (!phone || !nome) continue
         try {
-          await ensureConversaFromSync(empresaId, phone, nome)
+          await ingestContactName(c)
+        } catch {
+          /* ignore */
+        }
+      }
+    })()
+  })
+
+  sock.ev.on('contacts.update', (contacts) => {
+    if (linkEpoch.get(empresaId) !== epoch) return
+    void (async () => {
+      for (const c of contacts) {
+        try {
+          await ingestContactName(c as Contact)
         } catch {
           /* ignore */
         }
@@ -1463,14 +2074,14 @@ export async function startLink(
   return session
 }
 
-/** Aguarda QR ou open (máx ~10s). */
-export async function waitForQrOrOpen(empresaId: string, ms = 10000): Promise<LinkStatusDto> {
+/** Aguarda QR ou open (máx ~25s). */
+export async function waitForQrOrOpen(empresaId: string, ms = 25000): Promise<LinkStatusDto> {
   const started = Date.now()
   while (Date.now() - started < ms) {
     const s = getLinkStatus(empresaId)
     if (s.status === 'qr' && s.qrDataUrl) return s
     if (s.status === 'open') return s
-    if (s.lastError && s.status === 'close') return s
+    // "Connection Terminated" costuma ser transitório; o retry ainda pode emitir QR.
     await new Promise((r) => setTimeout(r, 400))
   }
   return getLinkStatus(empresaId)
@@ -1519,12 +2130,27 @@ export async function resumeSavedLinks() {
 export async function resolveOutboundJid(empresaId: string, to: string): Promise<{ jid: string; telefone: string }> {
   const sock = getSocket(empresaId)
   let digits = to.replace(/\D/g, '')
+  const remembered = replyJidByPeer.get(peerKey(empresaId, digits))
+  const cliente = await prisma.cliente.findFirst({
+    where: { empresaId, OR: [{ telefone: digits }, { waLid: digits }] },
+    select: { telefone: true, tipoContato: true },
+  })
+  // canal = só leitura; grupo usa @g.us; DM segue fluxo normal
+  if (
+    isCanalTipo(cliente?.tipoContato) ||
+    remembered?.includes('@newsletter') ||
+    isWaChannelPeer(to)
+  ) {
+    throw new Error('Canais do WhatsApp são só leitura no painel.')
+  }
+  if (isGrupoTipo(cliente?.tipoContato) || (remembered && isWaGroupPeer(remembered)) || isWaGroupPeer(to)) {
+    const jid = remembered && isWaGroupPeer(remembered) ? remembered : `${digits}@g.us`
+    rememberReplyJid(empresaId, digits, jid)
+    return { jid, telefone: digits }
+  }
   // se conversa ainda é LID, tenta PN no cliente
-  if (isLikelyLid(digits)) {
-    const c = await prisma.cliente.findFirst({
-      where: { empresaId, OR: [{ telefone: digits }, { waLid: digits }] },
-    })
-    if (c && !isLikelyLid(c.telefone)) digits = c.telefone
+  if (isLikelyLid(digits) && cliente && !isLikelyLid(cliente.telefone)) {
+    digits = cliente.telefone
   }
   let jid = resolveSendJid(empresaId, digits)
   if (jid.endsWith('@lid') || isLikelyLid(digits)) {
@@ -1563,7 +2189,12 @@ export async function sendBaileysTyping(empresaId: string, to: string, ms: numbe
   }
 }
 
-export async function sendBaileysText(empresaId: string, to: string, text: string) {
+export async function sendBaileysText(
+  empresaId: string,
+  to: string,
+  text: string,
+  opts?: { panelUserId?: string | null },
+) {
   const { assertOutboundAllowed } = await import('../billing.js')
   await assertOutboundAllowed(empresaId)
   const sock = getSocket(empresaId)
@@ -1583,6 +2214,9 @@ export async function sendBaileysText(empresaId: string, to: string, text: strin
       tipo: 'text',
       texto: text,
       status: 'sent',
+      ...(opts?.panelUserId
+        ? { payloadJson: JSON.stringify({ panelUserId: opts.panelUserId }) }
+        : {}),
     },
   })
   try {
@@ -1662,4 +2296,344 @@ export async function sendBaileysMedia(
 
 export function isBaileysOpen(empresaId: string) {
   return sessions.get(empresaId)?.status === 'open'
+}
+
+const backfillBusy = new Set<string>()
+const backfillLastAt = new Map<string, number>()
+
+/**
+ * Preenche nomes faltantes (até `limit`, max 5000):
+ * 1) cache da agenda WA
+ * 2) LID → PN (merge) e nome do PN
+ * 3) publica inbox se algo mudou
+ */
+export async function backfillPeerNames(
+  empresaId: string,
+  limit = 5000,
+  opts?: { force?: boolean },
+) {
+  if (backfillBusy.has(empresaId)) return { updated: 0, scanned: 0, busy: true }
+  const now = Date.now()
+  if (!opts?.force && (backfillLastAt.get(empresaId) || 0) > now - 15_000) {
+    return { updated: 0, scanned: 0, throttled: true }
+  }
+  backfillBusy.add(empresaId)
+  backfillLastAt.set(empresaId, now)
+  let updated = 0
+  let scanned = 0
+  try {
+    if (!isBaileysOpen(empresaId)) return { updated: 0, scanned: 0, offline: true }
+    // limpa máscaras +55∙∙∙∙ gravadas como "nome"
+    await prisma.cliente.updateMany({
+      where: {
+        empresaId,
+        OR: [{ nome: { startsWith: '+55' } }, { nome: { equals: 'Contato WhatsApp' } }],
+      },
+      data: { nome: null },
+    })
+    const sock = getSocket(empresaId)
+    const rows = await listNamelessClientes(empresaId, limit)
+    scanned = rows.length
+    for (const c of rows) {
+      const digits = c.telefone.replace(/\D/g, '')
+      const lid = (c.waLid || (isLikelyLid(digits) ? digits : '')).replace(/\D/g, '')
+
+      const cached =
+        recallContactName(empresaId, digits) ||
+        (lid ? recallContactName(empresaId, lid) : null)
+      if (cached && isUsefulWaName(cached)) {
+        updated += await applyPeerNome(empresaId, {
+          nome: cached,
+          telefone: digits,
+          waLid: lid || null,
+          fromAddressBook: true,
+        })
+        continue
+      }
+
+      if (lid && sock?.signalRepository?.lidMapping?.getPNForLID) {
+        try {
+          const pnJid = await sock.signalRepository.lidMapping.getPNForLID(`${lid}@lid`)
+          const pn = pnJid ? jidToPhone(pnJid) : ''
+          if (pn && !isLikelyLid(pn) && pn !== digits) {
+            await mergePeerIdentity(empresaId, lid, pn)
+            const pnCliente = await prisma.cliente.findUnique({
+              where: { empresaId_telefone: { empresaId, telefone: pn } },
+            })
+            if (isUsefulWaName(pnCliente?.nome)) {
+              updated += 1
+              continue
+            }
+            const pnCached = recallContactName(empresaId, pn)
+            if (pnCached) {
+              updated += await applyPeerNome(empresaId, {
+                nome: pnCached,
+                telefone: pn,
+                waLid: lid,
+                fromAddressBook: true,
+              })
+            }
+          }
+        } catch {
+          /* próximo */
+        }
+      }
+    }
+    if (updated > 0) {
+      void import('../events.js').then(({ publishEmpresa }) =>
+        publishEmpresa(empresaId, 'inbox', { nomesBackfill: updated }),
+      )
+      console.log(`[baileys] nomes backfill +${updated}/${scanned} (${empresaId})`)
+    }
+    return { updated, scanned }
+  } finally {
+    backfillBusy.delete(empresaId)
+  }
+}
+
+/** Dispara backfill em background (lista / recarregar). */
+export function voidBackfillPeerNames(empresaId: string, limit = 5000) {
+  void backfillPeerNames(empresaId, limit).catch(() => null)
+}
+
+export type WaCommunityItem = {
+  id: string
+  nome: string
+  participantes: number
+  anuncios: boolean
+  fotoUrl: string | null
+}
+
+function comunidadesCachePath(empresaId: string) {
+  return resolve(sessionDir(empresaId), 'comunidades-cache.json')
+}
+
+function saveComunidadesCache(empresaId: string, items: WaCommunityItem[]) {
+  try {
+    mkdirSync(sessionDir(empresaId), { recursive: true })
+    writeFileSync(
+      comunidadesCachePath(empresaId),
+      JSON.stringify({ savedAt: Date.now(), items }),
+      'utf8',
+    )
+  } catch (e) {
+    console.error('[baileys] cache comunidades', e)
+  }
+}
+
+function loadComunidadesCache(empresaId: string): WaCommunityItem[] {
+  try {
+    const raw = readFileSync(comunidadesCachePath(empresaId), 'utf8')
+    const data = JSON.parse(raw) as { items?: WaCommunityItem[] }
+    return Array.isArray(data.items) ? data.items : []
+  } catch {
+    return []
+  }
+}
+
+export async function ensureWaChatFoto(empresaId: string, jid: string): Promise<string | null> {
+  const { hasWaChatFoto, saveWaChatFoto, waChatFotoUrl } = await import('../wa-chat-foto.js')
+  if (hasWaChatFoto(empresaId, jid)) return waChatFotoUrl(jid)
+  const sock = getSocket(empresaId)
+  if (!sock) return null
+  const buf = await downloadProfilePic(sock, [jid])
+  if (!buf) return null
+  return saveWaChatFoto(empresaId, jid, buf)
+}
+
+/** Nome + capa do canal (newsletter) → Cliente. */
+export async function enrichChannelMeta(empresaId: string, digits: string): Promise<boolean> {
+  const id = digits.replace(/\D/g, '')
+  if (!id) return false
+  const sock = getSocket(empresaId)
+  if (!sock || sessions.get(empresaId)?.status !== 'open') return false
+  const jid = `${id}@newsletter`
+  rememberReplyJid(empresaId, id, jid)
+  await setPeerTipo(empresaId, id, 'canal').catch(() => {})
+  let meta: { name?: string; picture?: { url?: string } | null; thread_metadata?: { name?: string } } | null =
+    null
+  try {
+    meta = await withTimeout(sock.newsletterMetadata('jid', jid), 10_000)
+  } catch {
+    meta = null
+  }
+  if (!meta) return false
+
+  const nome = (meta.name || meta.thread_metadata?.name || '').trim()
+  if (nome) {
+    await applyPeerNome(empresaId, {
+      nome,
+      telefone: id,
+      waLid: id,
+      fromAddressBook: true,
+    })
+  }
+
+  const cliente = await prisma.cliente.findFirst({
+    where: { empresaId, OR: [{ telefone: id }, { waLid: id }] },
+  })
+  if (!cliente) return Boolean(nome)
+
+  const { hasClienteFoto, saveClienteFoto } = await import('../cliente-foto.js')
+  if (!hasClienteFoto(empresaId, cliente.id)) {
+    let buf: Buffer | null = null
+    const picUrl = meta.picture?.url
+    if (picUrl) {
+      try {
+        const res = await withTimeout(fetch(picUrl), 8_000)
+        if (res?.ok) {
+          const raw = Buffer.from(await res.arrayBuffer())
+          if (raw.length > 200) buf = raw
+        }
+      } catch {
+        /* fallback abaixo */
+      }
+    }
+    if (!buf) buf = await downloadProfilePic(sock, [jid])
+    if (buf) {
+      const url = saveClienteFoto(empresaId, cliente.id, buf)
+      await prisma.cliente.update({ where: { id: cliente.id }, data: { fotoUrl: url } })
+    }
+  }
+
+  if (nome) {
+    void import('../events.js').then(({ publishEmpresa }) =>
+      publishEmpresa(empresaId, 'inbox', { canalMeta: id }),
+    )
+  }
+  return true
+}
+
+/** Enfileira meta de canais sem nome/foto (lista Atualizações). */
+export function voidEnrichChannels(
+  empresaId: string,
+  rows: { telefone: string; waLid?: string | null; nome?: string | null; fotoUrl?: string | null }[],
+) {
+  void (async () => {
+    const missing = rows
+      .map((r) => (r.telefone || r.waLid || '').replace(/\D/g, ''))
+      .filter(Boolean)
+      .filter((d, i, arr) => arr.indexOf(d) === i)
+      .slice(0, 15)
+    for (const d of missing) {
+      const c = rows.find((r) => r.telefone === d || r.waLid === d)
+      const needsName = !isUsefulWaName(c?.nome)
+      const needsFoto = !c?.fotoUrl
+      if (!needsName && !needsFoto) continue
+      await enrichChannelMeta(empresaId, d).catch(() => null)
+    }
+  })()
+}
+
+/**
+ * IDs 120363… ambíguos (antes marcavam canal e grupo igual).
+ * Classifica via JID lembrado / newsletterMetadata / groupMetadata.
+ */
+export function voidClassifyPeerKinds(empresaId: string) {
+  void (async () => {
+    const sock = getSocket(empresaId)
+    if (!sock || sessions.get(empresaId)?.status !== 'open') return
+    const rows = await prisma.cliente.findMany({
+      where: {
+        empresaId,
+        telefone: { startsWith: '120363' },
+        tipoContato: { notIn: ['canal', 'grupo'] },
+      },
+      select: { id: true, telefone: true },
+      take: 40,
+    })
+    for (const r of rows) {
+      const remembered = replyJidByPeer.get(peerKey(empresaId, r.telefone))
+      if (remembered?.includes('@newsletter')) {
+        await prisma.cliente.update({ where: { id: r.id }, data: { tipoContato: 'canal' } })
+        continue
+      }
+      if (remembered && isWaGroupPeer(remembered)) {
+        await prisma.cliente.update({ where: { id: r.id }, data: { tipoContato: 'grupo' } })
+        continue
+      }
+      try {
+        const meta = await withTimeout(
+          sock.newsletterMetadata('jid', `${r.telefone}@newsletter`),
+          5_000,
+        )
+        if (meta) {
+          await prisma.cliente.update({ where: { id: r.id }, data: { tipoContato: 'canal' } })
+          rememberReplyJid(empresaId, r.telefone, `${r.telefone}@newsletter`)
+          const nome = (meta.name || meta.thread_metadata?.name || '').trim()
+          if (nome) {
+            await applyPeerNome(empresaId, {
+              nome,
+              telefone: r.telefone,
+              waLid: r.telefone,
+              fromAddressBook: true,
+            })
+          }
+          continue
+        }
+      } catch {
+        /* tenta grupo */
+      }
+      try {
+        const g = await withTimeout(sock.groupMetadata(`${r.telefone}@g.us`), 5_000)
+        if (g) {
+          await prisma.cliente.update({ where: { id: r.id }, data: { tipoContato: 'grupo' } })
+          rememberReplyJid(empresaId, r.telefone, `${r.telefone}@g.us`)
+          if (g.subject) {
+            await applyPeerNome(empresaId, {
+              nome: g.subject,
+              telefone: r.telefone,
+              waLid: r.telefone,
+              fromAddressBook: true,
+            })
+          }
+          void ensureClienteFoto(empresaId, r.id, {
+            telefone: r.telefone,
+            tipoContato: 'grupo',
+          }).catch(() => null)
+        }
+      } catch {
+        /* deixa humano até o próximo sync */
+      }
+    }
+  })()
+}
+
+/** Comunidades do WhatsApp em que a sessão participa (Baileys). */
+export async function listWaCommunities(empresaId: string): Promise<{
+  connected: boolean
+  items: WaCommunityItem[]
+  cached?: boolean
+}> {
+  const sock = getSocket(empresaId)
+  if (!sock || sessions.get(empresaId)?.status !== 'open') {
+    const cached = loadComunidadesCache(empresaId)
+    return { connected: false, items: cached, cached: cached.length > 0 }
+  }
+  try {
+    const all = await sock.groupFetchAllParticipating()
+    const { hasWaChatFoto, waChatFotoUrl } = await import('../wa-chat-foto.js')
+    const items = Object.values(all)
+      .filter((g) => Boolean((g as { isCommunity?: boolean }).isCommunity))
+      .map((g) => {
+        // URL sempre; o GET da foto baixa sob demanda se ainda não cacheou
+        if (!hasWaChatFoto(empresaId, g.id)) {
+          void ensureWaChatFoto(empresaId, g.id).catch(() => null)
+        }
+        return {
+          id: g.id,
+          nome: (g.subject || '').trim() || 'Comunidade',
+          participantes: Array.isArray(g.participants) ? g.participants.length : 0,
+          anuncios: Boolean((g as { isCommunityAnnounce?: boolean }).isCommunityAnnounce),
+          fotoUrl: waChatFotoUrl(g.id),
+        }
+      })
+      .sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'))
+    saveComunidadesCache(empresaId, items)
+    return { connected: true, items }
+  } catch (e) {
+    console.error('[baileys] comunidades', e)
+    const cached = loadComunidadesCache(empresaId)
+    return { connected: true, items: cached, cached: cached.length > 0 }
+  }
 }

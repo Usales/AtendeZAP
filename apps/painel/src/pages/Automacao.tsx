@@ -1,6 +1,13 @@
 import { useEffect, useMemo, useState, type DragEvent, type FormEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { api, authFetchHeaders, getEmpresaId, getUser } from '../api'
+import {
+  parseStatusMsgs,
+  parseTextos,
+  STATUS_FIELDS,
+  STATUS_MSG_DEFAULT,
+  type StatusMsgs,
+} from './Config'
 
 type BlocoAnexo = {
   id: string
@@ -32,8 +39,33 @@ const FASES = [
   { id: 'inicio', label: 'Início', hint: 'Saudação e resposta quando o cliente manda mídia' },
   { id: 'intermediacao', label: 'Handoff', hint: 'Quando passa para um atendente humano' },
   { id: 'opcoes', label: 'Menus', hint: 'Opções e menus que o cliente escolhe' },
-  { id: 'finalizacao', label: 'Pedido', hint: 'Confirmação e encerramento do pedido' },
+  { id: 'finalizacao', label: 'Pedido', hint: 'Confirmação automática ao fechar o pedido no bot' },
 ] as const
+
+const STATUS_TAB = {
+  id: 'status_pedido',
+  label: 'Status',
+  hint: 'Msgs enviadas no WhatsApp ao mover o card no kanban (recebido → finalização). Prefixo automático: Pedido #N:',
+} as const
+
+const AUTO_TAB = {
+  id: 'automacoes',
+  label: 'Automações',
+  hint: 'Regras e fluxos nomeados que você monta para a empresa.',
+} as const
+
+type AbaFluxo = (typeof FASES)[number]['id'] | typeof STATUS_TAB.id | typeof AUTO_TAB.id
+
+function IconRobo({ size = 14 }: { size?: number }) {
+  return (
+    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
+      <path
+        fill="currentColor"
+        d="M12 2a2 2 0 0 1 2 2v1h3a3 3 0 0 1 3 3v2h1a1 1 0 1 1 0 2h-1v2a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3v-2H3a1 1 0 1 1 0-2h1V8a3 3 0 0 1 3-3h3V4a2 2 0 0 1 2-2zm-3 8a1.25 1.25 0 1 0 0 2.5A1.25 1.25 0 0 0 9 10zm6 0a1.25 1.25 0 1 0 0 2.5A1.25 1.25 0 0 0 15 10zm-6.5 5h7a.75.75 0 0 1 0 1.5h-7a.75.75 0 0 1 0-1.5z"
+      />
+    </svg>
+  )
+}
 
 const CHAVE_LABEL: Record<string, string> = {
   saudacao: 'Saudação',
@@ -150,7 +182,10 @@ export function AutomacaoPage() {
   const nav = useNavigate()
   const [blocos, setBlocos] = useState<Bloco[]>([])
   const [automacoes, setAutomacoes] = useState<AutomacaoItem[]>([])
-  const [faseAtiva, setFaseAtiva] = useState<string>('inicio')
+  const [faseAtiva, setFaseAtiva] = useState<AbaFluxo>('inicio')
+  const [statusMsgs, setStatusMsgs] = useState<StatusMsgs>(STATUS_MSG_DEFAULT)
+  const [statusSaving, setStatusSaving] = useState(false)
+  const [statusOpenKey, setStatusOpenKey] = useState<string | null>(null)
   const [erro, setErro] = useState('')
   const [msg, setMsg] = useState('')
   const [loading, setLoading] = useState(true)
@@ -168,14 +203,19 @@ export function AutomacaoPage() {
   const [fonteAutos, setFonteAutos] = useState<{ id: string; titulo: string; ativo: boolean }[]>([])
   const [fonteAutoId, setFonteAutoId] = useState('')
   const isSuper = getUser()?.perfil === 'super_admin'
+  const isStatusTab = faseAtiva === STATUS_TAB.id
+  const isAutoTab = faseAtiva === AUTO_TAB.id
+  const isBlocoTab = !isStatusTab && !isAutoTab
 
   async function load() {
-    const [b, a] = await Promise.all([
+    const [b, a, cfg] = await Promise.all([
       api<Bloco[]>('/api/blocos'),
       api<AutomacaoItem[]>('/api/automacoes'),
+      api<{ textosJson?: string }>('/api/config'),
     ])
     setBlocos(b)
     setAutomacoes(a)
+    setStatusMsgs(parseStatusMsgs(cfg.textosJson))
   }
 
   useEffect(() => {
@@ -184,6 +224,37 @@ export function AutomacaoPage() {
       .catch((e) => setErro(e.message))
       .finally(() => setLoading(false))
   }, [])
+
+  async function saveStatusMsgs(next: StatusMsgs) {
+    setStatusSaving(true)
+    setErro('')
+    setMsg('')
+    try {
+      const fresh = await api<{ textosJson?: string }>('/api/config')
+      const base = parseTextos(fresh.textosJson)
+      const cleaned: StatusMsgs = { ...STATUS_MSG_DEFAULT }
+      for (const { key } of STATUS_FIELDS) {
+        const v = next[key].trim()
+        cleaned[key] = (v || STATUS_MSG_DEFAULT[key]).slice(0, 500)
+      }
+      await api('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({ textosJson: JSON.stringify({ ...base, pedidoStatusMsgs: cleaned }) }),
+      })
+      setStatusMsgs(cleaned)
+      setMsg('Mensagem de status salva.')
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro ao salvar mensagens de status')
+      throw err
+    } finally {
+      setStatusSaving(false)
+    }
+  }
+
+  async function restoreStatusDefaults() {
+    await saveStatusMsgs({ ...STATUS_MSG_DEFAULT })
+    setMsg('Mensagens de status restauradas ao padrão.')
+  }
 
   useEffect(() => {
     if (!isSuper || !showNewAuto) return
@@ -264,6 +335,7 @@ export function AutomacaoPage() {
 
   async function criarBloco(e: FormEvent) {
     e.preventDefault()
+    if (!isBlocoTab) return
     setBusy(true)
     setErro('')
     setMsg('')
@@ -450,23 +522,49 @@ export function AutomacaoPage() {
     <div className="settings-page auto-page">
       <div className="settings-top">
         <div>
-          <h2>Fluxos do bot</h2>
-          <p className="muted">Mensagens e anexos que o WhatsApp envia em cada etapa do atendimento.</p>
+          <h2>{isAutoTab ? 'Automações' : 'Fluxos do bot'}</h2>
+          <p className="muted">
+            {isAutoTab
+              ? AUTO_TAB.hint
+              : 'Mensagens e anexos que o WhatsApp envia em cada etapa do atendimento.'}
+          </p>
         </div>
         <div className="row" style={{ gap: '0.4rem', flexWrap: 'wrap' }}>
-          {totalBlocos === 0 && (
+          {isBlocoTab && totalBlocos === 0 && (
             <button type="button" className="btn" disabled={busy} onClick={() => void instalarPadrao()}>
               {busy ? 'Instalando…' : 'Instalar fluxos padrão'}
             </button>
           )}
-          <button
-            type="button"
-            className="btn secondary"
-            disabled={busy}
-            onClick={() => setShowNew((v) => !v)}
-          >
-            {showNew ? 'Fechar' : 'Novo bloco'}
-          </button>
+          {isBlocoTab && (
+            <button
+              type="button"
+              className="btn secondary"
+              disabled={busy}
+              onClick={() => setShowNew((v) => !v)}
+            >
+              {showNew ? 'Fechar' : 'Novo bloco'}
+            </button>
+          )}
+          {isStatusTab && (
+            <button
+              type="button"
+              className="btn secondary"
+              disabled={statusSaving}
+              onClick={() => void restoreStatusDefaults()}
+            >
+              Restaurar padrão
+            </button>
+          )}
+          {isAutoTab && (
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => setShowNewAuto((v) => !v)}
+            >
+              {showNewAuto ? 'Fechar' : 'Criar automação'}
+            </button>
+          )}
         </div>
       </div>
 
@@ -476,12 +574,42 @@ export function AutomacaoPage() {
             key={f.id}
             type="button"
             className={faseAtiva === f.id ? 'on' : ''}
-            onClick={() => setFaseAtiva(f.id)}
+            onClick={() => {
+              setFaseAtiva(f.id)
+              setShowNew(false)
+              setShowNewAuto(false)
+            }}
           >
             {f.label}
             <span className="tab-count">{porFase.get(f.id)?.length ?? 0}</span>
           </button>
         ))}
+        <button
+          type="button"
+          className={isStatusTab ? 'on' : ''}
+          onClick={() => {
+            setFaseAtiva(STATUS_TAB.id)
+            setShowNew(false)
+            setShowNewAuto(false)
+            setStatusOpenKey(null)
+          }}
+        >
+          {STATUS_TAB.label}
+          <span className="tab-count">{STATUS_FIELDS.length}</span>
+        </button>
+        <button
+          type="button"
+          className={`auto-tab-robo ${isAutoTab ? 'on' : ''}`}
+          onClick={() => {
+            setFaseAtiva(AUTO_TAB.id)
+            setShowNew(false)
+            setShowNewAuto(false)
+          }}
+        >
+          <IconRobo />
+          <span>{AUTO_TAB.label}</span>
+          <span className="tab-count">{automacoes.length}</span>
+        </button>
       </div>
 
       {(msg || erro) && (
@@ -491,212 +619,226 @@ export function AutomacaoPage() {
         </div>
       )}
 
-      <div className="auto-fase-hint muted">
-        {FASES.find((f) => f.id === faseAtiva)?.hint}
-      </div>
-
-      {showNew && (
-        <form className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }} onSubmit={criarBloco}>
-          <header><h3>Novo bloco — {FASES.find((f) => f.id === faseAtiva)?.label}</h3></header>
-          <div className="settings-grid2">
-            <label>
-              Título
-              <input
-                value={newTitulo}
-                onChange={(e) => setNewTitulo(e.target.value)}
-                placeholder="Ex.: Aviso de promoção"
-                required
-                autoFocus
-              />
-            </label>
-            <label>
-              Mensagem
-              <input
-                value={newBody}
-                onChange={(e) => setNewBody(e.target.value)}
-                placeholder="Texto que o cliente recebe"
-              />
-            </label>
-          </div>
-          <div className="row" style={{ marginTop: 8 }}>
-            <button className="btn" type="submit" disabled={busy || !newTitulo.trim()}>
-              Criar
-            </button>
-            <button type="button" className="btn-ghost" onClick={() => setShowNew(false)}>
-              Cancelar
-            </button>
-          </div>
-        </form>
+      {!isAutoTab && (
+        <div className="auto-fase-hint muted">
+          {isStatusTab ? STATUS_TAB.hint : FASES.find((f) => f.id === faseAtiva)?.hint}
+        </div>
       )}
 
-      <div className="auto-list">
-        {items.length === 0 ? (
-          <div className="empty-card settings-empty">
-            <h3>Nenhum bloco nesta fase</h3>
-            <p className="muted">
-              Instale os fluxos padrão ou crie um bloco de texto para o cliente receber nesta etapa.
-            </p>
-            <div className="empty-actions">
-              <button type="button" className="btn" disabled={busy} onClick={() => void instalarPadrao()}>
-                Instalar fluxos padrão
-              </button>
-              <button type="button" className="btn secondary" onClick={() => setShowNew(true)}>
-                Novo bloco
-              </button>
-            </div>
-          </div>
-        ) : (
-          items.map((b) => (
-            <BlocoEditor
-              key={b.id}
-              bloco={b}
-              forceOpen={openId === b.id}
-              onSave={save}
-              onChanged={load}
-              onError={setErro}
-              onMsg={setMsg}
-              onToggleAtivo={() => void toggleAtivo(b)}
-              onDelete={() => void deleteBloco(b)}
+      {isStatusTab ? (
+        <div className="auto-list">
+          {STATUS_FIELDS.map(({ key, label, hint }) => (
+            <StatusMsgEditor
+              key={key}
+              statusKey={key}
+              label={label}
+              hint={hint}
+              value={statusMsgs[key]}
+              forceOpen={statusOpenKey === key}
+              busy={statusSaving}
+              onSave={async (text) => {
+                await saveStatusMsgs({ ...statusMsgs, [key]: text })
+                setStatusOpenKey(key)
+              }}
             />
-          ))
-        )}
-      </div>
-
-      <div className="auto-section-divider" />
-
-      <div className="settings-top auto-section-head">
-        <div>
-          <h2>Automações</h2>
-          <p className="muted">Regras e fluxos nomeados que você monta para a empresa.</p>
+          ))}
         </div>
-        <button
-          type="button"
-          className="btn"
-          disabled={busy}
-          onClick={() => setShowNewAuto((v) => !v)}
-        >
-          {showNewAuto ? 'Fechar' : 'Criar automação'}
-        </button>
-      </div>
-
-      {showNewAuto && (
-        <form className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }} onSubmit={criarAutomacao}>
-          <header>
-            <h3>Nova automação</h3>
-          </header>
-          <div className="settings-grid2">
-            <label>
-              Título
-              <input
-                value={newAutoTitulo}
-                onChange={(e) => setNewAutoTitulo(e.target.value)}
-                placeholder="Ex.: Boas-vindas VIP"
-                required
-                autoFocus
-              />
-            </label>
-            <label className="auto-ativo-field">
-              Ativo
-              <span className="auto-ativo-row">
-                <label className="switch" title={newAutoAtivo ? 'Ativa' : 'Pausada'}>
-                  <input
-                    type="checkbox"
-                    checked={newAutoAtivo}
-                    onChange={(e) => setNewAutoAtivo(e.target.checked)}
-                  />
-                  <span />
-                </label>
-                <span className="muted">{newAutoAtivo ? 'Ligada' : 'Pausada'}</span>
-              </span>
-            </label>
-          </div>
-          <div className="row" style={{ marginTop: 8 }}>
-            <button className="btn" type="submit" disabled={busy || !newAutoTitulo.trim()}>
-              Criar
-            </button>
-            <button type="button" className="btn-ghost" onClick={() => setShowNewAuto(false)}>
-              Cancelar
-            </button>
-          </div>
-
-          {isSuper && (
-            <div style={{ marginTop: '1rem', paddingTop: '0.85rem', borderTop: '1px solid var(--line)' }}>
-              <h4 style={{ margin: '0 0 0.55rem' }}>Clonar de um cliente</h4>
-              <p className="muted" style={{ marginTop: 0 }}>
-                Copia o fluxo (e anexos) de outra empresa para a empresa atual.
-              </p>
+      ) : isAutoTab ? (
+        <>
+          {showNewAuto && (
+            <form className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }} onSubmit={criarAutomacao}>
+              <header>
+                <h3>Nova automação</h3>
+              </header>
               <div className="settings-grid2">
                 <label>
-                  Cliente fonte
-                  <select
-                    value={fonteEmpresaId}
-                    onChange={(e) => setFonteEmpresaId(e.target.value)}
-                    disabled={busy || empresasFonte.length === 0}
-                  >
-                    {empresasFonte.length === 0 && <option value="">Nenhum outro cliente</option>}
-                    {empresasFonte.map((e) => (
-                      <option key={e.id} value={e.id}>
-                        {e.nome}
-                      </option>
-                    ))}
-                  </select>
+                  Título
+                  <input
+                    value={newAutoTitulo}
+                    onChange={(e) => setNewAutoTitulo(e.target.value)}
+                    placeholder="Ex.: Boas-vindas VIP"
+                    required
+                    autoFocus
+                  />
                 </label>
-                <label>
-                  Automação
-                  <select
-                    value={fonteAutoId}
-                    onChange={(e) => setFonteAutoId(e.target.value)}
-                    disabled={busy || fonteAutos.length === 0}
-                  >
-                    {fonteAutos.length === 0 && <option value="">Sem automações nesse cliente</option>}
-                    {fonteAutos.map((a) => (
-                      <option key={a.id} value={a.id}>
-                        {a.titulo}
-                        {!a.ativo ? ' (pausada)' : ''}
-                      </option>
-                    ))}
-                  </select>
+                <label className="auto-ativo-field">
+                  Ativo
+                  <span className="auto-ativo-row">
+                    <label className="switch" title={newAutoAtivo ? 'Ativa' : 'Pausada'}>
+                      <input
+                        type="checkbox"
+                        checked={newAutoAtivo}
+                        onChange={(e) => setNewAutoAtivo(e.target.checked)}
+                      />
+                      <span />
+                    </label>
+                    <span className="muted">{newAutoAtivo ? 'Ligada' : 'Pausada'}</span>
+                  </span>
                 </label>
               </div>
               <div className="row" style={{ marginTop: 8 }}>
-                <button
-                  type="button"
-                  className="btn secondary"
-                  disabled={busy || !fonteEmpresaId || !fonteAutoId}
-                  onClick={() => void clonarDeCliente()}
-                >
-                  Clonar para empresa atual
+                <button className="btn" type="submit" disabled={busy || !newAutoTitulo.trim()}>
+                  Criar
+                </button>
+                <button type="button" className="btn-ghost" onClick={() => setShowNewAuto(false)}>
+                  Cancelar
                 </button>
               </div>
-            </div>
-          )}
-        </form>
-      )}
 
-      <div className="auto-list">
-        {automacoes.length === 0 ? (
-          <div className="auto-empty-hint">
-            <h3>Nenhuma automação</h3>
-            <p className="muted">Crie uma automação para montar fluxos personalizados.</p>
+              {isSuper && (
+                <div style={{ marginTop: '1rem', paddingTop: '0.85rem', borderTop: '1px solid var(--line)' }}>
+                  <h4 style={{ margin: '0 0 0.55rem' }}>Clonar de um cliente</h4>
+                  <p className="muted" style={{ marginTop: 0 }}>
+                    Copia o fluxo (e anexos) de outra empresa para a empresa atual.
+                  </p>
+                  <div className="settings-grid2">
+                    <label>
+                      Cliente fonte
+                      <select
+                        value={fonteEmpresaId}
+                        onChange={(e) => setFonteEmpresaId(e.target.value)}
+                        disabled={busy || empresasFonte.length === 0}
+                      >
+                        {empresasFonte.length === 0 && <option value="">Nenhum outro cliente</option>}
+                        {empresasFonte.map((e) => (
+                          <option key={e.id} value={e.id}>
+                            {e.nome}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label>
+                      Automação
+                      <select
+                        value={fonteAutoId}
+                        onChange={(e) => setFonteAutoId(e.target.value)}
+                        disabled={busy || fonteAutos.length === 0}
+                      >
+                        {fonteAutos.length === 0 && <option value="">Sem automações nesse cliente</option>}
+                        {fonteAutos.map((a) => (
+                          <option key={a.id} value={a.id}>
+                            {a.titulo}
+                            {!a.ativo ? ' (pausada)' : ''}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  </div>
+                  <div className="row" style={{ marginTop: 8 }}>
+                    <button
+                      type="button"
+                      className="btn secondary"
+                      disabled={busy || !fonteEmpresaId || !fonteAutoId}
+                      onClick={() => void clonarDeCliente()}
+                    >
+                      Clonar para empresa atual
+                    </button>
+                  </div>
+                </div>
+              )}
+            </form>
+          )}
+
+          <div className="auto-list">
+            {automacoes.length === 0 ? (
+              <div className="empty-card settings-empty">
+                <h3>Nenhuma automação</h3>
+                <p className="muted">Crie uma automação para montar fluxos personalizados.</p>
+                <div className="empty-actions">
+                  <button type="button" className="btn" disabled={busy} onClick={() => setShowNewAuto(true)}>
+                    Criar automação
+                  </button>
+                </div>
+              </div>
+            ) : (
+              automacoes.map((a) => (
+                <AutomacaoCard
+                  key={a.id}
+                  item={a}
+                  editing={editAutoId === a.id}
+                  canClone={podeClonar}
+                  cloneBusy={busy}
+                  onEdit={() => setEditAutoId((id) => (id === a.id ? null : a.id))}
+                  onToggleAtivo={() => void salvarAutomacao(a, { ativo: !a.ativo })}
+                  onSaveTitulo={(titulo) => void salvarAutomacao(a, { titulo })}
+                  onClone={() => void clonarAutomacao(a)}
+                  onDelete={() => void deleteAutomacao(a)}
+                  onMontar={() => nav(`/automacao/${a.id}/montar`)}
+                />
+              ))
+            )}
           </div>
-        ) : (
-          automacoes.map((a) => (
-            <AutomacaoCard
-              key={a.id}
-              item={a}
-              editing={editAutoId === a.id}
-              canClone={podeClonar}
-              cloneBusy={busy}
-              onEdit={() => setEditAutoId((id) => (id === a.id ? null : a.id))}
-              onToggleAtivo={() => void salvarAutomacao(a, { ativo: !a.ativo })}
-              onSaveTitulo={(titulo) => void salvarAutomacao(a, { titulo })}
-              onClone={() => void clonarAutomacao(a)}
-              onDelete={() => void deleteAutomacao(a)}
-              onMontar={() => nav(`/automacao/${a.id}/montar`)}
-            />
-          ))
-        )}
-      </div>
+        </>
+      ) : (
+        <>
+          {showNew && (
+            <form className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }} onSubmit={criarBloco}>
+              <header><h3>Novo bloco — {FASES.find((f) => f.id === faseAtiva)?.label}</h3></header>
+              <div className="settings-grid2">
+                <label>
+                  Título
+                  <input
+                    value={newTitulo}
+                    onChange={(e) => setNewTitulo(e.target.value)}
+                    placeholder="Ex.: Aviso de promoção"
+                    required
+                    autoFocus
+                  />
+                </label>
+                <label>
+                  Mensagem
+                  <input
+                    value={newBody}
+                    onChange={(e) => setNewBody(e.target.value)}
+                    placeholder="Texto que o cliente recebe"
+                  />
+                </label>
+              </div>
+              <div className="row" style={{ marginTop: 8 }}>
+                <button className="btn" type="submit" disabled={busy || !newTitulo.trim()}>
+                  Criar
+                </button>
+                <button type="button" className="btn-ghost" onClick={() => setShowNew(false)}>
+                  Cancelar
+                </button>
+              </div>
+            </form>
+          )}
+
+          <div className="auto-list">
+            {items.length === 0 ? (
+              <div className="empty-card settings-empty">
+                <h3>Nenhum bloco nesta fase</h3>
+                <p className="muted">
+                  Instale os fluxos padrão ou crie um bloco de texto para o cliente receber nesta etapa.
+                </p>
+                <div className="empty-actions">
+                  <button type="button" className="btn" disabled={busy} onClick={() => void instalarPadrao()}>
+                    Instalar fluxos padrão
+                  </button>
+                  <button type="button" className="btn secondary" onClick={() => setShowNew(true)}>
+                    Novo bloco
+                  </button>
+                </div>
+              </div>
+            ) : (
+              items.map((b) => (
+                <BlocoEditor
+                  key={b.id}
+                  bloco={b}
+                  forceOpen={openId === b.id}
+                  onSave={save}
+                  onChanged={load}
+                  onError={setErro}
+                  onMsg={setMsg}
+                  onToggleAtivo={() => void toggleAtivo(b)}
+                  onDelete={() => void deleteBloco(b)}
+                />
+              ))
+            )}
+          </div>
+        </>
+      )}
     </div>
   )
 }
@@ -795,6 +937,128 @@ function AutomacaoCard({
               Excluir
             </button>
           </footer>
+        </div>
+      )}
+    </article>
+  )
+}
+
+function StatusMsgEditor({
+  statusKey,
+  label,
+  hint,
+  value,
+  forceOpen,
+  busy,
+  onSave,
+}: {
+  statusKey: string
+  label: string
+  hint: string
+  value: string
+  forceOpen?: boolean
+  busy?: boolean
+  onSave: (text: string) => Promise<void>
+}) {
+  const [open, setOpen] = useState(Boolean(forceOpen))
+  const [body, setBody] = useState(value)
+  const [dirty, setDirty] = useState(false)
+  const [localMsg, setLocalMsg] = useState('')
+
+  useEffect(() => {
+    if (forceOpen) setOpen(true)
+  }, [forceOpen])
+
+  useEffect(() => {
+    setBody(value)
+    setDirty(false)
+  }, [value])
+
+  return (
+    <article className={`auto-card ${dirty ? 'dirty' : ''} ${open ? 'open' : ''}`}>
+      <div className="auto-card-toggle-row">
+        <button type="button" className="auto-card-toggle" onClick={() => setOpen((v) => !v)}>
+          <div>
+            <strong>{label}</strong>
+            <span className="muted">Texto · kanban · {hint}</span>
+          </div>
+        </button>
+        <div className="auto-card-aside">
+          <button
+            type="button"
+            className={`auto-chevron-btn ${open ? 'open' : ''}`}
+            aria-label={open ? 'Recolher' : 'Expandir'}
+            onClick={() => setOpen((v) => !v)}
+          >
+            <svg viewBox="0 0 16 16" width="14" height="14" aria-hidden>
+              <path
+                fill="currentColor"
+                d="M6.2 3.2a1 1 0 0 1 1.4 0l4.2 4.2a1 1 0 0 1 0 1.4L7.6 12.8a1 1 0 1 1-1.4-1.4L9.6 8 6.2 4.6a1 1 0 0 1 0-1.4z"
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      {open && (
+        <div className="auto-card-body">
+          <div className="auto-split">
+            <div>
+              <label className="auto-field">
+                Mensagem
+                <textarea
+                  rows={5}
+                  maxLength={500}
+                  value={body}
+                  onChange={(e) => {
+                    setBody(e.target.value)
+                    setDirty(true)
+                    setLocalMsg('')
+                  }}
+                />
+              </label>
+              {localMsg && <p className="ok" style={{ fontSize: '0.85rem' }}>{localMsg}</p>}
+              <footer className="auto-card-foot">
+                <button
+                  className="btn"
+                  type="button"
+                  disabled={busy || !dirty}
+                  onClick={() =>
+                    void onSave(body).then(() => {
+                      setDirty(false)
+                      setLocalMsg('Salvo.')
+                    })
+                  }
+                >
+                  Salvar mensagem
+                </button>
+                {dirty && <span className="dirty-pill">Não salvo</span>}
+                <button
+                  type="button"
+                  className="btn-ghost"
+                  disabled={busy}
+                  onClick={() => {
+                    const def = STATUS_MSG_DEFAULT[statusKey as keyof StatusMsgs]
+                    setBody(def)
+                    setDirty(def !== value)
+                    setLocalMsg('')
+                  }}
+                >
+                  Padrão
+                </button>
+              </footer>
+            </div>
+            <aside className="wa-preview" aria-label="Preview">
+              <div className="wa-preview-head">Como o cliente vê</div>
+              <div className="wa-preview-body">
+                <div className="wa-bubble">
+                  <div>
+                    <strong>Pedido #1:</strong> {body || '…'}
+                  </div>
+                </div>
+              </div>
+            </aside>
+          </div>
         </div>
       )}
     </article>
