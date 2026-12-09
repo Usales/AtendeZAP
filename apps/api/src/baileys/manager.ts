@@ -384,6 +384,9 @@ async function readResponseCapped(res: Response, maxBytes: number): Promise<Buff
   return buf
 }
 
+const OG_FETCH_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'
+
 /** Fallback: baixa og:image da 1ª URL https do texto (mensagens antigas sem thumb WA). */
 async function fetchOgImageFromText(texto: string): Promise<Buffer | null> {
   const m = texto.match(/https:\/\/[^\s<>"'`]+/i)
@@ -393,9 +396,9 @@ async function fetchOgImageFromText(texto: string): Promise<Buffer | null> {
     const res = await withTimeout(
       fetch(url, {
         redirect: 'follow',
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AtendeZap/1.0)' },
+        headers: { 'User-Agent': OG_FETCH_UA },
       }),
-      8_000,
+      12_000,
     )
     if (!res) return null
     const ct = (res.headers.get('content-type') || '').toLowerCase()
@@ -413,9 +416,9 @@ async function fetchOgImageFromText(texto: string): Promise<Buffer | null> {
     const img = await withTimeout(
       fetch(og, {
         redirect: 'follow',
-        headers: { 'User-Agent': 'Mozilla/5.0 (compatible; AtendeZap/1.0)' },
+        headers: { 'User-Agent': OG_FETCH_UA },
       }),
-      8_000,
+      12_000,
     )
     if (!img?.ok) return null
     const buf = await readResponseCapped(img, OG_MAX_IMG)
@@ -423,6 +426,53 @@ async function fetchOgImageFromText(texto: string): Promise<Buffer | null> {
   } catch {
     return null
   }
+}
+
+/** Quem mandou no grupo/canal (e pushName no DM). Prefer PN; não grava LID como telefone. */
+function senderMetaFromMsg(msg: WAMessage): { nome: string; telefone: string } {
+  const key = msg.key as {
+    participant?: string | null
+    participantAlt?: string | null
+    participantPn?: string | null
+  }
+  const pnPart = String(key.participantPn || '')
+  const part = String(key.participant || key.participantAlt || '')
+  let telefone = ''
+  if (pnPart) {
+    const d = jidToPhone(pnPart)
+    if (d && !isLikelyLid(d)) telefone = d
+  }
+  if (!telefone && part) {
+    // @s.whatsapp.net = PN; @lid = só identidade interna
+    if (part.endsWith('@s.whatsapp.net') || part.endsWith('@c.us')) {
+      telefone = jidToPhone(part)
+    }
+  }
+  return {
+    nome: String(msg.pushName || '').trim(),
+    telefone,
+  }
+}
+
+async function senderMetaResolved(
+  empresaId: string,
+  msg: WAMessage,
+): Promise<{ nome: string; telefone: string }> {
+  const base = senderMetaFromMsg(msg)
+  if (base.telefone) return base
+  const key = msg.key as { participant?: string | null; participantAlt?: string | null }
+  const part = String(key.participant || key.participantAlt || '')
+  if (!part.endsWith('@lid') && !isLikelyLid(jidToPhone(part))) return base
+  const lidJid = part.endsWith('@lid') ? part : `${jidToPhone(part)}@lid`
+  try {
+    const sock = getSocket(empresaId)
+    const pn = await sock?.signalRepository?.lidMapping?.getPNForLID?.(lidJid)
+    const digits = pn ? jidToPhone(pn) : ''
+    if (digits && !isLikelyLid(digits)) return { ...base, telefone: digits }
+  } catch {
+    /* ignore */
+  }
+  return base
 }
 
 async function attachMediaLater(
@@ -980,7 +1030,7 @@ async function maybeFetchFoto(empresaId: string, telefone: string, jid: string) 
   })
 }
 
-/** Enfileira fetch de fotos faltantes (lista do painel). */
+/** Enfileira fetch de fotos faltantes (lista do painel). Grupos primeiro. */
 export function voidFetchMissingFotos(
   empresaId: string,
   rows: {
@@ -992,8 +1042,16 @@ export function voidFetchMissingFotos(
   }[],
 ) {
   void import('../cliente-foto.js').then(({ hasClienteFoto }) => {
-    const missing = rows.filter((c) => !hasClienteFoto(empresaId, c.id)).slice(0, 40)
-    for (const c of missing) {
+    const missing = rows.filter((c) => !hasClienteFoto(empresaId, c.id))
+    const grupos = missing.filter((c) => isGrupoTipo(c.tipoContato) || isWaGroupPeer(c.telefone))
+    const outros = missing.filter((c) => !grupos.includes(c))
+    const queue = [...grupos, ...outros].slice(0, 60)
+    for (const c of queue) {
+      const digits = (c.telefone || '').replace(/\D/g, '')
+      if (isGrupoTipo(c.tipoContato) || isWaGroupPeer(c.telefone)) {
+        const gJid = digits ? `${digits}@g.us` : ''
+        if (gJid) rememberReplyJid(empresaId, digits, gJid)
+      }
       void ensureClienteFoto(empresaId, c.id, {
         telefone: c.telefone,
         waLid: c.waLid,
@@ -1156,17 +1214,18 @@ async function onMessage(empresaId: string, msg: WAMessage) {
     }
   }
 
-  // grupo/canal: guarda quem mandou (nome + número) no payload — bolha estilo WA
-  if (!fromDevice && peerKind !== 'dm') {
+  // bolha estilo WA: nome + número em grupo/canal/DM
+  if (!fromDevice) {
     const { withMsgSender } = await import('../msg-media.js')
-    const part =
-      msg.key.participant ||
-      (msg.key as { participantAlt?: string }).participantAlt ||
-      ''
-    payloadJson = withMsgSender(payloadJson, {
-      nome: pushName || '',
-      telefone: part ? jidToPhone(part) : '',
-    })
+    if (peerKind !== 'dm') {
+      payloadJson = withMsgSender(payloadJson, await senderMetaResolved(empresaId, msg))
+    } else {
+      const tel = telefone.replace(/\D/g, '')
+      payloadJson = withMsgSender(payloadJson, {
+        nome: pushName || '',
+        telefone: isLikelyLid(tel) ? '' : tel,
+      })
+    }
   }
 
   // Reentrega (resend): já existe msg sem mídia → só atualiza payload e sai
@@ -1179,12 +1238,23 @@ async function onMessage(empresaId: string, msg: WAMessage) {
       const { parseMsgMedia, withMsgMedia, parseMsgSender, withMsgSender } = await import(
         '../msg-media.js',
       )
+      let next = existing.payloadJson
+      let changed = false
       if (!parseMsgMedia(existing.payloadJson)) {
         const media = parseMsgMedia(payloadJson)
-        let next = existing.payloadJson
-        if (media) next = withMsgMedia(next, media)
+        if (media) {
+          next = withMsgMedia(next, media)
+          changed = true
+        }
+      }
+      if (!parseMsgSender(existing.payloadJson)) {
         const sender = parseMsgSender(payloadJson)
-        if (sender) next = withMsgSender(next, sender)
+        if (sender) {
+          next = withMsgSender(next, sender)
+          changed = true
+        }
+      }
+      if (changed) {
         await prisma.mensagem.update({
           where: { id: existing.id },
           data: { payloadJson: next, tipo: persistTipo, texto: previewTxt },
@@ -1420,11 +1490,33 @@ async function persistHistoryMessage(empresaId: string, msg: WAMessage): Promise
   if (!peer) return false
   const { texto, tipo } = previewFromHistoryMsg(msg)
   const direcao = msg.key?.fromMe ? 'out' : 'in'
+  rememberMsg(empresaId, msg)
   const existing = await prisma.mensagem.findFirst({
     where: { empresaId, waMessageId: waId },
-    select: { id: true },
+    select: { id: true, payloadJson: true },
   })
-  if (existing) return false
+  if (existing) {
+    // re-sync de histórico: completa sender que o 1º ingest perdeu
+    if (direcao === 'in') {
+      const { parseMsgSender, withMsgSender } = await import('../msg-media.js')
+      if (!parseMsgSender(existing.payloadJson)) {
+        const sender =
+          peer.peerKind !== 'dm'
+            ? await senderMetaResolved(empresaId, msg)
+            : {
+                nome: String(msg.pushName || '').trim(),
+                telefone: isLikelyLid(peer.telefone) ? '' : peer.telefone.replace(/\D/g, ''),
+              }
+        if (sender.nome || sender.telefone) {
+          await prisma.mensagem.update({
+            where: { id: existing.id },
+            data: { payloadJson: withMsgSender(existing.payloadJson, sender) },
+          })
+        }
+      }
+    }
+    return false
+  }
 
   const ts = Number(msg.messageTimestamp)
   const createdAt = Number.isFinite(ts) && ts > 0 ? new Date(ts * 1000) : new Date()
@@ -1464,26 +1556,41 @@ async function persistHistoryMessage(empresaId: string, msg: WAMessage): Promise
       histTexto = mediaPreviewLabel(media.tipo, media.caption, media.nome)
     }
   } else if (tipo === 'text' && texto) {
+    let imgBuf: Buffer | null = null
+    let imgMime = 'image/jpeg'
     const preview = await extractPreviewImage(empresaId, msg, waId)
-    if (preview) {
+    if (preview?.buffer.length) {
+      imgBuf = preview.buffer
+      imgMime = preview.mime
+    }
+    // histórico sem thumb WA: tenta capa do link (meli.la etc.)
+    if (!imgBuf || imgBuf.length < 12_000) {
+      const og = await fetchOgImageFromText(texto)
+      if (og && (!imgBuf || og.length > imgBuf.length)) {
+        imgBuf = og
+        imgMime = 'image/jpeg'
+      }
+    }
+    if (imgBuf) {
       const { saveMsgMedia } = await import('../msg-media.js')
-      const media = saveMsgMedia(empresaId, waId, preview.mime, preview.buffer, preview.nome)
+      const media = saveMsgMedia(empresaId, waId, imgMime, imgBuf, 'preview.jpg')
       histPayload = JSON.stringify({ media })
       histTipo = 'image'
       histTexto = texto
     }
   }
 
-  if (direcao === 'in' && peer.peerKind !== 'dm') {
+  if (direcao === 'in') {
     const { withMsgSender } = await import('../msg-media.js')
-    const part =
-      msg.key.participant ||
-      (msg.key as { participantAlt?: string }).participantAlt ||
-      ''
-    histPayload = withMsgSender(histPayload, {
-      nome: msg.pushName || '',
-      telefone: part ? jidToPhone(part) : '',
-    })
+    if (peer.peerKind !== 'dm') {
+      histPayload = withMsgSender(histPayload, await senderMetaResolved(empresaId, msg))
+    } else {
+      const tel = peer.telefone.replace(/\D/g, '')
+      histPayload = withMsgSender(histPayload, {
+        nome: msg.pushName || '',
+        telefone: isLikelyLid(tel) ? '' : tel,
+      })
+    }
   }
 
   try {
@@ -1506,7 +1613,123 @@ async function persistHistoryMessage(empresaId: string, msg: WAMessage): Promise
   return true
 }
 
-/** Preenche/substitui preview minúsculo por og:image — 1 por vez, teto baixo. */
+/** Completa `{ sender }` em msgs de grupo sem remetente (histórico antigo / sync incompleto). */
+let senderBackfillBusy = false
+export function voidBackfillMissingSenders(
+  empresaId: string,
+  groupDigitsOrJid: string,
+  rows: { id: string; waMessageId?: string | null; payloadJson?: string | null; direcao?: string }[],
+) {
+  if (senderBackfillBusy) return
+  void (async () => {
+    senderBackfillBusy = true
+    try {
+      const { parseMsgSender, withMsgSender } = await import('../msg-media.js')
+      const missing = rows.filter(
+        (r) => r.direcao !== 'out' && !parseMsgSender(r.payloadJson),
+      )
+      if (!missing.length) return
+
+      const raw = groupDigitsOrJid.trim()
+      const groupJid = raw.includes('@') ? raw : `${raw.replace(/\D/g, '')}@g.us`
+      const sock = getSocket(empresaId)
+      let touched = 0
+
+      for (const r of missing.slice(0, 40)) {
+        let meta: { nome: string; telefone: string } | null = null
+        const waId = r.waMessageId || ''
+        if (waId) {
+          const cached = msgStore.get(empresaId)?.get(waId)
+          if (cached) meta = senderMetaFromMsg(cached)
+          if ((!meta?.nome && !meta?.telefone) && sock && groupJid.endsWith('@g.us')) {
+            try {
+              const loaded = await withTimeout(
+                (sock as unknown as { loadMessage?: (jid: string, id: string) => Promise<WAMessage | undefined> })
+                  .loadMessage?.(groupJid, waId) ?? Promise.resolve(undefined),
+                4_000,
+              )
+              if (loaded) {
+                rememberMsg(empresaId, loaded)
+                meta = senderMetaFromMsg(loaded)
+              }
+            } catch {
+              /* best-effort */
+            }
+          }
+        }
+        if (!meta?.nome && !meta?.telefone) continue
+        await prisma.mensagem.update({
+          where: { id: r.id },
+          data: { payloadJson: withMsgSender(r.payloadJson, meta) },
+        })
+        touched++
+      }
+
+      // soft-fill: se neste grupo só há 1 autor conhecido (≥3 amostras), completa o resto
+      if (touched < missing.length) {
+        const sample = await prisma.mensagem.findMany({
+          where: {
+            empresaId,
+            telefone: groupJid.replace(/@g\.us$/, '').replace(/\D/g, ''),
+            direcao: 'in',
+            payloadJson: { contains: '"sender"' },
+          },
+          orderBy: { createdAt: 'desc' },
+          take: 40,
+          select: { payloadJson: true },
+        })
+        const keys = new Map<string, { nome: string; telefone: string }>()
+        let parsedCount = 0
+        for (const s of sample) {
+          const parsed = parseMsgSender(s.payloadJson)
+          if (!parsed?.nome && !parsed?.telefone) continue
+          parsedCount++
+          keys.set(`${parsed.nome}|${parsed.telefone}`, parsed)
+        }
+        if (keys.size === 1 && parsedCount >= 3) {
+          const only = [...keys.values()][0]!
+          if (only.telefone && isLikelyLid(only.telefone)) only.telefone = ''
+          for (const r of missing) {
+            if (parseMsgSender(r.payloadJson)) continue
+            // re-read: pode ter sido preenchido no loop acima
+            const cur = await prisma.mensagem.findFirst({
+              where: { id: r.id },
+              select: { payloadJson: true },
+            })
+            if (!cur || parseMsgSender(cur.payloadJson)) continue
+            await prisma.mensagem.update({
+              where: { id: r.id },
+              data: { payloadJson: withMsgSender(cur.payloadJson, only) },
+            })
+            touched++
+          }
+        }
+      }
+
+      if (touched > 0) {
+        void import('../events.js').then(({ publishEmpresa }) =>
+          publishEmpresa(empresaId, 'inbox', { senderBackfill: touched }),
+        )
+      }
+    } finally {
+      senderBackfillBusy = false
+    }
+  })()
+}
+
+/** Lê sender do cache Baileys (síncrono) — 1ª pintura sem esperar backfill. */
+export function peekSenderFromStore(
+  empresaId: string,
+  waMessageId: string | null | undefined,
+): { nome: string; telefone: string } | null {
+  if (!waMessageId) return null
+  const msg = msgStore.get(empresaId)?.get(waMessageId)
+  if (!msg) return null
+  const s = senderMetaFromMsg(msg)
+  return s.nome || s.telefone ? s : null
+}
+
+/** Preenche/substitui preview ausente/minúsculo por og:image — 1 por vez, teto baixo. */
 let ogBackfillBusy = false
 export function voidBackfillTextImages(
   empresaId: string,
@@ -1523,13 +1746,19 @@ export function voidBackfillTextImages(
           const media = parseMsgMedia(r.payloadJson)
           if (!media) return true
           const buf = readMsgMedia(empresaId, media.file)
-          // thumb WA costuma ser <12KB; troca pela capa do anúncio
+          // thumb WA costuma ser <12KB; tenta capa do anúncio
           return !buf || buf.length < 12_000
         })
-        .slice(0, 3)
+        .slice(0, 8)
       for (const r of candidates) {
         const buf = await fetchOgImageFromText(r.texto || '')
-        if (!buf || buf.length < 12_000) continue
+        if (!buf || buf.length < 200) continue
+        const existing = parseMsgMedia(r.payloadJson)
+        if (existing) {
+          const old = readMsgMedia(empresaId, existing.file)
+          // não troca por imagem menor (downgrade)
+          if (old && old.length >= buf.length) continue
+        }
         const media = saveMsgMedia(empresaId, r.id, 'image/jpeg', buf, 'preview.jpg')
         await prisma.mensagem.update({
           where: { id: r.id },
@@ -1668,11 +1897,23 @@ export async function pullWhatsAppHistory(empresaId: string): Promise<{
   })
 
   const st = historyState(empresaId)
+  // counter > 0 = o celular já mandou o histórico nesta conta e não reenvia no reconnect
+  const alreadySynced = accountAlreadySynced(empresaId)
+
+  // Sessão já syncada: NÃO derruba o socket (reconnect inútil e assusta o painel).
+  // Recarregar só reabre ocultas + backfill de nomes (feito no route).
+  if (alreadySynced) {
+    return {
+      chats: 0,
+      messages: 0,
+      restored: restored.count,
+      needsRescan: true,
+    }
+  }
+
   st.chats = 0
   st.messages = 0
   st.lastAt = Date.now()
-  // Lê antes do reconnect: counter > 0 = o celular não manda o histórico de novo.
-  const alreadySynced = accountAlreadySynced(empresaId)
 
   await startLink(empresaId, { reconnect: true })
 
@@ -1700,9 +1941,7 @@ export async function pullWhatsAppHistory(empresaId: string): Promise<{
     tick = setInterval(() => {
       const idleMs = Date.now() - st.lastAt
       const gotData = st.chats > 0 || st.messages > 0
-      // sessão já pareada e nenhum chunk: não espera os 3 min
-      const noResend = alreadySynced && !gotData && idleMs > 8_000
-      if ((gotData && idleMs > 20_000) || Date.now() - started > 180_000 || noResend) {
+      if ((gotData && idleMs > 20_000) || Date.now() - started > 180_000) {
         finishHistoryWaiters(empresaId)
       }
     }, 1000)
@@ -1712,7 +1951,7 @@ export async function pullWhatsAppHistory(empresaId: string): Promise<{
     chats: st.chats,
     messages: st.messages,
     restored: restored.count,
-    needsRescan: alreadySynced && st.chats === 0 && st.messages === 0,
+    needsRescan: st.chats === 0 && st.messages === 0,
   }
 }
 
@@ -2597,6 +2836,246 @@ export function voidClassifyPeerKinds(empresaId: string) {
       }
     }
   })()
+}
+
+export type GroupMemberItem = {
+  jid: string
+  telefone: string
+  nome: string
+  frase: string | null
+  admin: boolean
+  fotoUrl: string | null
+}
+
+/** Resolve PN real de um participante (LID → phone via mapping / Contact.phoneNumber). */
+async function resolveParticipantPn(
+  sock: NonNullable<ReturnType<typeof getSocket>>,
+  p: {
+    id?: string
+    jid?: string
+    lid?: string
+    phoneNumber?: string
+    name?: string
+    notify?: string
+    verifiedName?: string
+  },
+): Promise<{ jid: string; lid: string; telefone: string; nomeHint: string }> {
+  const pjid = String(p.id || p.jid || '')
+  const pnFromField = p.phoneNumber ? jidToPhone(p.phoneNumber) : ''
+  const lidFromField = p.lid
+    ? jidToPhone(p.lid)
+    : pjid.endsWith('@lid')
+      ? jidToPhone(pjid)
+      : ''
+  let telefone = ''
+  if (pnFromField && !isLikelyLid(pnFromField)) {
+    telefone = pnFromField
+  } else if (pjid.endsWith('@s.whatsapp.net') || pjid.endsWith('@c.us')) {
+    const d = jidToPhone(pjid)
+    if (d && !isLikelyLid(d)) telefone = d
+  }
+  const lid = lidFromField || (isLikelyLid(jidToPhone(pjid)) ? jidToPhone(pjid) : '')
+  if (!telefone && lid) {
+    try {
+      const mapped = await sock.signalRepository?.lidMapping?.getPNForLID?.(`${lid}@lid`)
+      const pn = mapped ? jidToPhone(mapped) : ''
+      if (pn && !isLikelyLid(pn)) telefone = pn
+    } catch {
+      /* mantém vazio */
+    }
+  }
+  const nomeHint = String(p.name || p.verifiedName || p.notify || '').trim()
+  return { jid: pjid, lid, telefone, nomeHint }
+}
+
+/** Participantes de um grupo (@g.us) com nome, nº, status (frase) e foto. */
+export async function listGroupMembers(
+  empresaId: string,
+  groupDigitsOrJid: string,
+): Promise<{
+  subject: string
+  desc: string | null
+  membros: GroupMemberItem[]
+}> {
+  const sock = getSocket(empresaId)
+  if (!sock || sessions.get(empresaId)?.status !== 'open') {
+    throw new Error('WhatsApp desconectado. Escaneie o QR no painel.')
+  }
+  const raw = groupDigitsOrJid.trim()
+  const jid = raw.includes('@') ? raw : `${raw.replace(/\D/g, '')}@g.us`
+  if (!jid.endsWith('@g.us')) throw new Error('Não é um grupo')
+
+  const meta = await withTimeout(sock.groupMetadata(jid), 15_000)
+  if (!meta) throw new Error('Grupo não encontrado no WhatsApp')
+
+  const parts = (meta.participants || []).slice(0, 150)
+  const resolved = []
+  for (const p of parts) {
+    resolved.push(await resolveParticipantPn(sock, p as Parameters<typeof resolveParticipantPn>[1]))
+  }
+
+  const statusKeys = [
+    ...new Set(
+      resolved.flatMap((r) => {
+        const keys = [r.jid]
+        if (r.telefone) keys.push(`${r.telefone}@s.whatsapp.net`)
+        if (r.lid) keys.push(`${r.lid}@lid`)
+        return keys.filter(Boolean)
+      }),
+    ),
+  ]
+  const statusByJid = new Map<string, string>()
+  for (let i = 0; i < statusKeys.length; i += 20) {
+    const chunk = statusKeys.slice(i, i + 20)
+    try {
+      const rows = await withTimeout(sock.fetchStatus(...chunk), 10_000)
+      for (const row of rows || []) {
+        const st = row.status as { status?: string | null } | string | null | undefined
+        const text = typeof st === 'string' ? st : st?.status
+        if (text && String(text).trim()) {
+          statusByJid.set(row.id, String(text).trim().slice(0, 180))
+        }
+      }
+    } catch {
+      /* status é best-effort */
+    }
+  }
+
+  const lookupKeys = [
+    ...new Set(
+      resolved.flatMap((r) => [r.telefone, r.lid].filter((d) => d && d.length >= 6)),
+    ),
+  ]
+  const clientes =
+    lookupKeys.length > 0
+      ? await prisma.cliente.findMany({
+          where: {
+            empresaId,
+            OR: [{ telefone: { in: lookupKeys } }, { waLid: { in: lookupKeys } }],
+          },
+          select: { id: true, telefone: true, waLid: true, nome: true, fotoUrl: true },
+        })
+      : []
+  const clienteByKey = new Map<string, (typeof clientes)[number]>()
+  for (const c of clientes) {
+    clienteByKey.set(c.telefone, c)
+    if (c.waLid) clienteByKey.set(c.waLid, c)
+  }
+
+  const { hasWaChatFoto, waChatFotoUrl } = await import('../wa-chat-foto.js')
+  const { clienteFotoUrl, hasClienteFoto } = await import('../cliente-foto.js')
+
+  const membros: GroupMemberItem[] = []
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i]!
+    const r = resolved[i]!
+    if (!r.jid) continue
+    const admin =
+      (p as { admin?: string | null }).admin === 'admin' ||
+      (p as { admin?: string | null }).admin === 'superadmin'
+    const cli = (r.telefone && clienteByKey.get(r.telefone)) || (r.lid && clienteByKey.get(r.lid)) || null
+
+    // PN do cliente salva ganha se mapping ainda não resolveu
+    let telefone = r.telefone
+    if ((!telefone || isLikelyLid(telefone)) && cli?.telefone && !isLikelyLid(cli.telefone)) {
+      telefone = cli.telefone
+    }
+    // nunca devolve LID como se fosse celular
+    if (isLikelyLid(telefone)) telefone = ''
+
+    let nome = (cli?.nome || '').trim() || r.nomeHint
+    if (!nome) {
+      try {
+        const store = (
+          sock as unknown as {
+            store?: { contacts?: Record<string, { name?: string; notify?: string; verifiedName?: string }> }
+          }
+        ).store
+        const c = store?.contacts?.[r.jid] || (r.telefone ? store?.contacts?.[`${r.telefone}@s.whatsapp.net`] : undefined)
+        nome = (c?.name || c?.verifiedName || c?.notify || '').trim()
+      } catch {
+        /* ignore */
+      }
+    }
+    if (!nome) nome = telefone || 'Participante'
+
+    let fotoUrl: string | null = null
+    if (cli && hasClienteFoto(empresaId, cli.id)) {
+      fotoUrl = cli.fotoUrl?.startsWith('/api/') ? cli.fotoUrl : clienteFotoUrl(cli.id)
+    } else if (hasWaChatFoto(empresaId, r.jid)) {
+      fotoUrl = waChatFotoUrl(r.jid)
+    } else if (r.telefone && hasWaChatFoto(empresaId, `${r.telefone}@s.whatsapp.net`)) {
+      fotoUrl = waChatFotoUrl(`${r.telefone}@s.whatsapp.net`)
+    }
+
+    const frase =
+      statusByJid.get(r.jid) ||
+      (r.telefone ? statusByJid.get(`${r.telefone}@s.whatsapp.net`) : null) ||
+      (r.lid ? statusByJid.get(`${r.lid}@lid`) : null) ||
+      null
+
+    membros.push({
+      jid: r.jid,
+      telefone,
+      nome,
+      frase,
+      admin,
+      fotoUrl,
+    })
+  }
+
+  // baixa foto de quem ainda não tem (pool pequeno — lista completa com avatar)
+  const precisaFoto = membros.filter((m) => !m.fotoUrl)
+  const pool = 4
+  for (let i = 0; i < precisaFoto.length; i += pool) {
+    const chunk = precisaFoto.slice(i, i + pool)
+    await Promise.all(
+      chunk.map(async (m) => {
+        const tryJids = [
+          m.telefone ? `${m.telefone}@s.whatsapp.net` : '',
+          m.jid,
+        ].filter(Boolean)
+        for (const j of tryJids) {
+          const url = await ensureWaChatFoto(empresaId, j).catch(() => null)
+          if (url) {
+            m.fotoUrl = url
+            return
+          }
+        }
+      }),
+    )
+  }
+
+  membros.sort((a, b) => {
+    if (a.admin !== b.admin) return a.admin ? -1 : 1
+    return a.nome.localeCompare(b.nome, 'pt-BR')
+  })
+
+  const desc =
+    typeof meta.desc === 'string' && meta.desc.trim() ? meta.desc.trim().slice(0, 500) : null
+
+  return {
+    subject: (meta.subject || '').trim() || 'Grupo',
+    desc,
+    membros,
+  }
+}
+
+function groupJidFromKey(groupDigitsOrJid: string) {
+  const raw = groupDigitsOrJid.trim()
+  const jid = raw.includes('@') ? raw : `${raw.replace(/\D/g, '')}@g.us`
+  if (!jid.endsWith('@g.us')) throw new Error('Não é um grupo')
+  return jid
+}
+
+/** Sai do grupo no WhatsApp. */
+export async function leaveWaGroup(empresaId: string, groupDigitsOrJid: string) {
+  const sock = getSocket(empresaId)
+  if (!sock || sessions.get(empresaId)?.status !== 'open') {
+    throw new Error('WhatsApp desconectado. Escaneie o QR no painel.')
+  }
+  const jid = groupJidFromKey(groupDigitsOrJid)
+  await withTimeout(sock.groupLeave(jid), 15_000)
 }
 
 /** Comunidades do WhatsApp em que a sessão participa (Baileys). */

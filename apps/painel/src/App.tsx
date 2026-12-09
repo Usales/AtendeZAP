@@ -27,7 +27,7 @@ import {
 } from './pages/Legal'
 import { applyUiPrefs, loadUiPrefs, normalizeUiPrefs, saveUiPrefs, type UiPrefs } from './ui-prefs'
 
-type Counts = { andamento: number; foraHora: number }
+type Counts = { unread: number }
 type WaBrief = { status: string }
 
 const RAIL_PIN_KEY = 'az_rail_pin'
@@ -74,7 +74,8 @@ function Shell({ children }: { children: ReactNode }) {
   const [user, setUser] = useState<User | null>(() => getUser())
   const [empresas, setEmpresas] = useState<{ id: string; nome: string }[]>([])
   const [empresaId, setEmp] = useState(getEmpresaId() || '')
-  const [counts, setCounts] = useState<Counts>({ andamento: 0, foraHora: 0 })
+  const [counts, setCounts] = useState<Counts>({ unread: 0 })
+  const [badgeAcked, setBadgeAcked] = useState(false)
   const [waDown, setWaDown] = useState(false)
   const [railHover, setRailHover] = useState(false)
   const [railPinned, setRailPinned] = useState(() => localStorage.getItem(RAIL_PIN_KEY) === '1')
@@ -179,17 +180,19 @@ function Shell({ children }: { children: ReactNode }) {
   }, [])
 
   useEffect(() => {
+    // entrou na Inbox → some o badge até chegar mensagem nova
+    if (loc.pathname === '/') setBadgeAcked(true)
+  }, [loc.pathname])
+
+  useEffect(() => {
     async function loadCounts() {
       try {
-        const [all, fora, wa] = await Promise.all([
-          api<{ atendimentoHumano: boolean; pendentePainel: boolean; naoLidas?: number }[]>('/api/conversas'),
-          api<{ id: string }[]>('/api/conversas?filtro=janela24h'),
+        const [all, wa] = await Promise.all([
+          api<{ naoLidas?: number }[]>('/api/conversas'),
           api<WaBrief>('/api/whatsapp'),
         ])
         setCounts({
-          andamento: all.filter((c) => c.atendimentoHumano || c.pendentePainel || (c.naoLidas ?? 0) > 0)
-            .length,
-          foraHora: fora.length,
+          unread: all.reduce((n, c) => n + (c.naoLidas ?? 0), 0),
         })
         setWaDown(wa.status === 'close' || wa.status === 'idle')
       } catch {
@@ -199,7 +202,11 @@ function Shell({ children }: { children: ReactNode }) {
     loadCounts()
     const t = setInterval(loadCounts, 12000)
     const unsub = openEvents((name, data) => {
-      if (name === 'inbox') loadCounts()
+      if (name === 'inbox') {
+        const d = data as { dir?: string; naoLidas?: number }
+        if (d.dir === 'in' && (d.naoLidas ?? 0) > 0) setBadgeAcked(false)
+        loadCounts()
+      }
       if (name === 'wa') {
         const d = data as { status?: string }
         setWaDown(d.status === 'close' || d.status === 'idle')
@@ -211,7 +218,7 @@ function Shell({ children }: { children: ReactNode }) {
     }
   }, [empresaId])
 
-  const inboxBadge = counts.andamento + counts.foraHora
+  const inboxBadge = badgeAcked ? 0 : counts.unread
 
   function linkClass({ isActive }: { isActive: boolean }) {
     return `rail-link ${isActive ? 'active' : ''}`
@@ -339,10 +346,16 @@ function Shell({ children }: { children: ReactNode }) {
         </div>
 
         <nav className="rail-nav" aria-label="Principal">
-          <NavLink to="/" end className={linkClass} title={navLabels.inboxTitulo}>
+          <NavLink
+            to="/"
+            end
+            className={linkClass}
+            title={navLabels.inboxTitulo}
+            onClick={() => setBadgeAcked(true)}
+          >
             <Icon d={I.inbox} />
             <span className="rail-label">{navLabels.inboxTitulo}</span>
-            {inboxBadge > 0 && <span className="rail-badge">{inboxBadge}</span>}
+            {inboxBadge > 0 && <span className="rail-badge">{inboxBadge > 99 ? '99+' : inboxBadge}</span>}
           </NavLink>
           <NavLink to="/dashboard" className={linkClass} title={navLabels.painelTitulo}>
             <Icon d={I.chart} />

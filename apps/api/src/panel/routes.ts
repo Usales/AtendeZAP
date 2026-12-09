@@ -18,11 +18,14 @@ import {
   applyPeerNome,
   isLikelyLid,
   isUsefulWaName,
+  isWhatsAppOficial,
   isCanalTipo,
   isGrupoTipo,
   mergePeerIdentity,
   messageTelefoneFilter,
   recallContactName,
+  WHATSAPP_OFICIAL_FOTO,
+  WHATSAPP_OFICIAL_SUBTITULO,
 } from '../peer-identity.js'
 import { parseTags } from '../conversa-preview.js'
 import { audit, publishEmpresa, subscribeSse } from '../events.js'
@@ -111,9 +114,10 @@ function enrichConversa<T extends {
     else statusTexto = `visto ${new Date(lastSeenAt).toLocaleString('pt-BR', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })}`
   }
   const lidOnly = isLikelyLid(c.telefone)
+  const isWaOficial = isWhatsAppOficial(c.telefone, c.cliente.nome)
   const isCanal = isCanalTipo(c.cliente.tipoContato)
   const isGrupo = isGrupoTipo(c.cliente.tipoContato)
-  if (!isCanal && !isGrupo) subscribePresence(c.empresaId, c.telefone)
+  if (!isCanal && !isGrupo && !isWaOficial) subscribePresence(c.empresaId, c.telefone)
   const nomeDb = isUsefulWaName(c.cliente.nome) ? c.cliente.nome!.trim() : ''
   const nomeCache =
     nomeDb ||
@@ -127,29 +131,38 @@ function enrichConversa<T extends {
       waLid: c.cliente.waLid,
     })
   }
+  const fotoCliente = hasClienteFoto(c.empresaId, c.cliente.id)
+    ? clienteFotoUrl(c.cliente.id)
+    : c.cliente.fotoUrl ?? null
   return {
     ...c,
     tags: parseTags(c.tagsJson),
     janela24hAberta,
-    online: isCanal || isGrupo ? false : online,
-    composing: isCanal || isGrupo ? false : composing,
-    lastSeenAt: isCanal || isGrupo ? null : lastSeenAt,
-    statusTexto: isCanal ? 'canal' : isGrupo ? 'grupo' : statusTexto,
-    nomeExibicao:
-      (isUsefulWaName(nomeCache) ? nomeCache : '') ||
-      (isCanal ? 'Canal' : isGrupo ? 'Grupo' : lidOnly ? 'Contato WhatsApp' : formatPhoneBr(c.telefone)),
-    telefoneFmt: formatPhoneBr(c.telefone),
-    isLid: lidOnly,
+    online: isCanal || isGrupo || isWaOficial ? false : online,
+    composing: isCanal || isGrupo || isWaOficial ? false : composing,
+    lastSeenAt: isCanal || isGrupo || isWaOficial ? null : lastSeenAt,
+    statusTexto: isWaOficial
+      ? WHATSAPP_OFICIAL_SUBTITULO
+      : isCanal
+        ? 'canal'
+        : isGrupo
+          ? 'grupo'
+          : statusTexto,
+    nomeExibicao: isWaOficial
+      ? 'WhatsApp'
+      : (isUsefulWaName(nomeCache) ? nomeCache : '') ||
+        (isCanal ? 'Canal' : isGrupo ? 'Grupo' : lidOnly ? 'Contato WhatsApp' : formatPhoneBr(c.telefone)),
+    telefoneFmt: isWaOficial ? WHATSAPP_OFICIAL_SUBTITULO : formatPhoneBr(c.telefone),
+    isLid: isWaOficial ? false : lidOnly,
     isCanal,
     isGrupo,
+    isWhatsAppOficial: isWaOficial,
     waLid: c.cliente.waLid ?? (lidOnly ? c.telefone : null),
     empresaNome: c.cliente.empresaNome ?? null,
     tipoContato: c.cliente.tipoContato ?? 'humano',
     salvo: Boolean(c.cliente.salvo),
     bloqueado: c.cliente.bloqueado,
-    fotoUrl: hasClienteFoto(c.empresaId, c.cliente.id)
-      ? clienteFotoUrl(c.cliente.id)
-      : c.cliente.fotoUrl ?? null,
+    fotoUrl: isWaOficial ? WHATSAPP_OFICIAL_FOTO : fotoCliente,
     atendenteNome: c.atendente?.nome ?? null,
     fixada: Boolean((c as { fixada?: boolean }).fixada),
     prioridade: false as boolean,
@@ -158,6 +171,16 @@ function enrichConversa<T extends {
 
 function isEncerrarSystemPreview(preview: string | null | undefined) {
   return /^Atendimento encerrado\./i.test((preview || '').trim())
+}
+
+/** Preview de sync incompleto / sem conteúdo real de chat. */
+function isPlaceholderPreview(preview: string | null | undefined) {
+  const p = (preview || '').trim()
+  if (!p) return true
+  if (isEncerrarSystemPreview(p)) return true
+  // baileys history sem corpo: "[text]", "[image]", etc.
+  if (/^\[[a-z]+\]$/i.test(p)) return true
+  return false
 }
 
 /** DM fantasmas: stub de sync / co-participante de grupo sem chat 1:1 real. */
@@ -169,16 +192,36 @@ function isGhostDmRow(c: {
   naoLidas: number
   fixada?: boolean
   ultimaPreview?: string | null
-  cliente: { tipoContato?: string | null; salvo?: boolean }
+  cliente: { tipoContato?: string | null; salvo?: boolean; nome?: string | null }
 }) {
   if (isCanalTipo(c.cliente.tipoContato) || isGrupoTipo(c.cliente.tipoContato)) return false
+  if (isWhatsAppOficial(c.telefone, c.cliente.nome)) return false
   if (c.cliente.salvo || c.fixada) return false
   if (c.atendimentoHumano || c.pendentePainel || c.naoLidas > 0) return false
   if (c.ultimaMsgClienteAt) return false
-  if (c.telefone === '0' || isLikelyLid(c.telefone)) return true
-  // só aviso de encerrar (ou sem preview) = nunca teve conversa de verdade
-  const p = (c.ultimaPreview || '').trim()
-  return !p || isEncerrarSystemPreview(p)
+  if (isLikelyLid(c.telefone)) return true
+  return isPlaceholderPreview(c.ultimaPreview)
+}
+
+/**
+ * Aba Conversas — DM sem chat real some (agenda/pessoal do aparelho não entra).
+ * Fica: salvo, fila ativa, ou cliente já mandou msg. Grupos/canais passam.
+ */
+function isOrphanAgendaDm(c: {
+  telefone: string
+  ultimaMsgClienteAt: Date | null
+  atendimentoHumano: boolean
+  pendentePainel: boolean
+  naoLidas: number
+  fixada?: boolean
+  cliente: { tipoContato?: string | null; salvo?: boolean; nome?: string | null }
+}) {
+  if (isCanalTipo(c.cliente.tipoContato) || isGrupoTipo(c.cliente.tipoContato)) return false
+  if (isWhatsAppOficial(c.telefone, c.cliente.nome)) return false
+  if (c.cliente.salvo || c.fixada) return false
+  if (c.atendimentoHumano || c.pendentePainel || c.naoLidas > 0) return false
+  if (c.ultimaMsgClienteAt) return false
+  return true
 }
 
 async function encerrarConversa(empresaId: string, id: string, aviso = true) {
@@ -1629,6 +1672,47 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     }
     if (and.length) where.AND = and
 
+    // restaura só cliente salvo no painel (nome de agenda pessoal NÃO reabre)
+    if (!soCanais) {
+      const hiddenSalvos = await prisma.conversas.findMany({
+        where: {
+          empresaId: req.empresaId!,
+          escondidaPainel: true,
+          cliente: { salvo: true, tipoContato: { notIn: ['grupo', 'canal'] } },
+        },
+        select: { id: true, telefone: true, cliente: { select: { waLid: true } } },
+        take: 1500,
+      })
+      const pnLids = new Set(
+        (
+          await prisma.cliente.findMany({
+            where: {
+              empresaId: req.empresaId!,
+              waLid: { not: null },
+              tipoContato: { notIn: ['grupo', 'canal'] },
+            },
+            select: { telefone: true, waLid: true },
+            take: 8000,
+          })
+        )
+          .filter((c) => c.waLid && !isLikelyLid(c.telefone))
+          .map((c) => c.waLid!),
+      )
+      const restoreIds = hiddenSalvos
+        .filter((h) => {
+          if (!isLikelyLid(h.telefone)) return true
+          const lid = h.cliente.waLid || h.telefone
+          return !pnLids.has(lid)
+        })
+        .map((h) => h.id)
+      if (restoreIds.length) {
+        await prisma.conversas.updateMany({
+          where: { id: { in: restoreIds } },
+          data: { escondidaPainel: false },
+        })
+      }
+    }
+
     const raw = await prisma.conversas.findMany({
       where: { ...where, escondidaPainel: false },
       include: { cliente: true, atendente: { select: { id: true, nome: true } } },
@@ -1637,7 +1721,7 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       take: 5000,
     })
     // DMs sem msg do cliente: confirma se há inbound no histórico (backfill incompleto)
-    const ghostCandidates = raw.filter((c) => isGhostDmRow(c))
+    const ghostCandidates = raw.filter((c) => isGhostDmRow(c) || isOrphanAgendaDm(c))
     const inboundSet = new Set<string>()
     if (ghostCandidates.length) {
       const phones = [...new Set(ghostCandidates.map((c) => c.telefone))]
@@ -1648,22 +1732,76 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       })
       for (const m of inbound) inboundSet.add(m.telefone)
     }
+    // zero msgs no DB com ultimaMsgClienteAt “fantasma” (seed / sync torto)
+    const maybeEmpty = raw.filter(
+      (c) =>
+        !isCanalTipo(c.cliente.tipoContato) &&
+        !isGrupoTipo(c.cliente.tipoContato) &&
+        !c.cliente.salvo &&
+        c.ultimaMsgClienteAt &&
+        isPlaceholderPreview(c.ultimaPreview),
+    )
+    const emptyMsgPhones = new Set<string>()
+    if (maybeEmpty.length) {
+      const phones = [...new Set(maybeEmpty.map((c) => c.telefone))]
+      const withMsg = await prisma.mensagem.findMany({
+        where: { empresaId: req.empresaId!, telefone: { in: phones } },
+        select: { telefone: true },
+        distinct: ['telefone'],
+      })
+      const hasMsg = new Set(withMsg.map((m) => m.telefone))
+      for (const t of phones) if (!hasMsg.has(t)) emptyMsgPhones.add(t)
+    }
+    // LID + PN do mesmo contato = 2 linhas; fica só o PN e agenda merge
+    const pnByLid = new Map<string, string>()
+    for (const c of raw) {
+      if (isCanalTipo(c.cliente.tipoContato) || isGrupoTipo(c.cliente.tipoContato)) continue
+      if (!isLikelyLid(c.telefone) && c.cliente.waLid) pnByLid.set(c.cliente.waLid, c.telefone)
+    }
+    const lidDupIds: string[] = []
+    const lidMergePairs: Array<{ lid: string; pn: string }> = []
     const list = raw.filter((c) => {
       const canal = isCanalTipo(c.cliente.tipoContato)
       if (soCanais) return canal
       if (canal) return false
+      if (isLikelyLid(c.telefone)) {
+        const lid = c.cliente.waLid || c.telefone
+        const pn = pnByLid.get(lid)
+        if (pn) {
+          lidDupIds.push(c.id)
+          lidMergePairs.push({ lid, pn })
+          return false
+        }
+      }
+      if (emptyMsgPhones.has(c.telefone)) return false
+      // Conversas = grupos + salvo/fila + quem já falou; some agenda pessoal sem chat
+      if (isOrphanAgendaDm(c) && !inboundSet.has(c.telefone)) return false
       if (isGhostDmRow(c) && !inboundSet.has(c.telefone)) return false
       return true
     })
 
-    // esconde fantasmas já listados (co-participantes de grupo sem DM)
-    const hideIds = ghostCandidates
-      .filter((c) => !inboundSet.has(c.telefone) && !soCanais)
-      .map((c) => c.id)
+    // esconde fantasmas + agenda órfã + LID duplicado do PN
+    const hideIds = [
+      ...ghostCandidates
+        .filter((c) => !inboundSet.has(c.telefone) && !soCanais)
+        .map((c) => c.id),
+      ...raw.filter((c) => emptyMsgPhones.has(c.telefone)).map((c) => c.id),
+      ...lidDupIds,
+    ]
     if (hideIds.length) {
       void prisma.conversas
-        .updateMany({ where: { id: { in: hideIds } }, data: { escondidaPainel: true } })
+        .updateMany({ where: { id: { in: [...new Set(hideIds)] } }, data: { escondidaPainel: true } })
         .catch(() => null)
+    }
+    // funde LID→PN em background (mensagens + delete da conversa LID)
+    if (lidMergePairs.length) {
+      const seen = new Set<string>()
+      for (const { lid, pn } of lidMergePairs) {
+        const k = `${lid}:${pn}`
+        if (seen.has(k)) continue
+        seen.add(k)
+        void mergePeerIdentity(req.empresaId!, lid, pn).catch(() => null)
+      }
     }
 
     void import('../baileys/manager.js').then(({ voidClassifyPeerKinds }) =>
@@ -1721,6 +1859,97 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       .send(buf)
   })
 
+  /** Membros de um grupo WhatsApp (perfil do grupo). */
+  app.get('/api/conversas/:id/membros', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      include: { cliente: { select: { tipoContato: true, telefone: true, waLid: true } } },
+    })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    if (conv.cliente.tipoContato !== 'grupo') {
+      return reply.code(400).send({ error: 'Conversa não é um grupo' })
+    }
+    try {
+      const { listGroupMembers } = await import('../baileys/manager.js')
+      const groupKey = conv.telefone.includes('@')
+        ? conv.telefone
+        : conv.cliente.waLid || conv.telefone
+      return await listGroupMembers(req.empresaId!, groupKey)
+    } catch (e) {
+      return reply.code(502).send({
+        error: e instanceof Error ? e.message : 'Falha ao listar membros do grupo',
+      })
+    }
+  })
+
+  function grupoKeyFromConv(conv: {
+    telefone: string
+    cliente: { waLid: string | null }
+  }) {
+    return conv.telefone.includes('@') ? conv.telefone : conv.cliente.waLid || conv.telefone
+  }
+
+  /** Sai do grupo no WhatsApp e esconde no painel. */
+  app.post('/api/conversas/:id/sair-grupo', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      include: { cliente: { select: { tipoContato: true, waLid: true } } },
+    })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    if (conv.cliente.tipoContato !== 'grupo') {
+      return reply.code(400).send({ error: 'Conversa não é um grupo' })
+    }
+    try {
+      const { leaveWaGroup } = await import('../baileys/manager.js')
+      await leaveWaGroup(req.empresaId!, grupoKeyFromConv(conv))
+    } catch (e) {
+      return reply.code(502).send({
+        error: e instanceof Error ? e.message : 'Falha ao sair do grupo',
+      })
+    }
+    await prisma.conversas.update({
+      where: { id },
+      data: {
+        escondidaPainel: true,
+        atendimentoHumano: false,
+        pendentePainel: false,
+        naoLidas: 0,
+        atendenteId: null,
+      },
+    })
+    await audit(req.empresaId!, req.user!.id, 'grupo_sair', id)
+    return { ok: true }
+  })
+
+  /** Sai do grupo (best-effort) e apaga a conversa/mensagens do painel. */
+  app.post('/api/conversas/:id/apagar-grupo', { preHandler: [requireEmpresa] }, async (req, reply) => {
+    const { id } = req.params as { id: string }
+    const conv = await prisma.conversas.findFirst({
+      where: { id, empresaId: req.empresaId! },
+      include: { cliente: { select: { tipoContato: true, waLid: true } } },
+    })
+    if (!conv) return reply.code(404).send({ error: 'Conversa não encontrada' })
+    if (conv.cliente.tipoContato !== 'grupo') {
+      return reply.code(400).send({ error: 'Conversa não é um grupo' })
+    }
+    try {
+      const { leaveWaGroup } = await import('../baileys/manager.js')
+      await leaveWaGroup(req.empresaId!, grupoKeyFromConv(conv))
+    } catch {
+      /* já saiu / WA offline — ainda apaga local */
+    }
+    const tels = messageTelefoneFilter(conv.telefone, conv.cliente.waLid)
+    await prisma.mensagem.deleteMany({
+      where: { empresaId: req.empresaId!, telefone: { in: tels } },
+    })
+    await prisma.notaInterna.deleteMany({ where: { conversaId: id } }).catch(() => null)
+    await prisma.conversas.delete({ where: { id } })
+    await audit(req.empresaId!, req.user!.id, 'grupo_apagar', id)
+    return { ok: true }
+  })
+
   app.get('/api/conversas/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {
     const { id } = req.params as { id: string }
     const conv = await prisma.conversas.findFirst({
@@ -1756,8 +1985,10 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     })
     const mensagens = page.reverse()
     const { parseMsgMedia, parseMsgSender, msgMediaUrl } = await import('../msg-media.js')
+    const isGrupoMsg = isGrupoTipo(conv.cliente.tipoContato)
+    const isCanalMsg = isCanalTipo(conv.cliente.tipoContato)
     // promo/texto com link sem foto: tenta og:image em background
-    void import('../baileys/manager.js').then(({ voidBackfillTextImages }) =>
+    void import('../baileys/manager.js').then(({ voidBackfillTextImages, voidBackfillMissingSenders }) => {
       voidBackfillTextImages(
         req.empresaId!,
         mensagens.map((m) => ({
@@ -1766,18 +1997,44 @@ export async function registerPanelRoutes(app: FastifyInstance) {
           payloadJson: m.payloadJson,
           tipo: m.tipo,
         })),
-      ),
-    )
+      )
+      if (isGrupoMsg || isCanalMsg) {
+        voidBackfillMissingSenders(
+          req.empresaId!,
+          conv.cliente.waLid || conv.telefone,
+          mensagens.map((m) => ({
+            id: m.id,
+            waMessageId: m.waMessageId,
+            payloadJson: m.payloadJson,
+            direcao: m.direcao,
+          })),
+        )
+      }
+    })
+    const dmFallbackNome =
+      !isGrupoMsg && !isCanalMsg ? (conv.cliente.nome || '').trim() || null : null
+    const dmFallbackTel =
+      !isGrupoMsg && !isCanalMsg ? String(conv.telefone || '').replace(/\D/g, '') || null : null
+    const { peekSenderFromStore } = await import('../baileys/manager.js')
     const mensagensDto = mensagens.map((m) => {
       const media = parseMsgMedia(m.payloadJson)
-      const sender = parseMsgSender(m.payloadJson)
+      const sender =
+        parseMsgSender(m.payloadJson) ||
+        (m.direcao === 'in' ? peekSenderFromStore(req.empresaId!, m.waMessageId) : null)
+      const inbound = m.direcao === 'in'
       return {
         ...m,
         mediaUrl: media ? msgMediaUrl(m.id) : null,
         mediaMime: media?.mime ?? null,
         mediaNome: media?.nome ?? null,
-        remetenteNome: sender?.nome || null,
-        remetenteTelefone: sender?.telefone || null,
+        // padrão WA: nome+nº; nunca devolve LID como se fosse celular
+        remetenteNome: sender?.nome || (inbound ? dmFallbackNome : null),
+        remetenteTelefone: (() => {
+          const t = sender?.telefone || (inbound ? dmFallbackTel : null) || ''
+          const d = String(t).replace(/\D/g, '')
+          if (!d || isLikelyLid(d)) return null
+          return d
+        })(),
       }
     })
     const notas = await prisma.notaInterna.findMany({
@@ -2859,9 +3116,23 @@ export async function registerPanelRoutes(app: FastifyInstance) {
   )
 
   // —— Campanhas / broadcast ——
+  /** Mínimo entre destinatários — reduz risco de ban no WA. */
+  const CAMP_INTERVALO_MIN_SEC = 8
+  const CAMP_INTERVALO_MAX_SEC = 300
+  const CAMP_INTERVALO_DEFAULT_SEC = 15
+  const CAMP_MAX_DEST = 200
+
   type CampAnexo = { file: string; mime: string; nome: string }
   type CampLocal = { lat: number; lng: number; name?: string; address?: string }
-  type CampFiltro = { anexo?: CampAnexo; localizacao?: CampLocal }
+  type CampEnvio = {
+    /** Segundos entre cada número (1 por vez). */
+    intervaloSec: number
+    /** Só quem está inativo há pelo menos N dias (0 = qualquer). */
+    inatividadeMinDias: number
+    /** Opcional: ignora quem está inativo há mais que N dias. */
+    inatividadeMaxDias: number | null
+  }
+  type CampFiltro = { anexo?: CampAnexo; localizacao?: CampLocal; envio?: CampEnvio }
 
   function parseCampFiltro(raw: string | null | undefined): CampFiltro {
     try {
@@ -2869,6 +3140,29 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     } catch {
       return {}
     }
+  }
+
+  function normalizeCampEnvio(raw: Partial<CampEnvio> | undefined): CampEnvio {
+    const intervaloSec = Math.min(
+      CAMP_INTERVALO_MAX_SEC,
+      Math.max(CAMP_INTERVALO_MIN_SEC, Math.round(Number(raw?.intervaloSec) || CAMP_INTERVALO_DEFAULT_SEC)),
+    )
+    const minD = Math.max(0, Math.round(Number(raw?.inatividadeMinDias) || 0))
+    let maxD =
+      raw?.inatividadeMaxDias == null || raw.inatividadeMaxDias === 0
+        ? null
+        : Math.max(0, Math.round(Number(raw.inatividadeMaxDias)))
+    if (maxD != null && maxD > 0 && maxD < minD) maxD = minD
+    return { intervaloSec, inatividadeMinDias: minD, inatividadeMaxDias: maxD }
+  }
+
+  function sleepMs(ms: number) {
+    return new Promise((r) => setTimeout(r, ms))
+  }
+
+  function diasInativo(last: Date | null | undefined, now: number) {
+    if (!last) return Number.POSITIVE_INFINITY
+    return (now - last.getTime()) / (24 * 60 * 60 * 1000)
   }
 
   app.get('/api/campanhas', { preHandler: [requireEmpresa] }, async (req) => {
@@ -2890,12 +3184,14 @@ export async function registerPanelRoutes(app: FastifyInstance) {
         filtroJson?: string
         anexo?: { nome?: string; mime?: string; dataBase64?: string }
         localizacao?: { lat?: number; lng?: number; name?: string; address?: string }
+        envio?: Partial<CampEnvio>
       }
       const titulo = (body.titulo || '').trim()
       const corpo = (body.corpo || '').trim()
       if (!titulo) return reply.code(400).send({ error: 'titulo obrigatório' })
 
       const filtro = parseCampFiltro(body.filtroJson)
+      filtro.envio = normalizeCampEnvio(body.envio || filtro.envio)
       if (body.anexo?.nome && body.anexo.mime && body.anexo.dataBase64) {
         const raw = body.anexo.dataBase64.includes(',')
           ? body.anexo.dataBase64.split(',')[1]!
@@ -2947,12 +3243,16 @@ export async function registerPanelRoutes(app: FastifyInstance) {
     const { id } = req.params as { id: string }
     const camp = await prisma.campanha.findFirst({ where: { id, empresaId: req.empresaId! } })
     if (!camp) return reply.code(404).send({ error: 'Campanha não encontrada' })
+    if (camp.status === 'enviando') {
+      return reply.code(409).send({ error: 'Campanha já está sendo enviada' })
+    }
     const conta = await prisma.whatsappConta.findUnique({ where: { empresaId: req.empresaId! } })
     if (!conta) return reply.code(400).send({ error: 'WhatsApp não configurado' })
     const tenant = await tenantByPhoneNumberId(conta.phoneNumberId)
     if (!tenant) return reply.code(400).send({ error: 'Conta inválida' })
 
     const filtro = parseCampFiltro(camp.filtroJson)
+    const envio = normalizeCampEnvio(filtro.envio)
     let anexoBuf: Buffer | null = null
     if (filtro.anexo?.file) {
       const { readMsgMedia } = await import('../msg-media.js')
@@ -2960,63 +3260,142 @@ export async function registerPanelRoutes(app: FastifyInstance) {
       if (!anexoBuf) return reply.code(400).send({ error: 'Arquivo do anexo não encontrado no servidor' })
     }
 
-    await prisma.campanha.update({ where: { id }, data: { status: 'enviando' } })
-    const clientes = await prisma.cliente.findMany({
-      where: { empresaId: req.empresaId!, bloqueado: false, aceitaPromo: true },
-      take: 80,
-    })
-    let enviados = 0
-    let falhas = 0
-    const { sendBaileysMedia } = await import('../baileys/manager.js')
-    const { sendWhatsApp } = await import('../whatsapp-client.js')
-    const caption = camp.corpo.trim()
+    const empresaId = req.empresaId!
+    const userId = req.user!.id
+    const now = Date.now()
 
-    for (const c of clientes) {
-      try {
-        if (filtro.anexo && anexoBuf) {
-          const mime = filtro.anexo.mime
-          const tipo = mime.startsWith('image/')
-            ? 'image'
-            : mime.startsWith('audio/')
-              ? 'audio'
-              : mime.startsWith('video/')
-                ? 'video'
-                : 'document'
-          await sendBaileysMedia(req.empresaId!, c.telefone, {
-            tipo,
-            buffer: anexoBuf,
-            mime,
-            nome: filtro.anexo.nome,
-            caption: tipo === 'audio' ? undefined : caption || undefined,
-          })
-          if (tipo === 'audio' && caption) {
+    const candidatos = await prisma.cliente.findMany({
+      where: {
+        empresaId,
+        bloqueado: false,
+        aceitaPromo: true,
+        tipoContato: { notIn: ['grupo', 'canal'] },
+      },
+      include: {
+        conversas: {
+          where: { empresaId },
+          select: { ultimaMsgClienteAt: true, ultimaPreviewAt: true, updatedAt: true },
+          take: 1,
+          orderBy: { updatedAt: 'desc' },
+        },
+      },
+      take: CAMP_MAX_DEST * 3,
+    })
+
+    const destinos = candidatos
+      .map((c) => {
+        const conv = c.conversas[0]
+        const last =
+          conv?.ultimaMsgClienteAt ||
+          conv?.ultimaPreviewAt ||
+          conv?.updatedAt ||
+          c.updatedAt ||
+          c.createdAt
+        const dias = diasInativo(last, now)
+        return { telefone: c.telefone, last, dias }
+      })
+      .filter((d) => {
+        if (envio.inatividadeMinDias > 0 && d.dias < envio.inatividadeMinDias) return false
+        if (
+          envio.inatividadeMaxDias != null &&
+          envio.inatividadeMaxDias > 0 &&
+          d.dias > envio.inatividadeMaxDias
+        ) {
+          return false
+        }
+        // sem conversa (Infinity): só entra se faixa for "qualquer" (min 0)
+        if (!Number.isFinite(d.dias) && envio.inatividadeMinDias > 0) return false
+        return true
+      })
+      .sort((a, b) => b.dias - a.dias)
+      .slice(0, CAMP_MAX_DEST)
+
+    if (!destinos.length) {
+      return reply.code(400).send({
+        error: 'Nenhum destinatário na faixa de inatividade escolhida (aceitaPromo + filtro).',
+      })
+    }
+
+    const started = await prisma.campanha.update({
+      where: { id },
+      data: { status: 'enviando', enviados: 0, falhas: 0 },
+    })
+
+    // 1 número por vez, em background (HTTP não espera horas de throttle)
+    void (async () => {
+      let enviados = 0
+      let falhas = 0
+      const { sendBaileysMedia } = await import('../baileys/manager.js')
+      const { sendWhatsApp } = await import('../whatsapp-client.js')
+      const caption = camp.corpo.trim()
+      const gap = envio.intervaloSec * 1000
+
+      for (let i = 0; i < destinos.length; i++) {
+        const c = destinos[i]!
+        try {
+          if (filtro.anexo && anexoBuf) {
+            const mime = filtro.anexo.mime
+            const tipo = mime.startsWith('image/')
+              ? 'image'
+              : mime.startsWith('audio/')
+                ? 'audio'
+                : mime.startsWith('video/')
+                  ? 'video'
+                  : 'document'
+            await sendBaileysMedia(empresaId, c.telefone, {
+              tipo,
+              buffer: anexoBuf,
+              mime,
+              nome: filtro.anexo.nome,
+              caption: tipo === 'audio' ? undefined : caption || undefined,
+            })
+            if (tipo === 'audio' && caption) {
+              await sendFromPanel(tenant, c.telefone, caption)
+            }
+          } else if (caption) {
             await sendFromPanel(tenant, c.telefone, caption)
           }
-        } else if (caption) {
-          await sendFromPanel(tenant, c.telefone, caption)
+          if (filtro.localizacao) {
+            await sendWhatsApp(tenant, c.telefone, {
+              type: 'location',
+              location: {
+                latitude: filtro.localizacao.lat,
+                longitude: filtro.localizacao.lng,
+                name: filtro.localizacao.name,
+                address: filtro.localizacao.address,
+              },
+            })
+          }
+          enviados += 1
+        } catch {
+          falhas += 1
         }
-        if (filtro.localizacao) {
-          await sendWhatsApp(tenant, c.telefone, {
-            type: 'location',
-            location: {
-              latitude: filtro.localizacao.lat,
-              longitude: filtro.localizacao.lng,
-              name: filtro.localizacao.name,
-              address: filtro.localizacao.address,
-            },
-          })
-        }
-        enviados += 1
-      } catch {
-        falhas += 1
+        await prisma.campanha
+          .update({ where: { id }, data: { enviados, falhas } })
+          .catch(() => {})
+        if (i < destinos.length - 1) await sleepMs(gap)
       }
-    }
-    const updated = await prisma.campanha.update({
-      where: { id },
-      data: { status: 'concluida', enviados, falhas },
+
+      await prisma.campanha
+        .update({ where: { id }, data: { status: 'concluida', enviados, falhas } })
+        .catch(() => {})
+      await audit(empresaId, userId, 'campanha', `${id} e=${enviados} f=${falhas} gap=${envio.intervaloSec}s`)
+      void import('../events.js').then(({ publishEmpresa }) =>
+        publishEmpresa(empresaId, 'inbox', { campanhaId: id, status: 'concluida' }),
+      )
+    })().catch(async (e) => {
+      console.error('[campanha] envio', e)
+      await prisma.campanha
+        .update({ where: { id }, data: { status: 'rascunho' } })
+        .catch(() => {})
     })
-    await audit(req.empresaId!, req.user!.id, 'campanha', `${id} e=${enviados} f=${falhas}`)
-    return updated
+
+    return {
+      ...started,
+      fila: destinos.length,
+      intervaloSec: envio.intervaloSec,
+      message: `Enviando 1 a 1 para ${destinos.length} contato(s), a cada ${envio.intervaloSec}s`,
+    }
   })
 
   app.delete('/api/campanhas/:id', { preHandler: [requireEmpresa] }, async (req, reply) => {

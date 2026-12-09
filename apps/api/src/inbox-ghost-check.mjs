@@ -1,4 +1,4 @@
-/** ponytail: self-check do filtro de DM fantasma (co-participante de grupo). */
+/** ponytail: self-check do filtro de DM fantasma / agenda órfã. */
 import { createRequire } from 'node:module'
 const require = createRequire(import.meta.url)
 
@@ -9,14 +9,34 @@ function isLikelyLid(digits) {
 function isEncerrarSystemPreview(preview) {
   return /^Atendimento encerrado\./i.test((preview || '').trim())
 }
+function isPlaceholderPreview(preview) {
+  const p = (preview || '').trim()
+  if (!p) return true
+  if (isEncerrarSystemPreview(p)) return true
+  if (/^\[[a-z]+\]$/i.test(p)) return true
+  return false
+}
+function isWhatsAppOficial(telefone, nome) {
+  const d = String(telefone || '').replace(/\D/g, '')
+  if (d === '0') return true
+  return /^whatsapp$/i.test(String(nome || '').trim())
+}
 function isGhostDmRow(c) {
   if (c.cliente.tipoContato === 'canal' || c.cliente.tipoContato === 'grupo') return false
+  if (isWhatsAppOficial(c.telefone, c.cliente.nome)) return false
   if (c.cliente.salvo || c.fixada) return false
   if (c.atendimentoHumano || c.pendentePainel || c.naoLidas > 0) return false
   if (c.ultimaMsgClienteAt) return false
-  if (c.telefone === '0' || isLikelyLid(c.telefone)) return true
-  const p = (c.ultimaPreview || '').trim()
-  return !p || isEncerrarSystemPreview(p)
+  if (isLikelyLid(c.telefone)) return true
+  return isPlaceholderPreview(c.ultimaPreview)
+}
+function isOrphanAgendaDm(c) {
+  if (c.cliente.tipoContato === 'canal' || c.cliente.tipoContato === 'grupo') return false
+  if (isWhatsAppOficial(c.telefone, c.cliente.nome)) return false
+  if (c.cliente.salvo || c.fixada) return false
+  if (c.atendimentoHumano || c.pendentePainel || c.naoLidas > 0) return false
+  if (c.ultimaMsgClienteAt) return false
+  return true
 }
 
 const cases = [
@@ -31,7 +51,22 @@ const cases = [
       ultimaPreview: 'Atendimento encerrado. O assistente automático voltou.',
       cliente: { tipoContato: 'humano', salvo: false },
     },
-    want: true,
+    ghost: true,
+    orphan: true,
+  },
+  {
+    name: 'sync [text] agenda',
+    c: {
+      telefone: '556281160042',
+      ultimaMsgClienteAt: null,
+      atendimentoHumano: false,
+      pendentePainel: false,
+      naoLidas: 0,
+      ultimaPreview: '[text]',
+      cliente: { tipoContato: 'humano', salvo: false },
+    },
+    ghost: true,
+    orphan: true,
   },
   {
     name: 'business oi sem reply',
@@ -44,7 +79,8 @@ const cases = [
       ultimaPreview: 'Oi',
       cliente: { tipoContato: 'humano', salvo: false },
     },
-    want: false,
+    ghost: false,
+    orphan: true,
   },
   {
     name: 'cliente real',
@@ -57,7 +93,8 @@ const cases = [
       ultimaPreview: 'Atendimento encerrado. O assistente automático voltou.',
       cliente: { tipoContato: 'humano', salvo: false },
     },
-    want: false,
+    ghost: false,
+    orphan: false,
   },
   {
     name: 'lid stub',
@@ -70,7 +107,8 @@ const cases = [
       ultimaPreview: null,
       cliente: { tipoContato: 'humano', salvo: false },
     },
-    want: true,
+    ghost: true,
+    orphan: true,
   },
   {
     name: 'grupo tipado',
@@ -83,18 +121,38 @@ const cases = [
       ultimaPreview: 'Figurinha',
       cliente: { tipoContato: 'grupo', salvo: false },
     },
-    want: false,
+    ghost: false,
+    orphan: false,
+  },
+  {
+    name: 'salvo sem chat fica',
+    c: {
+      telefone: '5562999887766',
+      ultimaMsgClienteAt: null,
+      atendimentoHumano: false,
+      pendentePainel: false,
+      naoLidas: 0,
+      ultimaPreview: null,
+      cliente: { tipoContato: 'humano', salvo: true },
+    },
+    ghost: false,
+    orphan: false,
   },
 ]
 
 let failed = 0
 for (const t of cases) {
-  const got = isGhostDmRow(t.c)
-  if (got !== t.want) {
-    console.error(`FAIL ${t.name}: got ${got} want ${t.want}`)
+  const g = isGhostDmRow(t.c)
+  const o = isOrphanAgendaDm(t.c)
+  if (g !== t.ghost) {
+    console.error(`FAIL ghost ${t.name}: got ${g} want ${t.ghost}`)
+    failed += 1
+  }
+  if (o !== t.orphan) {
+    console.error(`FAIL orphan ${t.name}: got ${o} want ${t.orphan}`)
     failed += 1
   }
 }
 if (failed) process.exit(1)
-console.log(`ok ${cases.length} ghost-filter checks`)
+console.log(`ok ${cases.length * 2} inbox-filter checks`)
 void require

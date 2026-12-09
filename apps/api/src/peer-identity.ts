@@ -6,6 +6,16 @@ export function isLikelyLid(digits: string) {
   return d.length >= 15 || (d.length >= 14 && !d.startsWith('55'))
 }
 
+/** Conta oficial do WhatsApp (sistema Meta) — telefone sentinela `0` ou nome exato. */
+export function isWhatsAppOficial(telefone: string, nome?: string | null) {
+  const d = String(telefone || '').replace(/\D/g, '')
+  if (d === '0') return true
+  return /^whatsapp$/i.test((nome || '').trim())
+}
+
+export const WHATSAPP_OFICIAL_FOTO = '/whatsapp-oficial.svg'
+export const WHATSAPP_OFICIAL_SUBTITULO = 'Conta oficial do WhatsApp'
+
 /**
  * Canal / newsletter do WhatsApp.
  * NÃO usar prefixo 120363 sozinho — grupos novos usam o mesmo range com @g.us.
@@ -68,8 +78,13 @@ export function isTruncatedPhone(short: string, full: string) {
 }
 
 async function findClienteByLid(empresaId: string, lid: string) {
+  // stub com telefone=LID tem prioridade sobre o PN que só guarda waLid
+  const asTel = await prisma.cliente.findFirst({
+    where: { empresaId, telefone: lid },
+  })
+  if (asTel) return asTel
   return prisma.cliente.findFirst({
-    where: { empresaId, OR: [{ telefone: lid }, { waLid: lid }] },
+    where: { empresaId, waLid: lid },
   })
 }
 
@@ -188,6 +203,9 @@ export async function mergePeerIdentity(empresaId: string, lidDigits: string, pn
       where: { empresaId_telefone: { empresaId, telefone: pn } },
     })
     if (lidConv && pnConv) {
+      const lidPreviewAt = lidConv.ultimaPreviewAt?.getTime() ?? 0
+      const pnPreviewAt = pnConv.ultimaPreviewAt?.getTime() ?? 0
+      const preferLidPreview = lidPreviewAt > pnPreviewAt
       await prisma.conversas.update({
         where: { id: pnConv.id },
         data: {
@@ -197,6 +215,15 @@ export async function mergePeerIdentity(empresaId: string, lidDigits: string, pn
             (pnConv.ultimaMsgClienteAt?.getTime() ?? 0) >= (lidConv.ultimaMsgClienteAt?.getTime() ?? 0)
               ? pnConv.ultimaMsgClienteAt
               : lidConv.ultimaMsgClienteAt,
+          ...(preferLidPreview
+            ? {
+                ultimaPreview: lidConv.ultimaPreview,
+                ultimaPreviewAt: lidConv.ultimaPreviewAt,
+                ultimaPreviewDir: lidConv.ultimaPreviewDir,
+                ultimaPreviewStatus: lidConv.ultimaPreviewStatus,
+              }
+            : {}),
+          naoLidas: Math.max(pnConv.naoLidas ?? 0, lidConv.naoLidas ?? 0),
           escondidaPainel: false,
         },
       })

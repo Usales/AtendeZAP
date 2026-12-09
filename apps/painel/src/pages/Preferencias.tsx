@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { type ReactNode, useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import { t } from '../i18n'
 import {
@@ -19,7 +19,27 @@ import {
   type UiPrefs,
 } from '../ui-prefs'
 
-function RowSwitch({
+function PrefRow({
+  title,
+  hint,
+  children,
+}: {
+  title: string
+  hint?: string
+  children: ReactNode
+}) {
+  return (
+    <div className="pref-row">
+      <span>
+        <strong>{title}</strong>
+        {hint ? <small className="muted">{hint}</small> : null}
+      </span>
+      <div className="pref-row-control">{children}</div>
+    </div>
+  )
+}
+
+function PrefSwitch({
   title,
   hint,
   checked,
@@ -31,16 +51,32 @@ function RowSwitch({
   onChange: (v: boolean) => void
 }) {
   return (
-    <label className="pref-row">
-      <span>
-        <strong>{title}</strong>
-        {hint ? <small className="muted">{hint}</small> : null}
-      </span>
+    <PrefRow title={title} hint={hint}>
       <label className="switch" title={checked ? 'On' : 'Off'}>
         <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} />
         <span />
       </label>
-    </label>
+    </PrefRow>
+  )
+}
+
+function PrefSeg({ children }: { children: ReactNode }) {
+  return (
+    <div className="pref-seg" role="group">
+      {children}
+    </div>
+  )
+}
+
+function PrefStack({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
+  return (
+    <div className="pref-stack">
+      <div className="pref-stack-head">
+        <strong>{title}</strong>
+        {hint ? <p className="muted">{hint}</p> : null}
+      </div>
+      {children}
+    </div>
   )
 }
 
@@ -132,22 +168,21 @@ export function PreferenciasPage() {
         </div>
       )}
 
-      <section className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }}>
+      <section className="settings-card pref-card">
         <header>
           <h3>{t('appearance', prefs.locale)}</h3>
           <p className="muted">{t('appearanceHint', prefs.locale)}</p>
         </header>
 
-        <RowSwitch
+        <PrefSwitch
           title={t('darkMode', prefs.locale)}
           hint={t('darkModeHint', prefs.locale)}
           checked={prefs.darkMode}
           onChange={(v) => patch({ darkMode: v })}
         />
 
-        <div className="pref-block">
-          <strong>{t('density', prefs.locale)}</strong>
-          <div className="pref-seg" role="group">
+        <PrefRow title={t('density', prefs.locale)}>
+          <PrefSeg>
             <button
               type="button"
               className={prefs.density === 'compact' ? 'on' : ''}
@@ -162,14 +197,13 @@ export function PreferenciasPage() {
             >
               {t('densityComfortable', prefs.locale)}
             </button>
-          </div>
-        </div>
+          </PrefSeg>
+        </PrefRow>
 
-        <div className="pref-block">
-          <strong>{t('fontSize', prefs.locale)}</strong>
-          <div className="pref-seg" role="group">
+        <PrefRow title={t('fontSize', prefs.locale)}>
+          <PrefSeg>
             {([
-              ['sm', 'A-'],
+              ['sm', 'A−'],
               ['md', 'A'],
               ['lg', 'A+'],
             ] as const).map(([id, label]) => (
@@ -182,36 +216,45 @@ export function PreferenciasPage() {
                 {label}
               </button>
             ))}
-          </div>
-        </div>
+          </PrefSeg>
+        </PrefRow>
 
-        <div className="pref-block">
-          <strong>{t('brandColor', prefs.locale)}</strong>
-          <p className="muted" style={{ margin: '0.2rem 0 0.55rem', fontSize: '0.85rem' }}>
-            {t('brandColorHint', prefs.locale)}
-          </p>
-          <div className="row" style={{ gap: '0.65rem', alignItems: 'center' }}>
+        <PrefRow title={t('brandColor', prefs.locale)} hint={t('brandColorHint', prefs.locale)}>
+          <div className="pref-color">
             <input
               type="color"
               value={prefs.marcaCor}
               onChange={(e) => patch({ marcaCor: e.target.value })}
               aria-label={t('brandColor', prefs.locale)}
-              style={{ width: 48, height: 36, padding: 0, border: '1px solid var(--line)' }}
             />
             <code>{prefs.marcaCor}</code>
-            <button
-              type="button"
-              className="btn ghost"
-              onClick={() => patch({ marcaCor: '#25d366' })}
-            >
+            <button type="button" className="btn ghost" onClick={() => patch({ marcaCor: '#25d366' })}>
               Reset
             </button>
           </div>
-        </div>
+        </PrefRow>
 
-        <div className="pref-block">
-          <strong>{t('atmosphere', prefs.locale)}</strong>
-          <div className="pref-wallpaper-grid" style={{ marginTop: '0.55rem' }}>
+        <PrefRow title={t('language', prefs.locale)}>
+          <PrefSeg>
+            <button
+              type="button"
+              className={prefs.locale === 'pt-BR' ? 'on' : ''}
+              onClick={() => patch({ locale: 'pt-BR' })}
+            >
+              pt-BR
+            </button>
+            <button
+              type="button"
+              className={prefs.locale === 'en' ? 'on' : ''}
+              onClick={() => patch({ locale: 'en' })}
+            >
+              en
+            </button>
+          </PrefSeg>
+        </PrefRow>
+
+        <PrefStack title={t('atmosphere', prefs.locale)}>
+          <div className="pref-wallpaper-grid">
             {WALLPAPERS.map((w) => (
               <button
                 key={w.id}
@@ -227,82 +270,58 @@ export function PreferenciasPage() {
               </button>
             ))}
           </div>
-        </div>
-
-        <div className="pref-block">
-          <strong>{t('language', prefs.locale)}</strong>
-          <div className="pref-seg" role="group" style={{ marginTop: '0.45rem' }}>
-            <button
-              type="button"
-              className={prefs.locale === 'pt-BR' ? 'on' : ''}
-              onClick={() => patch({ locale: 'pt-BR' })}
-            >
-              pt-BR
-            </button>
-            <button
-              type="button"
-              className={prefs.locale === 'en' ? 'on' : ''}
-              onClick={() => patch({ locale: 'en' })}
-            >
-              en
-            </button>
-          </div>
-        </div>
+        </PrefStack>
       </section>
 
-      <section className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }}>
+      <section className="settings-card pref-card">
         <header>
           <h3>{t('sounds', prefs.locale)}</h3>
         </header>
 
-        <RowSwitch
+        <PrefSwitch
           title={t('notifSound', prefs.locale)}
           checked={prefs.somNotificacao}
           onChange={(v) => patch({ somNotificacao: v })}
         />
-        <RowSwitch
+        <PrefSwitch
           title={t('soundBgOnly', prefs.locale)}
           checked={prefs.somSoBackground}
           onChange={(v) => patch({ somSoBackground: v })}
         />
-        <RowSwitch
+        <PrefSwitch
           title={t('muteOpenChat', prefs.locale)}
           checked={prefs.silenciarConversaAberta}
           onChange={(v) => patch({ silenciarConversaAberta: v })}
         />
+        <PrefSwitch
+          title={t('dnd', prefs.locale)}
+          hint={t('dndHint', prefs.locale)}
+          checked={prefs.dndAtivo}
+          onChange={(v) => patch({ dndAtivo: v })}
+        />
+        {prefs.dndAtivo && (
+          <div className="pref-inline-grid">
+            <label>
+              {prefs.locale === 'en' ? 'From' : 'Inicio'}
+              <input
+                type="time"
+                value={prefs.dndInicio}
+                onChange={(e) => patch({ dndInicio: e.target.value })}
+              />
+            </label>
+            <label>
+              {prefs.locale === 'en' ? 'To' : 'Fim'}
+              <input
+                type="time"
+                value={prefs.dndFim}
+                onChange={(e) => patch({ dndFim: e.target.value })}
+              />
+            </label>
+          </div>
+        )}
 
-        <div className="pref-block">
-          <RowSwitch
-            title={t('dnd', prefs.locale)}
-            hint={t('dndHint', prefs.locale)}
-            checked={prefs.dndAtivo}
-            onChange={(v) => patch({ dndAtivo: v })}
-          />
-          {prefs.dndAtivo && (
-            <div className="camp-loc-grid" style={{ marginTop: '0.35rem' }}>
-              <label>
-                {prefs.locale === 'en' ? 'From' : 'Inicio'}
-                <input
-                  type="time"
-                  value={prefs.dndInicio}
-                  onChange={(e) => patch({ dndInicio: e.target.value })}
-                />
-              </label>
-              <label>
-                {prefs.locale === 'en' ? 'To' : 'Fim'}
-                <input
-                  type="time"
-                  value={prefs.dndFim}
-                  onChange={(e) => patch({ dndFim: e.target.value })}
-                />
-              </label>
-            </div>
-          )}
-        </div>
-
-        <div className="pref-block">
-          <strong>{prefs.locale === 'en' ? 'Choose sound' : 'Escolher som'}</strong>
-          <div className="pref-wallpaper-grid" style={{ marginTop: '0.55rem' }}>
+        <PrefStack title={prefs.locale === 'en' ? 'Choose sound' : 'Escolher som'}>
+          <div className="pref-wallpaper-grid">
             {SOM_PRESETS.map((s) => (
               <button
                 key={s.id}
@@ -342,7 +361,7 @@ export function PreferenciasPage() {
               </span>
             </button>
           </div>
-          <div className="row" style={{ marginTop: '0.85rem', gap: '0.5rem', flexWrap: 'wrap' }}>
+          <div className="pref-actions">
             <input
               ref={fileRef}
               type="file"
@@ -383,21 +402,21 @@ export function PreferenciasPage() {
               </button>
             )}
           </div>
-        </div>
+        </PrefStack>
       </section>
 
-      <section className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }}>
+      <section className="settings-card pref-card">
         <header>
           <h3>{t('browserNotif', prefs.locale)}</h3>
           <p className="muted">{t('browserNotifHint', prefs.locale)}</p>
         </header>
-        <RowSwitch
+        <PrefSwitch
           title={t('browserNotif', prefs.locale)}
           hint={`${prefs.locale === 'en' ? 'Permission' : 'Permissao'}: ${notifPerm}`}
           checked={prefs.browserNotif}
           onChange={(v) => patch({ browserNotif: v })}
         />
-        <div className="row" style={{ gap: '0.5rem', marginTop: '0.35rem' }}>
+        <div className="pref-actions">
           <button
             type="button"
             className="btn secondary"
@@ -415,100 +434,94 @@ export function PreferenciasPage() {
         </div>
       </section>
 
-      <section className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }}>
+      <section className="settings-card pref-card">
         <header>
           <h3>{t('keyboard', prefs.locale)}</h3>
         </header>
-        <RowSwitch
+        <PrefSwitch
           title={t('enterSend', prefs.locale)}
           checked={prefs.enterEnvia}
           onChange={(v) => patch({ enterEnvia: v })}
         />
-        <RowSwitch
+        <PrefSwitch
           title={t('shortcuts', prefs.locale)}
           checked={prefs.atalhosTeclado}
           onChange={(v) => patch({ atalhosTeclado: v })}
         />
       </section>
 
-      <section className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }}>
+      <section className="settings-card pref-card">
         <header>
           <h3>{t('media', prefs.locale)}</h3>
         </header>
-        <RowSwitch
+        <PrefSwitch
           title={t('audioAutoplay', prefs.locale)}
           checked={prefs.audioAutoplay}
           onChange={(v) => patch({ audioAutoplay: v })}
         />
-        <RowSwitch
+        <PrefSwitch
           title={t('thumbHigh', prefs.locale)}
           checked={prefs.thumbAlta}
           onChange={(v) => patch({ thumbAlta: v })}
         />
       </section>
 
-      <section className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }}>
+      <section className="settings-card pref-card">
         <header>
           <h3>{t('inbox', prefs.locale)}</h3>
         </header>
-        <div className="pref-block">
-          <strong>{t('inboxTab', prefs.locale)}</strong>
+        <PrefRow title={t('inboxTab', prefs.locale)}>
           <select
+            className="pref-select"
             value={prefs.inboxAba}
-            onChange={(e) =>
-              patch({ inboxAba: e.target.value as UiPrefs['inboxAba'] })
-            }
-            style={{ marginTop: '0.35rem' }}
+            onChange={(e) => patch({ inboxAba: e.target.value as UiPrefs['inboxAba'] })}
           >
             <option value="conversas">Conversas</option>
             <option value="atualizacoes">Atualizacoes</option>
             <option value="comunidades">Comunidades / Grupos</option>
           </select>
-        </div>
-        <div className="pref-block">
-          <strong>{t('inboxFilter', prefs.locale)}</strong>
+        </PrefRow>
+        <PrefRow title={t('inboxFilter', prefs.locale)}>
           <select
+            className="pref-select"
             value={prefs.inboxFiltro}
-            onChange={(e) =>
-              patch({ inboxFiltro: e.target.value as UiPrefs['inboxFiltro'] })
-            }
-            style={{ marginTop: '0.35rem' }}
+            onChange={(e) => patch({ inboxFiltro: e.target.value as UiPrefs['inboxFiltro'] })}
           >
             <option value="todos">Todos</option>
             <option value="humano">Humano</option>
             <option value="bot">Bot</option>
             <option value="naoLidas">Nao lidas</option>
           </select>
-        </div>
+        </PrefRow>
       </section>
 
-      <section className="settings-card" style={{ margin: '0 1.35rem 0.85rem' }}>
+      <section className="settings-card pref-card">
         <header>
           <h3>{t('confirms', prefs.locale)}</h3>
         </header>
-        <RowSwitch
+        <PrefSwitch
           title={t('confirmClose', prefs.locale)}
           checked={prefs.confirmEncerrar}
           onChange={(v) => patch({ confirmEncerrar: v })}
         />
-        <RowSwitch
+        <PrefSwitch
           title={t('confirmClear', prefs.locale)}
           checked={prefs.confirmLimpar}
           onChange={(v) => patch({ confirmLimpar: v })}
         />
-        <RowSwitch
+        <PrefSwitch
           title={t('confirmTransfer', prefs.locale)}
           checked={prefs.confirmTransferir}
           onChange={(v) => patch({ confirmTransferir: v })}
         />
       </section>
 
-      <section className="settings-card" style={{ margin: '0 1.35rem 1.25rem' }}>
+      <section className="settings-card pref-card pref-card-last">
         <header>
           <h3>{t('sync', prefs.locale)}</h3>
           <p className="muted">{t('syncHint', prefs.locale)}</p>
         </header>
-        <div className="row" style={{ gap: '0.5rem', flexWrap: 'wrap' }}>
+        <div className="pref-actions">
           <button type="button" className="btn" disabled={syncBusy} onClick={() => void syncPush()}>
             {t('syncPush', prefs.locale)}
           </button>

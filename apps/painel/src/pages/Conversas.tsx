@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { api, authFetchHeaders, getEmpresaId, openEvents } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
+import { WaFormattedText } from '../components/WaFormattedText'
 import { EMOJI_CATS, loadRecentEmojis, pushRecentEmoji } from '../emoji-data'
 import { UserAvatar } from '../EditPerfilModal'
 import {
@@ -29,6 +30,7 @@ type Conversa = {
   isLid?: boolean
   isCanal?: boolean
   isGrupo?: boolean
+  isWhatsAppOficial?: boolean
   waLid?: string | null
   empresaNome?: string | null
   tipoContato?: string
@@ -264,6 +266,26 @@ function IconGrupo() {
   )
 }
 
+/** Selo verificado estilo Meta/WhatsApp (conta oficial). */
+function IconVerifiedMeta({ size = 16 }: { size?: number }) {
+  return (
+    <svg
+      className="wa-verified"
+      viewBox="0 0 20 20"
+      width={size}
+      height={size}
+      aria-label="Verificado"
+      role="img"
+    >
+      <circle cx="10" cy="10" r="10" fill="#25D366" />
+      <path
+        fill="#fff"
+        d="M8.7 13.6 5.4 10.3l1.2-1.2 2.1 2.1 4.7-4.7 1.2 1.2-5.9 5.9z"
+      />
+    </svg>
+  )
+}
+
 function dayKey(iso: string) {
   const d = new Date(iso)
   return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
@@ -290,10 +312,14 @@ function iniciais(nome: string) {
 /** Cache de blob por URL — evita piscar iniciais a cada poll da inbox. */
 const authBlobCache = new Map<string, string>()
 
+function isPublicStaticUrl(url: string) {
+  return url.startsWith('/') && !url.startsWith('/api/')
+}
+
 function useAuthBlobUrl(url: string | null | undefined) {
   const [src, setSrc] = useState<string | null>(() => {
     if (!url) return null
-    if (url.startsWith('data:') || /^https?:\/\//i.test(url)) return url
+    if (url.startsWith('data:') || /^https?:\/\//i.test(url) || isPublicStaticUrl(url)) return url
     return authBlobCache.get(url) ?? null
   })
   const [failed, setFailed] = useState(false)
@@ -304,7 +330,7 @@ function useAuthBlobUrl(url: string | null | undefined) {
       setFailed(false)
       return
     }
-    if (url.startsWith('data:') || /^https?:\/\//i.test(url)) {
+    if (url.startsWith('data:') || /^https?:\/\//i.test(url) || isPublicStaticUrl(url)) {
       setSrc(url)
       setFailed(false)
       return
@@ -379,6 +405,39 @@ function PeerAvatar({
   )
 }
 
+function GrupoMembroAva({
+  foto,
+  nome,
+  onOpen,
+}: {
+  foto: string | null
+  nome: string
+  onOpen?: (src: string, nome: string) => void
+}) {
+  const { src } = useAuthBlobUrl(foto)
+  if (src && onOpen) {
+    return (
+      <button
+        type="button"
+        className="perfil-grupo-membro-ava clickable"
+        title="Ver foto"
+        aria-label={`Ver foto de ${nome || 'participante'}`}
+        onClick={(e) => {
+          e.stopPropagation()
+          onOpen(src, `${(nome || 'participante').replace(/[^\w\-]+/gi, '_').slice(0, 40)}.jpg`)
+        }}
+      >
+        <img src={src} alt="" />
+      </button>
+    )
+  }
+  return (
+    <div className="perfil-grupo-membro-ava" aria-hidden="true">
+      {src ? <img src={src} alt="" /> : <span>{(nome || '?').slice(0, 1).toUpperCase()}</span>}
+    </div>
+  )
+}
+
 /** Electron/Cursor bloqueia blob:/data: em <audio>/<video> (URL safety check). Cookie + ?empresaId= basta. */
 function mediaElementSrc(url: string) {
   if (!url || url.startsWith('data:') || /^https?:\/\//i.test(url)) return url
@@ -389,45 +448,21 @@ function mediaElementSrc(url: string) {
   return `${u.pathname}${u.search}`
 }
 
-const URL_SPLIT_RE = /(https?:\/\/[^\s<>"'`]+)/gi
+/** LID WhatsApp ≠ celular (mesma heurística do backend). */
+function isLidDigits(digits: string) {
+  const d = digits.replace(/\D/g, '')
+  return d.length >= 15 || (d.length >= 14 && !d.startsWith('55'))
+}
 
 function formatTelBr(digits: string) {
   const d = digits.replace(/\D/g, '')
+  if (!d || isLidDigits(d)) return ''
   if (d.length >= 12 && d.startsWith('55')) {
     const rest = d.slice(2)
     if (rest.length === 11) return `+55 ${rest.slice(0, 2)} ${rest.slice(2, 7)}-${rest.slice(7)}`
     if (rest.length === 10) return `+55 ${rest.slice(0, 2)} ${rest.slice(2, 6)}-${rest.slice(6)}`
   }
   return d ? `+${d}` : ''
-}
-
-/** Links clicáveis; http:// em vermelho (não seguro). */
-function LinkifiedText({ text }: { text: string }) {
-  const parts = text.split(URL_SPLIT_RE)
-  return (
-    <>
-      {parts.map((part, i) => {
-        if (!/^https?:\/\//i.test(part)) return <span key={i}>{part}</span>
-        const clean = part.replace(/[),.;:!?\]>]+$/g, '')
-        const trail = part.slice(clean.length)
-        const insecure = /^http:\/\//i.test(clean)
-        return (
-          <span key={i}>
-            <a
-              href={clean}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={insecure ? 'msg-link insecure' : 'msg-link'}
-              title={insecure ? 'HTTP — conexão não totalmente segura' : undefined}
-            >
-              {clean}
-            </a>
-            {trail}
-          </span>
-        )
-      })}
-    </>
-  )
 }
 
 function MediaLightbox({
@@ -586,7 +621,6 @@ function BubbleMedia({
 
 export function ConversasPage() {
   const [params, setParams] = useSearchParams()
-  const modo = params.get('fila') === 'fora' ? 'fora' : 'andamento'
   const aba: InboxAba =
     params.get('aba') === 'atualizacoes'
       ? 'atualizacoes'
@@ -596,7 +630,6 @@ export function ConversasPage() {
   const [lista, setLista] = useState<Conversa[]>([])
   const [loadingLista, setLoadingLista] = useState(true)
   const [loadingSala, setLoadingSala] = useState(false)
-  const [countsFila, setCountsFila] = useState({ andamento: 0, fora: 0 })
   const [comunidades, setComunidades] = useState<WaComunidade[]>([])
   const [comunidadesOk, setComunidadesOk] = useState(false)
   const [comunidadesCache, setComunidadesCache] = useState(false)
@@ -639,7 +672,22 @@ export function ConversasPage() {
   const [popsingBusy, setPopsingBusy] = useState(false)
   const [lightbox, setLightbox] = useState<{ src: string; nome: string } | null>(null)
   const [perfilOpen, setPerfilOpen] = useState(false)
+  const [grupoMembros, setGrupoMembros] = useState<{
+    subject: string
+    desc: string | null
+    membros: {
+      jid: string
+      telefone: string
+      nome: string
+      frase: string | null
+      admin: boolean
+      fotoUrl: string | null
+    }[]
+  } | null>(null)
+  const [grupoMembrosBusy, setGrupoMembrosBusy] = useState(false)
+  const [grupoMembrosErro, setGrupoMembrosErro] = useState('')
   const [limparBusy, setLimparBusy] = useState(false)
+  const [grupoBusy, setGrupoBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [rebaixando, setRebaixando] = useState<string | null>(null)
   const [qrOpen, setQrOpen] = useState(false)
@@ -663,19 +711,11 @@ export function ConversasPage() {
   selectModeRef.current = selectMode
   listaRef.current = lista
 
-  function setFila(fila: 'andamento' | 'fora') {
-    const next = new URLSearchParams(params)
-    next.delete('aba')
-    if (fila === 'fora') next.set('fila', 'fora')
-    else next.delete('fila')
-    setParams(next)
-  }
-
   function setAba(nextAba: InboxAba) {
     const next = new URLSearchParams(params)
     if (nextAba === 'conversas') next.delete('aba')
     else next.set('aba', nextAba)
-    if (nextAba !== 'conversas') next.delete('fila')
+    next.delete('fila')
     setSel(null)
     setConv(null)
     setMensagens([])
@@ -716,8 +756,16 @@ export function ConversasPage() {
   }, [sel])
 
   useEffect(() => {
+    if (params.get('fila')) {
+      const next = new URLSearchParams(params)
+      next.delete('fila')
+      setParams(next, { replace: true })
+    }
+  }, [])
+
+  useEffect(() => {
     if (inboxDefaultsApplied.current) return
-    if (params.get('aba') || params.get('fila')) {
+    if (params.get('aba')) {
       inboxDefaultsApplied.current = true
       return
     }
@@ -751,7 +799,6 @@ export function ConversasPage() {
     }
     const qsParams = new URLSearchParams()
     if (aba === 'atualizacoes') qsParams.set('escopo', 'canais')
-    else if (modo === 'fora') qsParams.set('filtro', 'janela24h')
     const q = qOverride ?? busca
     if (q.trim()) qsParams.set('q', q.trim())
     if (aba === 'conversas') {
@@ -764,16 +811,6 @@ export function ConversasPage() {
     setLoadingLista(true)
     try {
       const rows = await api<Conversa[]>(`/api/conversas${qs ? `?${qs}` : ''}`)
-      if (aba === 'conversas') {
-        const [all, fora] = await Promise.all([
-          api<Conversa[]>('/api/conversas').catch(() => [] as Conversa[]),
-          api<Conversa[]>('/api/conversas?filtro=janela24h').catch(() => [] as Conversa[]),
-        ])
-        setCountsFila({
-          andamento: all.length,
-          fora: fora.length,
-        })
-      }
       setLista(rows)
       return rows
     } finally {
@@ -871,6 +908,44 @@ export function ConversasPage() {
   }, [sel])
 
   useEffect(() => {
+    if (!perfilOpen || !conv?.isGrupo || !conv.id) {
+      setGrupoMembros(null)
+      setGrupoMembrosErro('')
+      return
+    }
+    let cancelled = false
+    setGrupoMembrosBusy(true)
+    setGrupoMembrosErro('')
+    api<{
+      subject: string
+      desc: string | null
+      membros: {
+        jid: string
+        telefone: string
+        nome: string
+        frase: string | null
+        admin: boolean
+        fotoUrl: string | null
+      }[]
+    }>(`/api/conversas/${conv.id}/membros`)
+      .then((r) => {
+        if (!cancelled) setGrupoMembros(r)
+      })
+      .catch((e) => {
+        if (!cancelled) {
+          setGrupoMembros(null)
+          setGrupoMembrosErro(e instanceof Error ? e.message : 'Falha ao carregar membros')
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setGrupoMembrosBusy(false)
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [perfilOpen, conv?.id, conv?.isGrupo])
+
+  useEffect(() => {
     setSel(null)
     setConv(null)
     setMensagens([])
@@ -944,7 +1019,7 @@ export function ConversasPage() {
       clearInterval(poll)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [modo, aba])
+  }, [aba])
 
   useEffect(() => {
     if (aba === 'comunidades') return
@@ -1074,21 +1149,36 @@ export function ConversasPage() {
   }
 
   function nomeDe(c: Conversa) {
+    if (c.isWhatsAppOficial) return 'WhatsApp'
     return c.nomeExibicao || c.cliente.nome || c.telefoneFmt || c.telefone
   }
 
   function telefoneDe(c: Conversa) {
+    if (c.isWhatsAppOficial) return 'Conta oficial do WhatsApp'
     return c.telefoneFmt || (c.isLid ? 'Aguardando número…' : c.telefone)
   }
 
   function statusDe(c: Conversa) {
+    if (c.isWhatsAppOficial) return 'Conta oficial do WhatsApp'
     if (c.bloqueado || c.cliente.bloqueado) return 'bloqueado'
     if (c.composing) return 'digitando…'
     return c.statusTexto || (c.online ? 'online' : c.janela24hAberta ? 'visto recentemente' : 'offline')
   }
 
   function fotoDe(c: Conversa) {
+    if (c.isWhatsAppOficial) return c.fotoUrl || '/whatsapp-oficial.svg'
     return c.fotoUrl || c.cliente.fotoUrl || null
+  }
+
+  function NomeComVerificado({ c }: { c: Conversa }) {
+    const nome = nomeDe(c)
+    if (!c.isWhatsAppOficial) return <>{nome}</>
+    return (
+      <span className="wa-oficial-nome">
+        <IconVerifiedMeta />
+        <span>{nome}</span>
+      </span>
+    )
   }
 
   function abrirPopsing(c: Conversa, mode: 'salvar' | 'renomear') {
@@ -1103,6 +1193,52 @@ export function ConversasPage() {
       tipoContato: c.tipoContato || c.cliente.tipoContato || 'humano',
       isLid: Boolean(c.isLid),
     })
+  }
+
+  async function sairDoGrupo() {
+    if (!conv?.isGrupo) return
+    if (!window.confirm('Sair deste grupo no WhatsApp? Ele some da Inbox.')) return
+    setGrupoBusy(true)
+    setErro('')
+    try {
+      await api(`/api/conversas/${conv.id}/sair-grupo`, { method: 'POST', body: '{}' })
+      setPerfilOpen(false)
+      setSel(null)
+      setConv(null)
+      setMensagens([])
+      setMsg('Você saiu do grupo.')
+      await loadLista()
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha ao sair do grupo')
+    } finally {
+      setGrupoBusy(false)
+    }
+  }
+
+  async function apagarGrupo() {
+    if (!conv?.isGrupo) return
+    if (
+      !window.confirm(
+        'Apagar este grupo do painel e sair no WhatsApp? Mensagens locais serão removidas.',
+      )
+    ) {
+      return
+    }
+    setGrupoBusy(true)
+    setErro('')
+    try {
+      await api(`/api/conversas/${conv.id}/apagar-grupo`, { method: 'POST', body: '{}' })
+      setPerfilOpen(false)
+      setSel(null)
+      setConv(null)
+      setMensagens([])
+      setMsg('Grupo apagado.')
+      await loadLista()
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha ao apagar grupo')
+    } finally {
+      setGrupoBusy(false)
+    }
   }
 
   async function limparConversaMsgs() {
@@ -1197,12 +1333,18 @@ export function ConversasPage() {
       }>('/api/conversas/recarregar', { method: 'POST' })
       await loadLista()
       if (selRef.current) await openConv(selRef.current).catch(() => {})
+      // needsRescan = WA não reenvia histórico nesta sessão. NÃO derruba a ligação / NÃO abre QR.
       if (r.needsRescan) {
+        const parts = [
+          r.restored ? `${r.restored} reaberta(s)` : '',
+          r.chats ? `${r.chats} chat(s)` : '',
+          r.messages ? `${r.messages} msg(s)` : '',
+        ].filter(Boolean)
         setMsg(
-          'Para trazer o histórico antigo, escaneie o QR de novo. O celular só reenvia o passado numa sessão nova.',
+          parts.length
+            ? `Lista atualizada · ${parts.join(' · ')}. Histórico antigo só volta com novo QR (botão QR) — conexão mantida.`
+            : 'Lista atualizada. Histórico antigo só volta com novo QR (botão QR) — conexão mantida.',
         )
-        setQrOpen(true)
-        await waConectar(true)
         return
       }
       const parts = [
@@ -1551,30 +1693,7 @@ export function ConversasPage() {
             <EditableStoreTitle field="inboxTitulo" defaultLabel="Inbox" className="inbox-title" />
           </div>
           <div className="list-head-row">
-            {aba === 'conversas' ? (
-              <div className="fila-tabs" role="tablist" aria-label="Filas">
-                <button
-                  type="button"
-                  role="tab"
-                  className={`fila-tab ${modo === 'andamento' ? 'on' : ''}`}
-                  aria-selected={modo === 'andamento'}
-                  onClick={() => setFila('andamento')}
-                >
-                  Ativas
-                  {countsFila.andamento > 0 && <span className="fila-count">{countsFila.andamento}</span>}
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  className={`fila-tab ${modo === 'fora' ? 'on' : ''}`}
-                  aria-selected={modo === 'fora'}
-                  onClick={() => setFila('fora')}
-                >
-                  Fora de hora
-                  {countsFila.fora > 0 && <span className="fila-count">{countsFila.fora}</span>}
-                </button>
-              </div>
-            ) : (
+            {aba !== 'conversas' && (
               <p className="inbox-aba-hint">
                 {aba === 'atualizacoes'
                   ? 'Canais e packs que você acompanha'
@@ -1824,18 +1943,21 @@ export function ConversasPage() {
             </div>
           )}
           {listaExibida.map((c) => {
-            const nome = nomeDe(c)
             const removing = pendingRemove[c.id]
             const secsLeft = removing ? Math.max(1, Math.ceil((removing.endsAt - nowTick) / 1000)) : 0
-            const preview = c.ultimaPreview || telefoneDe(c)
-            const hora = c.ultimaPreviewAt
-              ? new Date(c.ultimaPreviewAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
-              : ''
+            const preview = c.isWhatsAppOficial
+              ? 'Conta oficial do WhatsApp'
+              : c.ultimaPreview || telefoneDe(c)
+            const hora = c.isWhatsAppOficial
+              ? ''
+              : c.ultimaPreviewAt
+                ? new Date(c.ultimaPreviewAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+                : ''
             const unread = (c.naoLidas ?? 0) > 0
             return (
               <div
                 key={c.id}
-                className={`appchat-item-wrap ${selectMode ? 'selecting' : ''} ${sel === c.id ? 'active' : ''} ${unread ? 'unread' : ''} ${c.fixada ? 'pinned' : ''} ${selected.has(c.id) ? 'picked' : ''} ${removing ? 'removing' : ''}`}
+                className={`appchat-item-wrap ${selectMode ? 'selecting' : ''} ${sel === c.id ? 'active' : ''} ${unread ? 'unread' : ''} ${c.fixada ? 'pinned' : ''} ${selected.has(c.id) ? 'picked' : ''} ${removing ? 'removing' : ''} ${c.isWhatsAppOficial ? 'wa-oficial' : ''}`}
               >
                 {selectMode && !removing && (
                   <label className="item-check" onClick={(e) => e.stopPropagation()}>
@@ -1871,7 +1993,7 @@ export function ConversasPage() {
                             <IconPin size={12} />
                           </span>
                         ) : null}
-                        {nome}
+                        <NomeComVerificado c={c} />
                       </strong>
                       {hora && <span className="item-time">{hora}</span>}
                       {unread && !removing && <span className="unread-badge">{c.naoLidas}</span>}
@@ -1880,11 +2002,11 @@ export function ConversasPage() {
                       <div className="sub remove-hint">Encerrando em {secsLeft}s…</div>
                     ) : (
                       <div className="preview-line">
-                        {c.ultimaPreviewDir === 'out' && (
+                        {!c.isWhatsAppOficial && c.ultimaPreviewDir === 'out' && (
                           <span className={tickClass(c.ultimaPreviewStatus)}>{ticks(c.ultimaPreviewStatus)}</span>
                         )}
                         <span className="preview-txt">
-                          {c.atendenteNome ? `${c.atendenteNome}: ` : ''}
+                          {!c.isWhatsAppOficial && c.atendenteNome ? `${c.atendenteNome}: ` : ''}
                           {preview}
                         </span>
                       </div>
@@ -1995,13 +2117,15 @@ export function ConversasPage() {
                     <Avatar c={conv} />
                   )}
                   <div style={{ minWidth: 0, textAlign: 'left' }}>
-                    <strong>{nomeDe(conv)}</strong>
+                    <strong><NomeComVerificado c={conv} /></strong>
                     <div className={`presenca-head ${statusDe(conv) === 'online' || statusDe(conv) === 'digitando…' ? 'on' : ''}`}>
-                      {conv.isCanal
-                        ? 'Canal · só leitura'
-                        : conv.isGrupo
-                          ? 'Grupo'
-                          : statusDe(conv)}
+                      {conv.isWhatsAppOficial
+                        ? 'Conta oficial do WhatsApp'
+                        : conv.isCanal
+                          ? 'Canal · só leitura'
+                          : conv.isGrupo
+                            ? 'Grupo'
+                            : statusDe(conv)}
                     </div>
                   </div>
                 </button>
@@ -2154,14 +2278,24 @@ export function ConversasPage() {
                     <div
                       className={`bubble ${m.direcao === 'out' ? 'out' : 'in'} ${m.mediaUrl && !sticker ? 'has-media' : ''} ${sticker ? 'sticker' : ''} ${emojiOnly ? 'emoji-only' : ''} ${m.tipo === 'blocked_24h' ? 'blocked' : ''} ${m.tipo === 'system' ? 'system' : ''}`}
                     >
-                      {m.direcao === 'in' && (m.remetenteNome || m.remetenteTelefone) && (
+                      {m.direcao === 'in' && m.tipo !== 'system' && m.tipo !== 'blocked_24h' && (
                         <div className="bubble-sender">
                           <span className="bubble-sender-name">
-                            {m.remetenteNome ? `~ ${m.remetenteNome}` : 'Participante'}
+                            {m.remetenteNome
+                              ? `~ ${m.remetenteNome}`
+                              : conv?.isGrupo || conv?.isCanal
+                                ? 'Participante'
+                                : nomeDe(conv!) || 'Contato'}
                           </span>
-                          {m.remetenteTelefone ? (
-                            <span className="bubble-sender-tel">{formatTelBr(m.remetenteTelefone)}</span>
-                          ) : null}
+                          {(() => {
+                            const rawTel =
+                              m.remetenteTelefone ||
+                              (!(conv?.isGrupo || conv?.isCanal)
+                                ? String(conv?.telefone || '').replace(/\D/g, '')
+                                : '')
+                            const shown = formatTelBr(rawTel)
+                            return shown ? <span className="bubble-sender-tel">{shown}</span> : null
+                          })()}
                         </div>
                       )}
                       {m.mediaUrl && (
@@ -2212,7 +2346,7 @@ export function ConversasPage() {
                         if (placeholderOnly) return null
                         return (
                           <div className="bubble-text">
-                            <LinkifiedText text={caption} />
+                            <WaFormattedText text={caption} />
                           </div>
                         )
                       })()}
@@ -2394,14 +2528,6 @@ export function ConversasPage() {
         )}
       </section>
 
-      {lightbox && (
-        <MediaLightbox
-          src={lightbox.src}
-          nome={lightbox.nome}
-          onClose={() => setLightbox(null)}
-        />
-      )}
-
       {perfilOpen && conv && (
         <div className="popsing-backdrop" role="presentation" onClick={() => setPerfilOpen(false)}>
           <div
@@ -2429,20 +2555,24 @@ export function ConversasPage() {
                   <Avatar c={conv} />
                 </div>
               )}
-              <h3>{nomeDe(conv)}</h3>
+              <h3><NomeComVerificado c={conv} /></h3>
               <p className="perfil-sheet-status">
-                {conv.isCanal
-                  ? 'Canal · só leitura'
-                  : conv.isGrupo
-                    ? 'Grupo do WhatsApp'
-                    : statusDe(conv)}
+                {conv.isWhatsAppOficial
+                  ? 'Conta oficial do WhatsApp'
+                  : conv.isCanal
+                    ? 'Canal · só leitura'
+                    : conv.isGrupo
+                      ? 'Grupo do WhatsApp'
+                      : statusDe(conv)}
               </p>
             </div>
             <div className="perfil-sheet-rows">
-              <div className="perfil-sheet-row">
-                <span className="muted">Número</span>
-                <strong>{telefoneDe(conv)}</strong>
-              </div>
+              {!conv.isGrupo && (
+                <div className="perfil-sheet-row">
+                  <span className="muted">{conv.isWhatsAppOficial ? 'Conta' : 'Número'}</span>
+                  <strong>{telefoneDe(conv)}</strong>
+                </div>
+              )}
               {(conv.empresaNome || conv.cliente.empresaNome) && (
                 <div className="perfil-sheet-row">
                   <span className="muted">Empresa</span>
@@ -2455,7 +2585,57 @@ export function ConversasPage() {
                   {conv.isCanal ? 'Canal' : conv.isGrupo ? 'Grupo' : conv.tipoContato || conv.cliente.tipoContato || 'humano'}
                 </strong>
               </div>
+              {conv.isGrupo && grupoMembros?.desc && (
+                <div className="perfil-sheet-row perfil-sheet-desc">
+                  <span className="muted">Descrição</span>
+                  <strong>{grupoMembros.desc}</strong>
+                </div>
+              )}
             </div>
+            {conv.isGrupo && (
+              <div className="perfil-grupo-membros">
+                <div className="perfil-grupo-membros-head">
+                  <span className="muted">Participantes</span>
+                  <strong>
+                    {grupoMembrosBusy
+                      ? '…'
+                      : grupoMembros
+                        ? `${grupoMembros.membros.length}`
+                        : '—'}
+                  </strong>
+                </div>
+                {grupoMembrosBusy && <p className="perfil-grupo-membros-status muted">Carregando membros…</p>}
+                {!grupoMembrosBusy && grupoMembrosErro && (
+                  <p className="perfil-grupo-membros-status erro">{grupoMembrosErro}</p>
+                )}
+                {!grupoMembrosBusy && grupoMembros && grupoMembros.membros.length === 0 && (
+                  <p className="perfil-grupo-membros-status muted">Nenhum participante listado.</p>
+                )}
+                {!grupoMembrosBusy && grupoMembros && grupoMembros.membros.length > 0 && (
+                  <ul className="perfil-grupo-membros-list">
+                    {grupoMembros.membros.map((m) => (
+                      <li key={m.jid} className="perfil-grupo-membro">
+                        <GrupoMembroAva
+                          foto={m.fotoUrl}
+                          nome={m.nome}
+                          onOpen={(src, nome) => setLightbox({ src, nome })}
+                        />
+                        <div className="perfil-grupo-membro-meta">
+                          <div className="perfil-grupo-membro-nome">
+                            <strong>{m.nome}</strong>
+                            {m.admin && <span className="perfil-grupo-membro-admin">admin</span>}
+                          </div>
+                          <span className="perfil-grupo-membro-tel muted">
+                            {formatTelBr(m.telefone) || 'Aguardando número…'}
+                          </span>
+                          {m.frase && <span className="perfil-grupo-membro-frase">{m.frase}</span>}
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
+            )}
             <div className="perfil-sheet-actions">
               {!conv.isCanal && !conv.isGrupo && (
                 <button
@@ -2468,10 +2648,30 @@ export function ConversasPage() {
                   ✎ Editar perfil
                 </button>
               )}
+              {conv.isGrupo && (
+                <>
+                  <button
+                    type="button"
+                    className="btn secondary"
+                    disabled={grupoBusy}
+                    onClick={() => void sairDoGrupo()}
+                  >
+                    {grupoBusy ? 'Aguarde…' : 'Sair do grupo'}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn danger"
+                    disabled={grupoBusy}
+                    onClick={() => void apagarGrupo()}
+                  >
+                    Apagar grupo
+                  </button>
+                </>
+              )}
               <button
                 type="button"
                 className="btn danger"
-                disabled={limparBusy}
+                disabled={limparBusy || grupoBusy}
                 onClick={() => void limparConversaMsgs()}
               >
                 {limparBusy ? 'Limpando…' : 'Limpar conversa'}
@@ -2479,6 +2679,14 @@ export function ConversasPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {lightbox && (
+        <MediaLightbox
+          src={lightbox.src}
+          nome={lightbox.nome}
+          onClose={() => setLightbox(null)}
+        />
       )}
 
       {popsing && (

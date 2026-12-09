@@ -159,3 +159,72 @@ describe('peer identity telefone cortado', () => {
     assert.equal(msg?.telefone, fullPn)
   })
 })
+
+describe('peer identity PN+LID stub ambos existem', () => {
+  const empresaId = 'emp-peer-dup'
+  const lid = '137086816514229'
+  const pn = '556181497503'
+
+  before(async () => {
+    await prisma.empresa.create({
+      data: { id: empresaId, nome: 'Dup Test', slug: `dup-${Date.now()}`, ativa: true },
+    })
+    const pnCli = await prisma.cliente.create({
+      data: { empresaId, telefone: pn, nome: 'Neide', waLid: lid },
+    })
+    const lidCli = await prisma.cliente.create({
+      data: { empresaId, telefone: lid, nome: 'Neide', waLid: lid },
+    })
+    await prisma.conversas.create({
+      data: {
+        empresaId,
+        clienteId: pnCli.id,
+        telefone: pn,
+        estado: 'idle',
+        ultimaPreview: 'Pedido entregue',
+        ultimaPreviewAt: new Date('2026-12-08T14:33:41.000Z'),
+      },
+    })
+    await prisma.conversas.create({
+      data: {
+        empresaId,
+        clienteId: lidCli.id,
+        telefone: lid,
+        estado: 'idle',
+        ultimaPreview: 'Fora do horário',
+        ultimaPreviewAt: new Date('2026-12-08T14:33:40.000Z'),
+      },
+    })
+    await prisma.mensagem.create({
+      data: {
+        empresaId,
+        telefone: lid,
+        waMessageId: `wamid.dup.${Date.now()}`,
+        direcao: 'out',
+        tipo: 'text',
+        texto: 'hi',
+        status: 'sent',
+      },
+    })
+  })
+
+  after(async () => {
+    await prisma.mensagem.deleteMany({ where: { empresaId } })
+    await prisma.conversas.deleteMany({ where: { empresaId } })
+    await prisma.cliente.deleteMany({ where: { empresaId } })
+    await prisma.empresa.delete({ where: { id: empresaId } }).catch(() => {})
+  })
+
+  it('apaga stub LID e mantém uma conversa no PN', async () => {
+    const canon = await mergePeerIdentity(empresaId, lid, pn)
+    assert.equal(canon, pn)
+    assert.equal(await prisma.cliente.findUnique({ where: { empresaId_telefone: { empresaId, telefone: lid } } }), null)
+    assert.equal(await prisma.conversas.findUnique({ where: { empresaId_telefone: { empresaId, telefone: lid } } }), null)
+    const conv = await prisma.conversas.findUniqueOrThrow({
+      where: { empresaId_telefone: { empresaId, telefone: pn } },
+    })
+    assert.equal(conv.ultimaPreview, 'Pedido entregue')
+    const msg = await prisma.mensagem.findFirst({ where: { empresaId } })
+    assert.equal(msg?.telefone, pn)
+  })
+})
