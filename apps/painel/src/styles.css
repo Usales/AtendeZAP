@@ -342,6 +342,17 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   padding: 1.1rem 1.35rem 0;
 }
 .topbar h2 { font-family: var(--font-display); font-weight: 700; }
+.topbar-actions {
+  display: flex; align-items: center; gap: 0.55rem; flex-wrap: wrap;
+}
+.pedido-som-bar {
+  display: flex; align-items: center; gap: 0.35rem; flex-wrap: wrap;
+}
+.pedido-som-bar .btn.secondary { padding: 0.48rem 0.85rem; font-size: 0.86rem; }
+.pedido-som-bar .btn.pedido-som-off {
+  opacity: 0.72;
+  text-decoration: line-through;
+}
 .card {
   background: var(--panel);
   border: 1px solid var(--line);

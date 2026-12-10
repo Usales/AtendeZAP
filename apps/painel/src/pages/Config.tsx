@@ -1,13 +1,7 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { FormEvent, useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
 import { MapLocationPicker } from '../components/MapLocationPicker'
-import {
-  clearPedidoAlertSound,
-  hasPedidoAlertSound,
-  playPedidoAlert,
-  setPedidoAlertSound,
-} from '../ui-prefs'
 
 type Config = {
   lojaAberta: boolean
@@ -151,10 +145,6 @@ export function ConfigPage() {
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [mapOpen, setMapOpen] = useState(false)
-  const [temSomPedido, setTemSomPedido] = useState(() => hasPedidoAlertSound())
-  const [somPedidoMsg, setSomPedidoMsg] = useState('')
-  const [somPedidoErro, setSomPedidoErro] = useState('')
-  const somPedidoRef = useRef<HTMLInputElement | null>(null)
 
   useEffect(() => {
     setLoading(true)
@@ -382,70 +372,6 @@ export function ConfigPage() {
               onChange={(e) => setCfg({ ...cfg, tempoEsperaMin: Number(e.target.value) })}
             />
           </label>
-        </section>
-
-        <section className="settings-card">
-          <header>
-            <h3>Alerta de pedido novo</h3>
-            <p className="muted" style={{ margin: '0.15rem 0 0', fontSize: '0.85rem' }}>
-              Toca bem alto quando um pedido cai na coluna Novo. Pode enviar seu próprio áudio.
-            </p>
-          </header>
-          <div className="pref-actions" style={{ display: 'flex', flexWrap: 'wrap', gap: '0.5rem' }}>
-            <input
-              ref={somPedidoRef}
-              type="file"
-              accept="audio/*,.mp3,.wav,.ogg,.m4a"
-              hidden
-              onChange={(e) => {
-                const file = e.target.files?.[0] || null
-                e.target.value = ''
-                if (!file) return
-                setSomPedidoErro('')
-                setSomPedidoMsg('')
-                void setPedidoAlertSound(file)
-                  .then(() => {
-                    setTemSomPedido(true)
-                    setSomPedidoMsg('Áudio salvo neste navegador.')
-                    playPedidoAlert()
-                  })
-                  .catch((err) => {
-                    setSomPedidoErro(err instanceof Error ? err.message : 'Falha no áudio')
-                  })
-              }}
-            />
-            <button
-              type="button"
-              className="btn secondary"
-              onClick={() => somPedidoRef.current?.click()}
-            >
-              {temSomPedido ? 'Trocar áudio…' : 'Enviar áudio…'}
-            </button>
-            <button type="button" className="btn secondary" onClick={() => playPedidoAlert()}>
-              Testar som
-            </button>
-            {temSomPedido && (
-              <button
-                type="button"
-                className="btn ghost"
-                onClick={() => {
-                  clearPedidoAlertSound()
-                  setTemSomPedido(false)
-                  setSomPedidoMsg('Áudio removido — volta o alerta padrão.')
-                }}
-              >
-                Remover áudio
-              </button>
-            )}
-          </div>
-          <p className="muted" style={{ marginTop: '0.55rem', fontSize: '0.8rem' }}>
-            {temSomPedido
-              ? 'Usando áudio personalizado (salvo neste navegador).'
-              : 'Sem arquivo: usa o alerta padrão (3 bipes altos).'}{' '}
-            Formatos: mp3, wav, ogg, m4a · máx. ~800 KB.
-          </p>
-          {somPedidoMsg && <p className="ok" style={{ marginTop: '0.35rem' }}>{somPedidoMsg}</p>}
-          {somPedidoErro && <p className="error" style={{ marginTop: '0.35rem' }}>{somPedidoErro}</p>}
         </section>
 
         <section className="settings-card">

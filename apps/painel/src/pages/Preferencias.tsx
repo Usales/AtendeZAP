@@ -4,14 +4,20 @@ import { t } from '../i18n'
 import {
   applyUiPrefs,
   clearCustomNotifSound,
+  clearPedidoAlertSound,
   hasCustomNotifSound,
+  hasPedidoAlertSound,
+  isPedidoAlertEnabled,
   loadUiPrefs,
   normalizeUiPrefs,
   playNotifBeep,
+  playPedidoAlert,
   prefsForSync,
   requestBrowserNotifPermission,
   saveUiPrefs,
   setCustomNotifSound,
+  setPedidoAlertEnabled,
+  setPedidoAlertSound,
   SOM_PRESETS,
   WALLPAPERS,
   type ChatWallpaper,
@@ -83,6 +89,8 @@ function PrefStack({ title, hint, children }: { title: string; hint?: string; ch
 export function PreferenciasPage() {
   const [prefs, setPrefs] = useState<UiPrefs>(() => loadUiPrefs())
   const [temCustom, setTemCustom] = useState(() => hasCustomNotifSound())
+  const [temSomPedido, setTemSomPedido] = useState(() => hasPedidoAlertSound())
+  const [somPedidoOn, setSomPedidoOn] = useState(() => isPedidoAlertEnabled())
   const [msg, setMsg] = useState('')
   const [erro, setErro] = useState('')
   const [syncBusy, setSyncBusy] = useState(false)
@@ -90,6 +98,7 @@ export function PreferenciasPage() {
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
   )
   const fileRef = useRef<HTMLInputElement>(null)
+  const somPedidoRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     applyUiPrefs(prefs)
@@ -403,6 +412,85 @@ export function PreferenciasPage() {
             )}
           </div>
         </PrefStack>
+      </section>
+
+      <section className="settings-card pref-card">
+        <header>
+          <h3>Alerta de pedido novo</h3>
+          <p className="muted">
+            Toca bem alto quando um pedido cai na coluna Novo. Independente do som da Inbox.
+          </p>
+        </header>
+        <PrefSwitch
+          title="Som de pedido novo"
+          hint="Também disponível no topbar de Pedidos."
+          checked={somPedidoOn}
+          onChange={(v) => {
+            setPedidoAlertEnabled(v)
+            setSomPedidoOn(v)
+            setMsg(v ? 'Som de pedido ligado.' : 'Som de pedido desligado.')
+          }}
+        />
+        <div className="pref-actions">
+          <input
+            ref={somPedidoRef}
+            type="file"
+            accept="audio/*,.mp3,.wav,.ogg,.m4a"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0] || null
+              e.target.value = ''
+              if (!file) return
+              setErro('')
+              void setPedidoAlertSound(file)
+                .then(async () => {
+                  setTemSomPedido(true)
+                  setPedidoAlertEnabled(true)
+                  setSomPedidoOn(true)
+                  setMsg('Áudio de pedido salvo — tocando…')
+                  await playPedidoAlert({ force: true })
+                  setMsg('Áudio de pedido salvo e testado.')
+                })
+                .catch((err) => {
+                  setErro(err instanceof Error ? err.message : 'Falha no áudio')
+                })
+            }}
+          />
+          <button type="button" className="btn secondary" onClick={() => somPedidoRef.current?.click()}>
+            {temSomPedido ? 'Trocar áudio…' : 'Enviar áudio…'}
+          </button>
+          <button
+            type="button"
+            className="btn secondary"
+            onClick={() => {
+              setErro('')
+              void playPedidoAlert({ force: true }).catch((err) => {
+                setErro(err instanceof Error ? err.message : 'Falha ao testar')
+              })
+            }}
+          >
+            Testar som
+          </button>
+          {temSomPedido && (
+            <button
+              type="button"
+              className="btn ghost"
+              onClick={() => {
+                clearPedidoAlertSound()
+                setTemSomPedido(false)
+                setMsg('Áudio de pedido removido — volta o alerta padrão.')
+              }}
+            >
+              Remover áudio
+            </button>
+          )}
+        </div>
+        <p className="muted" style={{ marginTop: '0.55rem', fontSize: '0.8rem' }}>
+          {temSomPedido
+            ? 'Usando áudio personalizado (salvo neste navegador).'
+            : 'Sem arquivo: usa o alerta padrão (3 bipes altos).'}{' '}
+          Formatos: mp3, wav, ogg, m4a · máx. ~800 KB. Não toca se “Não perturbe” estiver ativo.
+        </p>
       </section>
 
       <section className="settings-card pref-card">

@@ -1,7 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
-import { playPedidoAlert } from '../ui-prefs'
+import {
+  clearPedidoAlertSound,
+  hasPedidoAlertSound,
+  isPedidoAlertEnabled,
+  playPedidoAlert,
+  setPedidoAlertEnabled,
+  setPedidoAlertSound,
+} from '../ui-prefs'
 
 type Pedido = {
   id: string
@@ -128,6 +135,10 @@ export function PedidosPage() {
   const [printId, setPrintId] = useState<string | null>(null)
   const known = useRef<Set<string>>(new Set())
   const primed = useRef(false)
+  const somFileRef = useRef<HTMLInputElement>(null)
+  const [somOn, setSomOn] = useState(() => isPedidoAlertEnabled())
+  const [temSomCustom, setTemSomCustom] = useState(() => hasPedidoAlertSound())
+  const [somMsg, setSomMsg] = useState('')
 
   async function load(silent = false) {
     try {
@@ -239,10 +250,86 @@ export function PedidosPage() {
           <EditableStoreTitle field="pedidosTitulo" defaultLabel="Pedidos" />
           <p className="muted">Atualiza a cada 5s. Clique no card para abrir. Imprimir mostra o preview.</p>
         </div>
-        <button className="btn secondary" type="button" onClick={() => load()}>
-          Atualizar
-        </button>
+        <div className="topbar-actions">
+          <div className="pedido-som-bar" title="Alerta de pedido novo">
+            <input
+              ref={somFileRef}
+              type="file"
+              accept="audio/*,.mp3,.wav,.ogg,.m4a"
+              hidden
+              onChange={(e) => {
+                const file = e.target.files?.[0] || null
+                e.target.value = ''
+                if (!file) return
+                void setPedidoAlertSound(file)
+                  .then(async () => {
+                    setTemSomCustom(true)
+                    setSomOn(true)
+                    setPedidoAlertEnabled(true)
+                    setSomMsg('Áudio salvo — tocando…')
+                    await playPedidoAlert({ force: true })
+                    setSomMsg('Áudio salvo e testado.')
+                  })
+                  .catch((err) => {
+                    setSomMsg(err instanceof Error ? err.message : 'Falha no áudio')
+                  })
+              }}
+            />
+            <button
+              type="button"
+              className={`btn secondary${somOn ? '' : ' pedido-som-off'}`}
+              aria-pressed={somOn}
+              onClick={() => {
+                const next = !somOn
+                setPedidoAlertEnabled(next)
+                setSomOn(next)
+                setSomMsg(next ? 'Som ligado.' : 'Som desligado.')
+              }}
+            >
+              {somOn ? 'Som ligado' : 'Som mudo'}
+            </button>
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => {
+                setSomMsg('Tocando…')
+                void playPedidoAlert({ force: true })
+                  .then(() => setSomMsg(''))
+                  .catch((err) => {
+                    setSomMsg(err instanceof Error ? err.message : 'Falha ao testar')
+                  })
+              }}
+            >
+              Testar
+            </button>
+            <button
+              type="button"
+              className="btn secondary"
+              onClick={() => somFileRef.current?.click()}
+            >
+              {temSomCustom ? 'Trocar som…' : 'Áudio…'}
+            </button>
+            {temSomCustom && (
+              <button
+                type="button"
+                className="btn secondary"
+                onClick={() => {
+                  clearPedidoAlertSound()
+                  setTemSomCustom(false)
+                  setSomMsg('Som padrão restaurado.')
+                  playPedidoAlert({ force: true })
+                }}
+              >
+                Restaurar
+              </button>
+            )}
+          </div>
+          <button className="btn secondary" type="button" onClick={() => load()}>
+            Atualizar
+          </button>
+        </div>
       </div>
+      {somMsg && <p className="muted no-print" style={{ margin: '0 0 0.5rem', padding: '0 1.35rem' }}>{somMsg}</p>}
       {erro && <p className="error no-print">{erro}</p>}
 
       <div className="kanban no-print">

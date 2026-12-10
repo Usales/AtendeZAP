@@ -41,6 +41,7 @@ export type UiPrefs = {
 const KEY = 'az_ui_prefs'
 const SOUND_KEY = 'az_ui_notif_sound'
 const PEDIDO_SOUND_KEY = 'az_pedido_alert_sound'
+const PEDIDO_SOUND_ON_KEY = 'az_pedido_alert_on'
 const MAX_SOUND_BYTES = 260_000
 /** Áudio de pedido novo — um pouco maior (alerta da cozinha). */
 const MAX_PEDIDO_SOUND_BYTES = 800_000
@@ -328,23 +329,100 @@ export function hasPedidoAlertSound() {
   return Boolean(localStorage.getItem(PEDIDO_SOUND_KEY))
 }
 
+/** Default ligado. Só desliga com '0'. */
+export function isPedidoAlertEnabled() {
+  return localStorage.getItem(PEDIDO_SOUND_ON_KEY) !== '0'
+}
+
+export function setPedidoAlertEnabled(on: boolean) {
+  localStorage.setItem(PEDIDO_SOUND_ON_KEY, on ? '1' : '0')
+}
+
 export function clearPedidoAlertSound() {
   localStorage.removeItem(PEDIDO_SOUND_KEY)
 }
 
+/** Windows costuma mandar File.type vazio — cai na extensão. */
+function audioMimeFromFile(file: File): string | null {
+  const raw = (file.type || '').toLowerCase()
+  if (raw.startsWith('audio/')) {
+    if (raw === 'audio/mp3' || raw === 'audio/x-mp3') return 'audio/mpeg'
+    if (raw === 'audio/x-m4a' || raw === 'audio/m4a') return 'audio/mp4'
+    return raw
+  }
+  const n = file.name.toLowerCase()
+  if (n.endsWith('.mp3')) return 'audio/mpeg'
+  if (n.endsWith('.wav')) return 'audio/wav'
+  if (n.endsWith('.ogg') || n.endsWith('.oga')) return 'audio/ogg'
+  if (n.endsWith('.m4a')) return 'audio/mp4'
+  if (n.endsWith('.aac')) return 'audio/aac'
+  if (n.endsWith('.webm')) return 'audio/webm'
+  return null
+}
+
+function dataUrlToObjectUrl(dataUrl: string): string {
+  const comma = dataUrl.indexOf(',')
+  if (comma < 0) throw new Error('Áudio inválido')
+  const header = dataUrl.slice(0, comma)
+  const body = dataUrl.slice(comma + 1)
+  let mime = /data:([^;,]+)/i.exec(header)?.[1]?.trim() || 'audio/mpeg'
+  if (!mime.startsWith('audio/')) mime = 'audio/mpeg'
+  const binary = header.toLowerCase().includes(';base64')
+    ? atob(body)
+    : decodeURIComponent(body)
+  const bytes = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i)
+  return URL.createObjectURL(new Blob([bytes], { type: mime }))
+}
+
+function playDataUrlAudio(dataUrl: string, volume = 1): Promise<void> {
+  const objectUrl = dataUrlToObjectUrl(dataUrl)
+  return new Promise((resolve, reject) => {
+    const audio = new Audio()
+    audio.preload = 'auto'
+    audio.volume = volume
+    let settled = false
+    const finish = (err?: Error) => {
+      if (settled) return
+      settled = true
+      audio.onended = null
+      audio.onerror = null
+      URL.revokeObjectURL(objectUrl)
+      if (err) reject(err)
+      else resolve()
+    }
+    audio.onended = () => finish()
+    audio.onerror = () => finish(new Error('Não foi possível tocar este áudio (formato/codec).'))
+    audio.src = objectUrl
+    void audio.play().then(() => {
+      // clip curto: se já acabou antes do handler, resolve no ended; senão ok
+      if (audio.ended) finish()
+    }).catch((e) => {
+      finish(e instanceof Error ? e : new Error('Falha ao tocar o áudio'))
+    })
+  })
+}
+
 export async function setPedidoAlertSound(file: File): Promise<void> {
-  if (!file.type.startsWith('audio/')) throw new Error('Envie um arquivo de áudio (mp3, wav, ogg…)')
+  const mime = audioMimeFromFile(file)
+  if (!mime) throw new Error('Envie um arquivo de áudio (mp3, wav, ogg, m4a…)')
   if (file.size > MAX_PEDIDO_SOUND_BYTES) {
     throw new Error('Arquivo grande demais (máx. ~800 KB). Use um trecho curto e alto.')
   }
+  const buf = await file.arrayBuffer()
+  const blob = new Blob([buf], { type: mime })
   const dataUrl = await new Promise<string>((resolve, reject) => {
     const r = new FileReader()
     r.onload = () => resolve(String(r.result || ''))
     r.onerror = () => reject(new Error('Falha ao ler o arquivo'))
-    r.readAsDataURL(file)
+    r.readAsDataURL(blob)
   })
   if (!dataUrl.startsWith('data:audio/')) throw new Error('Áudio inválido')
-  localStorage.setItem(PEDIDO_SOUND_KEY, dataUrl)
+  try {
+    localStorage.setItem(PEDIDO_SOUND_KEY, dataUrl)
+  } catch {
+    throw new Error('Sem espaço neste navegador para guardar o áudio. Use um arquivo menor.')
+  }
 }
 
 function playLoudFallback() {
@@ -375,20 +453,21 @@ function playLoudFallback() {
   }, 1200)
 }
 
-/** Alerta alto quando cai pedido novo no kanban. */
-export function playPedidoAlert() {
+/** Alerta alto quando cai pedido novo no kanban. `force` ignora mute/DND (botão Testar). */
+export function playPedidoAlert(opts?: { force?: boolean }): Promise<void> {
+  const force = Boolean(opts?.force)
+  if (!force && !isPedidoAlertEnabled()) return Promise.resolve()
   const prefs = loadUiPrefs()
-  if (isDndNow(prefs)) return
-  try {
-    const src = localStorage.getItem(PEDIDO_SOUND_KEY)
-    if (src) {
-      const audio = new Audio(src)
-      audio.volume = 1
-      void audio.play().catch(() => playLoudFallback())
-      return
-    }
+  if (!force && isDndNow(prefs)) return Promise.resolve()
+  const src = localStorage.getItem(PEDIDO_SOUND_KEY)
+  if (!src) {
     playLoudFallback()
-  } catch {
-    /* ignore */
+    return Promise.resolve()
   }
+  return playDataUrlAudio(src, 1).catch((err) => {
+    // Pedido novo na cozinha: se o custom quebrar, ainda alerta.
+    // No Testar/upload: propaga o erro pra UI mostrar a falha.
+    if (force) throw err instanceof Error ? err : new Error('Falha ao tocar o áudio')
+    playLoudFallback()
+  })
 }
