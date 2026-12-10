@@ -78,6 +78,12 @@ function bucketInbox(c: Conversa): InboxBucket {
   return 'historico'
 }
 
+/** Compose liberado só depois de assumir (1:1 sem dono). */
+function precisaAssumir(c: Conversa) {
+  if (c.isCanal || c.isGrupo || c.isWhatsAppOficial) return false
+  return !c.atendimentoHumano || !c.atendenteId
+}
+
 function sortInboxRows(rows: Conversa[]) {
   return [...rows].sort((a, b) => {
     const fa = a.fixada ? 1 : 0
@@ -920,21 +926,7 @@ export function ConversasPage() {
       }>(`/api/conversas/${id}`)
       const first = loadedFor.current !== id
       if (first) loadedFor.current = id
-      let conversa = data.conversa
-      // Modo atendente: ao abrir espera/fora de hora → assume (vai p/ Em atendimento)
-      if (loadUiPrefs().modoAtendente) {
-        const b = bucketInbox(conversa)
-        if (b === 'em_espera' || b === 'fora_hora') {
-          try {
-            await api(`/api/conversas/${id}/assumir`, { method: 'POST', body: '{}' })
-            const again = await api<{ conversa: Conversa }>(`/api/conversas/${id}`)
-            conversa = again.conversa
-            void loadLista().catch(() => {})
-          } catch {
-            /* mantém conversa aberta mesmo se assume falhar */
-          }
-        }
-      }
+      const conversa = data.conversa
       setConv(conversa)
       setMensagens((prev) => {
         if (first) return data.mensagens
@@ -1522,6 +1514,24 @@ export function ConversasPage() {
     }
   }
 
+  async function assumirConversa(id: string) {
+    setMenuId(null)
+    setRoomMenuOpen(false)
+    try {
+      const updated = await api<Conversa>(`/api/conversas/${id}/assumir`, { method: 'POST', body: '{}' })
+      setLista((prev) => prev.map((c) => (c.id === id ? { ...c, ...updated, naoLidas: c.naoLidas } : c)))
+      if (selRef.current === id) {
+        setConv((cur) => (cur ? { ...cur, ...updated } : cur))
+      } else {
+        await openConv(id).catch(() => {})
+      }
+      void loadLista().catch(() => {})
+      setMsg('Conversa assumida.')
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha ao assumir')
+    }
+  }
+
   function cancelarEncerrar(id: string) {
     const t = pendingTimers.current[id]
     if (t) clearTimeout(t)
@@ -1900,6 +1910,11 @@ export function ConversasPage() {
             </button>
             {menuId === c.id && (
               <div className="item-menu" role="menu">
+                {precisaAssumir(c) && (
+                  <button type="button" onClick={() => void assumirConversa(c.id)}>
+                    Assumir conversa
+                  </button>
+                )}
                 <button type="button" className="item-menu-pin" onClick={() => void toggleFixar(c)}>
                   <IconPin size={15} />
                   {c.fixada ? 'Desafixar' : 'Fixar'}
@@ -2614,6 +2629,16 @@ export function ConversasPage() {
                   <strong>Canal — só leitura</strong>
                   <p>Você só acompanha as atualizações. Respostas pelo painel ficam bloqueadas.</p>
                 </div>
+              </div>
+            ) : precisaAssumir(conv) ? (
+              <div className="appchat-compose compose-assumir">
+                <button
+                  type="button"
+                  className="btn btn-assumir"
+                  onClick={() => void assumirConversa(conv.id)}
+                >
+                  Assumir conversa
+                </button>
               </div>
             ) : (
               <>
