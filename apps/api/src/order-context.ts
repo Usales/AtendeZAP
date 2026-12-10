@@ -58,6 +58,8 @@ export type OrderCtx = {
   pagamento?: 'pix' | 'cartao' | 'dinheiro'
   trocoCentavos?: number | null
   observacoes?: string
+  /** Só a resposta do nó Pergunta livre (placeholder #{resposta}). */
+  respostaLivre?: string
   catsPage?: number
   /** Pedido veio do matcher de cardápio (pula categoria/sabor/tamanho). */
   fromSmartPedido?: boolean

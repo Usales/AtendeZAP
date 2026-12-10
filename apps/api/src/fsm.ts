@@ -20,6 +20,7 @@ import {
   tryMatchComandoDireto,
   tryMatchGlobalIntent,
 } from './automacao-runtime.js'
+import { aprendizado } from './aprendizado/instancia.js'
 
 export type { Incoming } from './incoming.js'
 
@@ -265,19 +266,21 @@ export async function handleIncoming(
     return
   }
 
-  // Horário comercial: fila "Fora de hora" + auto-msg (uma vez por ciclo)
+  // Horário / status da loja: fila "Fora de hora" + auto-msg (uma vez por ciclo)
+  // Motivos: fechada | pausada | fora_horario — o grid de horas sozinho não basta.
   const cfg = await getConfig(tenant.empresaId)
   const { lojaOperacional } = await import('./horario.js')
   const op = lojaOperacional(cfg)
+  const parseTagsArr = (raw: string | null | undefined) => {
+    try {
+      const t = JSON.parse(raw || '[]')
+      return Array.isArray(t) ? (t as string[]) : []
+    } catch {
+      return [] as string[]
+    }
+  }
   if (!op.aberta && !conv.atendimentoHumano) {
-    const tags = (() => {
-      try {
-        const t = JSON.parse(conv.tagsJson || '[]')
-        return Array.isArray(t) ? (t as string[]) : []
-      } catch {
-        return [] as string[]
-      }
-    })()
+    const tags = parseTagsArr(conv.tagsJson)
     if (!tags.includes('fora_hora')) tags.push('fora_hora')
     await prisma.conversas.update({
       where: { id: conv.id },
@@ -316,6 +319,32 @@ export async function handleIncoming(
     return
   }
 
+  // Loja voltou a operar: tira a tag grudenta senão a conversa fica presa em "Fora de hora"
+  {
+    const tags = parseTagsArr(conv.tagsJson)
+    if (tags.includes('fora_hora') || conv.estado === 'fora_hora') {
+      const nextTags = tags.filter((t) => t !== 'fora_hora')
+      let ctx: Record<string, unknown> = {}
+      try {
+        ctx = JSON.parse(conv.contextoJson || '{}') as Record<string, unknown>
+      } catch {
+        ctx = {}
+      }
+      const { foraHoraAvisado: _drop, ...ctxRest } = ctx
+      await prisma.conversas.update({
+        where: { id: conv.id },
+        data: {
+          tagsJson: JSON.stringify(nextTags),
+          ...(conv.estado === 'fora_hora' ? { estado: 'idle' } : {}),
+          contextoJson: JSON.stringify(ctxRest),
+        },
+      })
+      conv.tagsJson = JSON.stringify(nextTags)
+      if (conv.estado === 'fora_hora') conv.estado = 'idle'
+      conv.contextoJson = JSON.stringify(ctxRest)
+    }
+  }
+
   if (conv.atendimentoHumano) {
     await prisma.conversas.update({
       where: { id: conv.id },
@@ -349,6 +378,19 @@ export async function handleIncoming(
   }
 
   if (incoming.kind === 'media') {
+    // Se a automação espera intenção/enquete, o runtime responde (não engole em silêncio).
+    if (conv.estado === 'auto') {
+      const freshMedia = await prisma.conversas.findUniqueOrThrow({ where: { id: conv.id } })
+      const handledMedia = await handleAutomacaoIncoming(
+        hooks,
+        tenant,
+        to,
+        conv.id,
+        freshMedia.contextoJson,
+        incoming,
+      )
+      if (handledMedia) return
+    }
     // Bloco Fluxos → Início → "Resposta a mídia" (pausar = não responde)
     const sent = await trySendBlock(tenant, to, 'inicio', 'resposta_midia')
     if (sent) await startBotOrMenu(tenant, to, conv.id, conv.contextoJson)
@@ -444,5 +486,13 @@ export async function handleIncoming(
     }
   }
 
+  if (incoming.kind === 'text') {
+    void aprendizado.aoNaoEntender({
+      empresaId: tenant.empresaId,
+      conversaId: conv.id,
+      texto: incoming.text,
+      origem: 'global',
+    })
+  }
   await onUnknown(tenant, to, conv.id)
 }

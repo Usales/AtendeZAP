@@ -11,13 +11,15 @@ import {
   writeAutoCtx,
   type AutoCtx,
   type FluxoStep,
+  type IntentRamo,
   type PedidoPergunta,
 } from './automacao-fluxo.js'
+import { aprendizado } from './aprendizado/instancia.js'
 import { isBaileysOpen, sendBaileysMedia, sendBaileysTyping } from './baileys/manager.js'
 import { readAnexoFile } from './bloco-anexos.js'
 import type { Incoming } from './incoming.js'
 import { parseCtx, type OrderCtx } from './order-context.js'
-import { setQuizBranchHandler } from './order-flow.js'
+import { appendObservacaoLinha, setQuizBranchHandler } from './order-flow.js'
 import type { TenantSnap } from './tenant-cache.js'
 import { sendButtons, sendList, sendText } from './wa-ui.js'
 
@@ -97,6 +99,7 @@ async function runAcao(
   step: FluxoStep,
   automacaoId: string,
   seedText?: string,
+  contextoJson?: string,
 ): Promise<boolean> {
   const acao = step.acao
   if (!acao) return true
@@ -107,8 +110,8 @@ async function runAcao(
       const ctxJson = JSON.stringify(orderCtx)
       await resumeAutomacaoFromStep(hooks, tenant, to, cid, ctxJson, automacaoId, branchStepId)
     })
-    const cur = await prisma.conversas.findUnique({ where: { id: convId } })
-    const carry = parseCtx(cur?.contextoJson)
+    // Carry: respostas do quiz encadeado (vários Iniciar pedido). Sem itens velhos.
+    const carry = parseCtx(contextoJson || '{}')
     await hooks.beginSmartPedido(
       tenant,
       to,
@@ -219,7 +222,7 @@ export async function resumeAutomacaoFromStep(
     if (step.tipo === 'acao') {
       if (step.digitando) await sendBaileysTyping(tenant.empresaId, to, step.delayMs || 700)
       else if (step.delayMs > 0) await sleep(step.delayMs)
-      const cont = await runAcao(hooks, tenant, to, convId, step, automacaoId, seedFromAuto)
+      const cont = await runAcao(hooks, tenant, to, convId, step, automacaoId, seedFromAuto, ctxJson)
       // pedido / atendente / menu (e finalizar falho) assumem o estado — param o fluxo
       if (!cont) {
         const cur = await prisma.conversas.findUnique({ where: { id: convId } })
@@ -255,6 +258,15 @@ export async function resumeAutomacaoFromStep(
           opts.map((title, i) => ({ id: `auto_opt_${step!.id}_${i}`, title })),
         )
       }
+      const auto: AutoCtx = { automacaoId, waitingStepId: step.id, falhas: 0 }
+      await saveConvAuto(convId, ctxJson, auto, 'auto', 0)
+      return
+    }
+
+    if (step.tipo === 'pergunta_livre') {
+      if (step.digitando) await sendBaileysTyping(tenant.empresaId, to, step.delayMs || 700)
+      else if (step.delayMs > 0) await sleep(step.delayMs)
+      await sendText(tenant, to, step.texto.trim() || 'Pode escrever sua resposta:')
       const auto: AutoCtx = { automacaoId, waitingStepId: step.id, falhas: 0 }
       await saveConvAuto(convId, ctxJson, auto, 'auto', 0)
       return
@@ -362,19 +374,40 @@ export async function tryMatchGlobalIntent(
     where: { empresaId: tenant.empresaId, ativo: true },
     orderBy: [{ ordem: 'asc' }, { createdAt: 'asc' }],
   })
-  let best: { automacaoId: string; nextStepId: string; score: number } | null = null
+  let best: {
+    automacaoId: string
+    nextStepId: string
+    score: number
+    stepId: string
+    ramo: IntentRamo
+  } | null = null
   for (const a of list) {
     const { steps } = parseFluxoDoc(a.fluxoJson)
     for (const s of steps) {
       if (s.tipo !== 'intencao') continue
-      const hit = matchIntentRamos(userText, s.ramos)
+      const ramos = await aprendizado.ramosEnriquecidos(tenant.empresaId, a.id, s.id, s.ramos)
+      const hit = matchIntentRamos(userText, ramos)
       if (!hit?.ramo.nextStepId) continue
       if (!best || hit.score > best.score) {
-        best = { automacaoId: a.id, nextStepId: hit.ramo.nextStepId, score: hit.score }
+        best = {
+          automacaoId: a.id,
+          nextStepId: hit.ramo.nextStepId,
+          score: hit.score,
+          stepId: s.id,
+          ramo: hit.ramo,
+        }
       }
     }
   }
   if (!best) return false
+  void aprendizado.aoCasarRamo({
+    empresaId: tenant.empresaId,
+    conversaId: convId,
+    automacaoId: best.automacaoId,
+    stepId: best.stepId,
+    ramo: best.ramo,
+    texto: userText,
+  })
   await resumeAutomacaoFromStep(
     hooks,
     tenant,
@@ -438,7 +471,71 @@ export async function handleAutomacaoIncoming(
       }
     }
   } else {
-    return true // engole mídia/location enquanto espera
+    // mídia / localização / figurinha — responde, sem registro no aprendizado
+    if (
+      waiting.tipo === 'enquete' ||
+      waiting.tipo === 'intencao' ||
+      waiting.tipo === 'pergunta_livre'
+    ) {
+      const falhas = auto.falhas + 1
+      await saveConvAuto(convId, contextoJson, { ...auto, falhas }, 'auto', falhas)
+      let msg =
+        waiting.tipo === 'pergunta_livre'
+          ? 'Não consigo abrir áudio/imagem por aqui. Pode *escrever* a resposta?'
+          : 'Não consigo abrir áudio/imagem por aqui. Pode escrever ou escolher uma das opções?'
+      if (waiting.tipo === 'enquete' && waiting.opcoes.length) {
+        const lista = waiting.opcoes.map((o, i) => `${i + 1}. ${o}`).join('\n')
+        msg = `${msg}\n${lista}`
+      }
+      if (falhas >= 2) msg += '\n\nOu digite *atendente*.'
+      await sendText(tenant, to, msg)
+    }
+    return true
+  }
+
+  if (waiting.tipo === 'pergunta_livre') {
+    const texto = userText.trim()
+    if (!texto) {
+      await sendText(tenant, to, waiting.texto.trim() || 'Pode escrever sua resposta:')
+      return true
+    }
+    let nextJson = contextoJson
+    try {
+      const base = JSON.parse(contextoJson || '{}') as Record<string, unknown>
+      // Só o texto livre — placeholder #{resposta}; re-responder substitui (não acumula)
+      base.respostaLivre = texto.slice(0, 500)
+      const prevObs = typeof base.observacoes === 'string' ? base.observacoes : ''
+      base.observacoes = appendObservacaoLinha(
+        prevObs,
+        waiting.texto || 'Resposta',
+        texto,
+      )
+      nextJson = JSON.stringify(base)
+    } catch {
+      /* keep */
+    }
+    // Grava no banco antes do Finalizar (ele lê do DB, não da memória).
+    const persisted = writeAutoCtx(nextJson, {
+      ...auto,
+      waitingStepId: null,
+      falhas: 0,
+      lastUserText: texto.slice(0, 500),
+    })
+    await prisma.conversas.update({
+      where: { id: convId },
+      data: { contextoJson: persisted, estado: 'auto', falhasSeguidas: 0 },
+    })
+    const next = nextLinearStep(steps, waiting.id)
+    await resumeAutomacaoFromStep(
+      hooks,
+      tenant,
+      to,
+      convId,
+      persisted,
+      auto.automacaoId,
+      next?.id ?? null,
+    )
+    return true
   }
 
   if (waiting.tipo === 'enquete') {
@@ -456,6 +553,27 @@ export async function handleAutomacaoIncoming(
       )
       return true
     }
+    // Correção de atendimento: não depende de APRENDIZADO_ATIVO.
+    // Só o registro (aoNaoEntender) obedece ao interruptor.
+    void aprendizado.aoNaoEntender({
+      empresaId: tenant.empresaId,
+      conversaId: convId,
+      texto: userText,
+      origem: 'enquete',
+      automacaoId: auto.automacaoId,
+      stepId: waiting.id,
+    })
+    const falhas = auto.falhas + 1
+    await saveConvAuto(convId, contextoJson, { ...auto, falhas }, 'auto', falhas)
+    const lista = waiting.opcoes.map((o, i) => `${i + 1}. ${o}`).join('\n')
+    await sendText(
+      tenant,
+      to,
+      falhas >= 2
+        ? `Não entendi. Responda com o número da opção:\n${lista}\n\nOu digite *menu* / *atendente*.`
+        : `Não entendi. Escolha uma das opções (pode responder com o número):\n${lista}`,
+    )
+    return true
   }
 
   if (waiting.tipo === 'intencao') {
@@ -463,8 +581,22 @@ export async function handleAutomacaoIncoming(
     if (await tryMatchComandoDireto(hooks, tenant, to, convId, contextoJson, userText)) {
       return true
     }
-    const hit = matchIntentRamos(userText, waiting.ramos)
+    const ramos = await aprendizado.ramosEnriquecidos(
+      tenant.empresaId,
+      auto.automacaoId,
+      waiting.id,
+      waiting.ramos,
+    )
+    const hit = matchIntentRamos(userText, ramos)
     if (hit?.ramo.nextStepId) {
+      void aprendizado.aoCasarRamo({
+        empresaId: tenant.empresaId,
+        conversaId: convId,
+        automacaoId: auto.automacaoId,
+        stepId: waiting.id,
+        ramo: hit.ramo,
+        texto: userText,
+      })
       await resumeAutomacaoFromStep(
         hooks,
         tenant,
@@ -486,6 +618,14 @@ export async function handleAutomacaoIncoming(
     if (await tryMatchGlobalIntent(hooks, tenant, to, convId, cleared, userText)) {
       return true
     }
+    void aprendizado.aoNaoEntender({
+      empresaId: tenant.empresaId,
+      conversaId: convId,
+      texto: userText,
+      origem: 'intencao',
+      automacaoId: auto.automacaoId,
+      stepId: waiting.id,
+    })
     const falhas = auto.falhas + 1
     if (waiting.fallbackNextId && falhas >= 2) {
       await resumeAutomacaoFromStep(

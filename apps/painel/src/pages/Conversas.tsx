@@ -74,6 +74,9 @@ function bucketInbox(c: Conversa): InboxBucket {
   const fora = c.estado === 'fora_hora' || tags.includes('fora_hora')
   if (fora && !c.atendenteId) return 'fora_hora'
   if (c.atendimentoHumano && c.atendenteId) return 'em_atendimento'
+  // Robô ativo (fluxo / pedido) fica visível em Em espera — senão some no Histórico
+  // (e some de vez com “esconder conversas antigas”).
+  if (c.estado === 'auto' || c.estado.startsWith('pedido_')) return 'em_espera'
   if (c.pendentePainel || (c.atendimentoHumano && !c.atendenteId)) return 'em_espera'
   return 'historico'
 }
@@ -115,6 +118,8 @@ if (import.meta.env.DEV) {
   console.assert(bucketInbox(stub({ tags: ['fora_hora'], atendenteId: 'a', atendimentoHumano: true })) === 'em_atendimento')
   console.assert(bucketInbox(stub({ pendentePainel: true })) === 'em_espera')
   console.assert(bucketInbox(stub({ atendimentoHumano: true })) === 'em_espera')
+  console.assert(bucketInbox(stub({ estado: 'pedido_smart_quiz' })) === 'em_espera')
+  console.assert(bucketInbox(stub({ estado: 'auto' })) === 'em_espera')
   console.assert(bucketInbox(stub({})) === 'historico')
 }
 

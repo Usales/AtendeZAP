@@ -118,7 +118,12 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new Error('Não autenticado')
   }
   const data = await res.json().catch(() => ({}))
-  if (!res.ok) throw new Error((data as { error?: string }).error || `Erro ${res.status}`)
+  if (!res.ok) {
+    const msg = (data as { error?: string; erro?: string }).error
+      || (data as { erro?: string }).erro
+      || `Erro ${res.status}`
+    throw new Error(msg)
+  }
   bumpIdle()
   return data as T
 }

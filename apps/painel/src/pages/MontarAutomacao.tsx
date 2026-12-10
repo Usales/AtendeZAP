@@ -6,6 +6,7 @@ type StepTipo =
   | 'whatsapp'
   | 'mensagem'
   | 'enquete'
+  | 'pergunta_livre'
   | 'digitando'
   | 'espera'
   | 'encerrar'
@@ -165,6 +166,13 @@ const TOOLS: { tipo: StepTipo; label: string; hint: string; color: string; icon:
     icon: 'M5 6.5A1.5 1.5 0 0 1 6.5 5h11A1.5 1.5 0 0 1 19 6.5v1A1.5 1.5 0 0 1 17.5 9h-11A1.5 1.5 0 0 1 5 7.5v-1Zm0 5A1.5 1.5 0 0 1 6.5 10h8A1.5 1.5 0 0 1 16 11.5v1A1.5 1.5 0 0 1 14.5 14h-8A1.5 1.5 0 0 1 5 12.5v-1Zm0 5A1.5 1.5 0 0 1 6.5 15h5A1.5 1.5 0 0 1 13 16.5v1A1.5 1.5 0 0 1 11.5 19h-5A1.5 1.5 0 0 1 5 17.5v-1Z',
   },
   {
+    tipo: 'pergunta_livre',
+    label: 'Pergunta livre',
+    hint: 'Pergunta nossa · resposta em texto',
+    color: '#0891b2',
+    icon: 'M5 4.5A1.5 1.5 0 0 1 6.5 3h11A1.5 1.5 0 0 1 19 4.5v9A1.5 1.5 0 0 1 17.5 15H10l-3.6 2.7A.75.75 0 0 1 5.25 17.1V15H6.5A1.5 1.5 0 0 1 5 13.5v-9Zm3.2 3.2v1.5h7.6V7.7H8.2Zm0 3.2v1.5h5.2v-1.5H8.2Z',
+  },
+  {
     tipo: 'acao',
     label: 'Ação',
     hint: 'Cardápio, pedido, humano…',
@@ -228,7 +236,19 @@ const PEDIDO_PROMPT_EXEMPLO =
   'Se preferir, mande só o sabor que eu pergunto o tamanho.'
 
 const FINALIZAR_MSG_EXEMPLO =
-  'Pedido *#{numero}* recebido! Total #{total}.\nDigite *menu* se precisar de algo.'
+  'Pedido *#{numero}* recebido!\n#{pedido}\nTotal #{total}.\nDigite *menu* se precisar de algo.'
+
+const FINALIZAR_PLACEHOLDERS: { key: string; hint: string }[] = [
+  { key: '#{numero}', hint: 'Número do pedido' },
+  { key: '#{pedido}', hint: 'Itens que o cliente pediu' },
+  { key: '#{total}', hint: 'Valor total' },
+  { key: '#{tipo}', hint: 'entrega ou retirada' },
+  { key: '#{tempo}', hint: 'Previsão em minutos' },
+  { key: '#{pix}', hint: 'Chave Pix (Configurações)' },
+  { key: '#{site}', hint: 'Link do Catálogo (Configurações)' },
+  { key: '#{catalogo}', hint: 'Produtos do Catálogo (cardápio)' },
+  { key: '#{resposta}', hint: 'Resposta da Pergunta livre' },
+]
 
 function emptyOpcao(texto = ''): PedidoOpcao {
   return { id: uid(), texto, nextStepId: null, valorCentavos: null, opProximo: null }
@@ -460,6 +480,13 @@ function defaultStep(tipo: StepTipo, x: number, y: number): Step {
         ...base,
         texto: 'Escolha uma opção:',
         opcoes: ['Ver cardápio', 'Fazer pedido', 'Falar com atendente'],
+        digitando: true,
+        delayMs: 700,
+      }
+    case 'pergunta_livre':
+      return {
+        ...base,
+        texto: 'Qual o seu nome?',
         digitando: true,
         delayMs: 700,
       }
@@ -1521,14 +1548,28 @@ export function MontarAutomacaoPage() {
 
                     {open && (
                       <div className="n8n-node-body" onPointerDown={(e) => e.stopPropagation()}>
-                        {(s.tipo === 'mensagem' || s.tipo === 'enquete' || s.tipo === 'encerrar') && (
+                        {(s.tipo === 'mensagem' ||
+                          s.tipo === 'enquete' ||
+                          s.tipo === 'encerrar' ||
+                          s.tipo === 'pergunta_livre') && (
                           <label>
-                            Texto
+                            {s.tipo === 'pergunta_livre' ? 'Pergunta' : 'Texto'}
                             <textarea
                               rows={3}
                               value={s.texto}
+                              placeholder={
+                                s.tipo === 'pergunta_livre'
+                                  ? 'Ex.: Qual o endereço de entrega?'
+                                  : undefined
+                              }
                               onChange={(e) => patchStep(s.id, { texto: e.target.value })}
                             />
+                            {s.tipo === 'pergunta_livre' && (
+                              <small className="n8n-hint">
+                                O cliente responde com texto livre. A resposta segue no fluxo e
+                                entra nas observações do pedido (se houver).
+                              </small>
+                            )}
                           </label>
                         )}
 
@@ -1625,24 +1666,49 @@ export function MontarAutomacaoPage() {
                               </select>
                             </label>
                             {s.acao === 'finalizar_pedido' && (
-                              <label>
-                                Mensagem ao cliente
-                                <textarea
-                                  rows={4}
-                                  value={s.texto}
-                                  placeholder={FINALIZAR_MSG_EXEMPLO}
-                                  onChange={(e) => patchStep(s.id, { texto: e.target.value })}
-                                  onFocus={() => {
-                                    if (!s.texto.trim()) {
-                                      patchStep(s.id, { texto: FINALIZAR_MSG_EXEMPLO })
-                                    }
-                                  }}
-                                />
-                                <small className="muted">
-                                  Placeholders: {'#{numero}'} {'#{total}'} {'#{tipo}'} {'#{tempo}'}{' '}
-                                  {'#{pix}'}. Clique no campo para carregar o texto padrão e editar.
-                                </small>
-                              </label>
+                              <div className="n8n-finalizar-msg">
+                                <label>
+                                  Mensagem ao cliente
+                                  <textarea
+                                    rows={4}
+                                    value={s.texto}
+                                    placeholder={FINALIZAR_MSG_EXEMPLO}
+                                    onChange={(e) => patchStep(s.id, { texto: e.target.value })}
+                                    onFocus={() => {
+                                      if (!s.texto.trim()) {
+                                        patchStep(s.id, { texto: FINALIZAR_MSG_EXEMPLO })
+                                      }
+                                    }}
+                                  />
+                                </label>
+                                <div className="n8n-ph-box">
+                                  <strong>Placeholders</strong>
+                                  <ul className="n8n-ph-list">
+                                    {FINALIZAR_PLACEHOLDERS.map((ph) => (
+                                      <li key={ph.key}>
+                                        <button
+                                          type="button"
+                                          className="n8n-ph-chip"
+                                          title={`Inserir ${ph.key}`}
+                                          onClick={() => {
+                                            const cur = s.texto || ''
+                                            patchStep(s.id, {
+                                              texto: cur ? `${cur}${cur.endsWith('\n') ? '' : '\n'}${ph.key}` : ph.key,
+                                            })
+                                          }}
+                                        >
+                                          {ph.key}
+                                        </button>
+                                        <span>{ph.hint}</span>
+                                      </li>
+                                    ))}
+                                  </ul>
+                                  <small className="muted">
+                                    Clique no placeholder para inserir. Campo vazio carrega o texto
+                                    padrão ao focar.
+                                  </small>
+                                </div>
+                              </div>
                             )}
                             {s.acao === 'pedido' && (
                               <>
@@ -1882,7 +1948,11 @@ export function MontarAutomacaoPage() {
                           </>
                         )}
 
-                        {(s.tipo === 'digitando' || s.tipo === 'espera' || s.tipo === 'mensagem' || s.tipo === 'acao') && (
+                        {(s.tipo === 'digitando' ||
+                          s.tipo === 'espera' ||
+                          s.tipo === 'mensagem' ||
+                          s.tipo === 'pergunta_livre' ||
+                          s.tipo === 'acao') && (
                           <label>
                             Tempo (ms)
                             <input
@@ -1896,7 +1966,10 @@ export function MontarAutomacaoPage() {
                           </label>
                         )}
 
-                        {(s.tipo === 'mensagem' || s.tipo === 'enquete' || s.tipo === 'acao') && (
+                        {(s.tipo === 'mensagem' ||
+                          s.tipo === 'enquete' ||
+                          s.tipo === 'pergunta_livre' ||
+                          s.tipo === 'acao') && (
                           <label className="n8n-check">
                             <input
                               type="checkbox"

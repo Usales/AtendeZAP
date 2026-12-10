@@ -33,6 +33,8 @@ import { addDays, normalizeBase, resolveBilling, type SituacaoBase } from '../bi
 import { env } from '../config.js'
 import { clienteFotoUrl, hasClienteFoto, readClienteFoto } from '../cliente-foto.js'
 import { readUsuarioFoto, usuarioFotoUrl } from '../usuario-foto.js'
+import { aprendizado } from '../aprendizado/instancia.js'
+import { registrarRotasAprendizado } from '../aprendizado/routes.js'
 
 const STATUS_MSG_DEFAULT: Record<string, string> = {
   novo: 'Recebemos seu pedido e já vamos preparar!',
@@ -266,6 +268,14 @@ async function encerrarConversa(empresaId: string, id: string, aviso = true) {
 }
 
 export async function registerPanelRoutes(app: FastifyInstance) {
+  registrarRotasAprendizado(app, {
+    prisma,
+    aprendizado,
+    preHandler: [requireEmpresa],
+    getEmpresaId: (req) => req.empresaId,
+  })
+  aprendizado.iniciarAgendador()
+
   await registerAuthRoutes(app)
 
   app.get('/api/empresas', { preHandler: [requireAuth] }, async (req, reply) => {

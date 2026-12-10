@@ -15,7 +15,7 @@ import {
   type SmartQuizResposta,
 } from './order-context.js'
 import { matchCatalogFromText, parseTamanhoFromText, tamanhoLabels } from './catalog-match.js'
-import { matchEnqueteOption } from './automacao-fluxo.js'
+import { matchEnqueteOption, readAutoCtx } from './automacao-fluxo.js'
 import { statusLoja } from './store-status.js'
 import type { TenantSnap } from './tenant-cache.js'
 import { sendButtons, sendList, sendText } from './wa-ui.js'
@@ -379,6 +379,62 @@ async function askSmartQuiz(
   }
 }
 
+/** Se o quiz reiniciou sem limpar, fica só o último ciclo (1ª pergunta → fim). */
+export function respostasUltimoCiclo(
+  respostas: SmartQuizResposta[],
+): SmartQuizResposta[] {
+  if (respostas.length < 2) return respostas
+  const first = respostas[0]?.pergunta
+  if (!first) return respostas
+  let lastStart = 0
+  for (let i = 1; i < respostas.length; i++) {
+    if (respostas[i]?.pergunta === first) lastStart = i
+  }
+  return lastStart > 0 ? respostas.slice(lastStart) : respostas
+}
+
+/** Ao re-responder a mesma pergunta, descarta o trecho antigo a partir dela. */
+export function appendQuizResposta(
+  prev: SmartQuizResposta[],
+  next: SmartQuizResposta,
+): SmartQuizResposta[] {
+  const cut = prev.findIndex((r) => r.pergunta === next.pergunta)
+  return [...(cut >= 0 ? prev.slice(0, cut) : prev), next]
+}
+
+/** Observações: uma linha por pergunta — re-responder substitui a anterior. */
+export function appendObservacaoLinha(
+  prev: string | undefined,
+  pergunta: string,
+  resposta: string,
+): string {
+  const p = pergunta.trim().slice(0, 80) || 'Resposta'
+  const prefix = `${p}:`
+  const linha = `${prefix} ${resposta.trim()}`.slice(0, 300)
+  const kept = (prev || '')
+    .split(/\n/)
+    .map((l) => l.trim())
+    .filter((l) => l && !l.startsWith(prefix))
+  return [...kept, linha].join('\n').slice(0, 2000)
+}
+
+/** Remove duplicatas "Pergunta: …" mantendo a última de cada prefixo. */
+export function dedupeObsPorPergunta(obs: string | undefined): string {
+  const lines = (obs || '')
+    .split(/\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+  const last = new Map<string, string>()
+  const order: string[] = []
+  for (const line of lines) {
+    const idx = line.indexOf(':')
+    const prefix = idx >= 0 ? line.slice(0, idx + 1) : line
+    if (!last.has(prefix)) order.push(prefix)
+    last.set(prefix, line)
+  }
+  return order.map((p) => last.get(p)!).join('\n')
+}
+
 async function advanceSmartQuiz(
   tenant: TenantSnap,
   to: string,
@@ -394,15 +450,21 @@ async function advanceSmartQuiz(
     await sendText(tenant, to, 'Opção inválida. Escolha um dos botões.')
     return
   }
-  ctx.smartQuizRespostas = [
-    ...(ctx.smartQuizRespostas || []),
-    {
-      pergunta: q.texto,
-      resposta: opt.texto,
-      valorCentavos: opt.valorCentavos ?? null,
-      opProximo: opt.opProximo ?? null,
-    },
-  ]
+  // Mesma pergunta de novo = recomeçou esse passo (corta o ciclo antigo daí pra frente).
+  // Não zerar no qi===0: a automação encadeia vários "Iniciar pedido" com 1 pergunta cada.
+  const prevResp = ctx.smartQuizRespostas || []
+  const cut = prevResp.findIndex((r) => r.pergunta === q.texto)
+  // Recomeçou o pedido do início → zera observação livre antiga
+  if (cut === 0) {
+    ctx.respostaLivre = undefined
+    ctx.observacoes = undefined
+  }
+  ctx.smartQuizRespostas = appendQuizResposta(prevResp, {
+    pergunta: q.texto,
+    resposta: opt.texto,
+    valorCentavos: opt.valorCentavos ?? null,
+    opProximo: opt.opProximo ?? null,
+  })
   // Porto da opção só desvia DEPOIS da última pergunta — senão o 2º sabor nunca aparece.
   if (opt.nextStepId) ctx.smartQuizPendingBranch = opt.nextStepId
 
@@ -449,7 +511,7 @@ export async function beginSmartPedido(
   prompt?: string,
   seedText?: string,
   perguntas?: SmartQuizPergunta[],
-  carry?: OrderCtx,
+  _carry?: OrderCtx,
   automacaoId?: string,
 ) {
   const cfg = await getConfig(tenant.empresaId)
@@ -458,22 +520,27 @@ export async function beginSmartPedido(
     await sendText(tenant, to, st.msg)
     return
   }
-  const base =
-    carry?.fromSmartPedido
-      ? {
-          ...emptyOrderCtx(),
-          ...carry,
-          draft: { ...(carry.draft ?? {}), adicionais: carry.draft?.adicionais ?? [] },
-          itens: Array.isArray(carry.itens) ? carry.itens : [],
-          smartQuizRespostas: carry.smartQuizRespostas || [],
-        }
-      : emptyOrderCtx()
+  // Cadeia de vários "Iniciar pedido": preserva respostas. Itens velhos nunca.
+  // Pedido novo (sem respostas) começa limpo.
+  const base = emptyOrderCtx()
   base.fromSmartPedido = true
-  base.smartPrompt = (prompt || '').trim() || base.smartPrompt || DEFAULT_SMART_PROMPT
+  base.smartPrompt = (prompt || '').trim() || DEFAULT_SMART_PROMPT
   if (automacaoId) base.smartAutomacaoId = automacaoId
+  if (
+    _carry?.fromSmartPedido &&
+    (_carry.smartQuizRespostas?.length || _carry.observacoes || _carry.respostaLivre)
+  ) {
+    base.smartQuizRespostas = _carry.smartQuizRespostas || []
+    if (_carry.observacoes) base.observacoes = _carry.observacoes
+    if (_carry.respostaLivre) base.respostaLivre = _carry.respostaLivre
+    if (_carry.tipo) base.tipo = _carry.tipo
+    if (_carry.endereco) base.endereco = _carry.endereco
+    if (_carry.pagamento) base.pagamento = _carry.pagamento
+  }
 
   const seed = (seedText || '').trim()
-  if (seed && !(carry?.smartQuizRespostas?.length)) {
+  // Seed de catálogo só no 1º nó (ainda sem respostas do quiz encadeado)
+  if (seed && !(base.smartQuizRespostas?.length)) {
     const hit = await matchCatalogFromText(tenant.empresaId, seed)
     if (hit) {
       await applyCatalogHit(tenant, to, convId, base, hit)
@@ -494,7 +561,6 @@ export async function beginSmartPedido(
     base.smartQuiz = quiz
     base.smartQuizIdx = 0
     base.smartQuizPendingBranch = null
-    if (!carry?.fromSmartPedido) base.smartQuizRespostas = []
     await askSmartQuiz(tenant, to, convId, base, 0)
     return
   }
@@ -688,47 +754,109 @@ function tamanhoFromAnswers(ctx: OrderCtx): string {
 
 /** Monta itens a partir do carrinho / draft / respostas do quiz da automação. */
 function itensFromAutoCtx(ctx: OrderCtx): CartItem[] {
+  // Só o último ciclo do quiz — ciclos antigos na mesma conversa não somam.
+  const ciclo = respostasUltimoCiclo(ctx.smartQuizRespostas || [])
+  const tam = tamanhoFromAnswers({ ...ctx, smartQuizRespostas: ciclo })
+  const doQuiz = foldQuizRespostasToItens(ciclo, tam)
+  if (doQuiz.length) return doQuiz
   if (ctx.itens.length) return ctx.itens
   if (ctx.draft.nome && (ctx.draft.itemId || ctx.draft.precoUnitCentavos != null)) {
     return [
       {
         itemId: ctx.draft.itemId || 'draft',
         nome: ctx.draft.nome,
-        tamanho: ctx.draft.tamanho || tamanhoFromAnswers(ctx),
+        tamanho: ctx.draft.tamanho || tam,
         quantidade: 1,
         precoUnitCentavos: ctx.draft.precoUnitCentavos ?? 0,
         adicionais: ctx.draft.adicionais || [],
       },
     ]
   }
-  const tam = tamanhoFromAnswers(ctx)
-  const respostas = ctx.smartQuizRespostas || []
-  return foldQuizRespostasToItens(respostas, tam)
+  return []
 }
 
 function quizObs(ctx: OrderCtx): string | null {
-  const quiz = (ctx.smartQuizRespostas || [])
+  const quiz = respostasUltimoCiclo(ctx.smartQuizRespostas || [])
     .map((r) => `${r.pergunta}: ${r.resposta}`)
     .join('\n')
-  const parts = [quiz, ctx.observacoes?.trim()].filter(Boolean)
+  // Uma linha por pergunta (última resposta livre vence)
+  const obs = dedupeObsPorPergunta(ctx.observacoes)
+  const parts = [quiz, obs].filter(Boolean)
   return parts.length ? parts.join('\n\n').slice(0, 2000) : null
+}
+
+/** Itens do pedido em texto (placeholder #{pedido}). */
+function pedidoTexto(ctx: OrderCtx): string {
+  if (!ctx.itens.length) return ''
+  return ctx.itens
+    .map((i) => {
+      const ads = i.adicionais.length
+        ? ` + ${i.adicionais.map((a) => a.nome).join(', ')}`
+        : ''
+      const tam = i.tamanho && i.tamanho !== '—' ? ` ${i.tamanho}` : ''
+      return `• ${i.quantidade}x ${i.nome}${tam}${ads} — ${formatBRL(lineTotal(i))}`
+    })
+    .join('\n')
+}
+
+/** Catálogo ativo em texto (placeholder #{catalogo}). */
+async function catalogoTexto(empresaId: string): Promise<string> {
+  const cats = await prisma.categoria.findMany({
+    where: { empresaId, ativa: true },
+    orderBy: { ordem: 'asc' },
+    include: {
+      itens: {
+        where: { ativo: true },
+        orderBy: { nome: 'asc' },
+        take: 40,
+      },
+    },
+  })
+  const blocks: string[] = []
+  for (const c of cats) {
+    if (!c.itens.length) continue
+    const lines = c.itens.map((it) => {
+      let precos: Record<string, number> = {}
+      try {
+        precos = JSON.parse(it.precosJson || '{}') as Record<string, number>
+      } catch {
+        precos = {}
+      }
+      const vals = Object.entries(precos)
+        .filter(([, v]) => typeof v === 'number' && v > 0)
+        .map(([t, v]) => `${t} ${formatBRL(v)}`)
+      const preco = vals.length ? vals.join(' · ') : ''
+      return preco ? `• ${it.nome} — ${preco}` : `• ${it.nome}`
+    })
+    blocks.push(`*${c.nome}*\n${lines.join('\n')}`)
+  }
+  return blocks.join('\n\n').slice(0, 3500)
 }
 
 function renderPedidoMsg(
   template: string,
-  vars: { numero: number; total: string; pix?: string; tempoMin?: number; tipo?: string },
+  vars: {
+    numero: number
+    total: string
+    pix?: string
+    tempoMin?: number
+    tipo?: string
+    resposta?: string
+    pedido?: string
+    site?: string
+    catalogo?: string
+  },
 ) {
   let body = template
     .replace(/#\{numero\}/gi, String(vars.numero))
     .replace(/#\{total\}/gi, vars.total)
     .replace(/#\{tempo\}/gi, vars.tempoMin != null ? String(vars.tempoMin) : '')
     .replace(/#\{tipo\}/gi, vars.tipo || '')
-  if (vars.pix && !body.includes(vars.pix)) {
-    // placeholder opcional
-    body = body.replace(/#\{pix\}/gi, vars.pix)
-  } else {
-    body = body.replace(/#\{pix\}/gi, vars.pix || '')
-  }
+    .replace(/#\{resposta\}/gi, vars.resposta || '')
+    .replace(/#\{pedido\}/gi, vars.pedido || '')
+    .replace(/#\{site\}/gi, vars.site || '')
+    .replace(/#\{catalogo\}/gi, vars.catalogo || '')
+    .replace(/#\{pix\}/gi, vars.pix || '')
   return body.trim()
 }
 
@@ -739,6 +867,7 @@ async function commitPedido(
   clienteId: string,
   ctx: OrderCtx,
   confirmMsg?: string,
+  respostaLivre?: string,
 ) {
   const cfg = await getConfig(tenant.empresaId)
   const last = await prisma.pedido.findFirst({
@@ -788,12 +917,18 @@ async function commitPedido(
 
   const custom = (confirmMsg || '').trim()
   if (custom) {
+    const livre = (respostaLivre || ctx.respostaLivre || '').trim()
+    const precisaCatalogo = /#\{catalogo\}/i.test(custom)
     let body = renderPedidoMsg(custom, {
       numero: pedido.numero,
       total: formatBRL(total),
-      pix: ctx.pagamento === 'pix' ? cfg?.chavePix || undefined : undefined,
+      pix: (cfg?.chavePix || '').trim() || undefined,
       tempoMin: ctx.tipo === 'entrega' ? ctx.tempoMin ?? undefined : undefined,
       tipo: ctx.tipo ?? 'retirada',
+      resposta: livre || undefined,
+      pedido: pedidoTexto(ctx) || undefined,
+      site: (cfg?.siteCardapioUrl || '').trim() || undefined,
+      catalogo: precisaCatalogo ? (await catalogoTexto(tenant.empresaId)) || undefined : undefined,
     })
     if (ctx.pagamento === 'pix' && cfg?.chavePix && !body.includes(cfg.chavePix)) {
       body += `\nPix copia e cola:\n${cfg.chavePix}`
@@ -849,15 +984,20 @@ export async function finalizePedidoFromAuto(
     return false
   }
   const obs = quizObs(ctx)
+  const respostaLivre =
+    (ctx.respostaLivre || '').trim() ||
+    readAutoCtx(conv.contextoJson)?.lastUserText?.trim() ||
+    ''
   const next: OrderCtx = {
     ...ctx,
     fromSmartPedido: true,
     itens,
     tipo: ctx.tipo ?? 'retirada',
     ...(obs ? { observacoes: obs } : {}),
+    respostaLivre: respostaLivre || undefined,
     taxaCentavos: ctx.taxaCentavos ?? 0,
   }
-  await commitPedido(tenant, to, convId, conv.clienteId, next, confirmMsg)
+  await commitPedido(tenant, to, convId, conv.clienteId, next, confirmMsg, respostaLivre)
   return true
 }
 

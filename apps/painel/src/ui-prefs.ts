@@ -40,7 +40,10 @@ export type UiPrefs = {
 
 const KEY = 'az_ui_prefs'
 const SOUND_KEY = 'az_ui_notif_sound'
+const PEDIDO_SOUND_KEY = 'az_pedido_alert_sound'
 const MAX_SOUND_BYTES = 260_000
+/** Áudio de pedido novo — um pouco maior (alerta da cozinha). */
+const MAX_PEDIDO_SOUND_BYTES = 800_000
 
 const DEFAULTS: UiPrefs = {
   darkMode: false,
@@ -319,4 +322,73 @@ export async function requestBrowserNotifPermission(): Promise<NotificationPermi
   if (Notification.permission === 'granted') return 'granted'
   if (Notification.permission === 'denied') return 'denied'
   return Notification.requestPermission()
+}
+
+export function hasPedidoAlertSound() {
+  return Boolean(localStorage.getItem(PEDIDO_SOUND_KEY))
+}
+
+export function clearPedidoAlertSound() {
+  localStorage.removeItem(PEDIDO_SOUND_KEY)
+}
+
+export async function setPedidoAlertSound(file: File): Promise<void> {
+  if (!file.type.startsWith('audio/')) throw new Error('Envie um arquivo de áudio (mp3, wav, ogg…)')
+  if (file.size > MAX_PEDIDO_SOUND_BYTES) {
+    throw new Error('Arquivo grande demais (máx. ~800 KB). Use um trecho curto e alto.')
+  }
+  const dataUrl = await new Promise<string>((resolve, reject) => {
+    const r = new FileReader()
+    r.onload = () => resolve(String(r.result || ''))
+    r.onerror = () => reject(new Error('Falha ao ler o arquivo'))
+    r.readAsDataURL(file)
+  })
+  if (!dataUrl.startsWith('data:audio/')) throw new Error('Áudio inválido')
+  localStorage.setItem(PEDIDO_SOUND_KEY, dataUrl)
+}
+
+function playLoudFallback() {
+  const Ctx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext
+  const ctx = new Ctx()
+  const now = ctx.currentTime
+  const blast = (freq: number, start: number, dur: number) => {
+    const o = ctx.createOscillator()
+    const g = ctx.createGain()
+    o.type = 'square'
+    o.connect(g)
+    g.connect(ctx.destination)
+    o.frequency.value = freq
+    g.gain.setValueAtTime(0.0001, now + start)
+    g.gain.exponentialRampToValueAtTime(0.55, now + start + 0.02)
+    g.gain.exponentialRampToValueAtTime(0.0001, now + start + dur)
+    o.start(now + start)
+    o.stop(now + start + dur + 0.02)
+  }
+  // Três rajadas altas — difícil de ignorar na cozinha
+  blast(980, 0, 0.22)
+  blast(980, 0.32, 0.22)
+  blast(1200, 0.64, 0.28)
+  setTimeout(() => {
+    void ctx.close()
+  }, 1200)
+}
+
+/** Alerta alto quando cai pedido novo no kanban. */
+export function playPedidoAlert() {
+  const prefs = loadUiPrefs()
+  if (isDndNow(prefs)) return
+  try {
+    const src = localStorage.getItem(PEDIDO_SOUND_KEY)
+    if (src) {
+      const audio = new Audio(src)
+      audio.volume = 1
+      void audio.play().catch(() => playLoudFallback())
+      return
+    }
+    playLoudFallback()
+  } catch {
+    /* ignore */
+  }
 }

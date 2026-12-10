@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
+import { playPedidoAlert } from '../ui-prefs'
 
 type Pedido = {
   id: string
@@ -25,32 +26,105 @@ const COLS: { key: string; title: string }[] = [
   { key: 'cancelado', title: 'Cancelado' },
 ]
 
+const STATUS_LABEL: Record<string, string> = {
+  novo: 'Recebido',
+  preparo: 'Em preparo',
+  saiu: 'Saiu para entrega',
+  pronto: 'Pronto para retirada',
+  entregue: 'Entregue',
+  cancelado: 'Cancelado',
+}
+
 function brl(c: number) {
   return (c / 100).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' })
 }
 
-function playBeep() {
-  try {
-    const ctx = new AudioContext()
-    const o = ctx.createOscillator()
-    const g = ctx.createGain()
-    o.connect(g)
-    g.connect(ctx.destination)
-    o.frequency.value = 880
-    g.gain.value = 0.05
-    o.start()
-    setTimeout(() => {
-      o.stop()
-      ctx.close()
-    }, 180)
-  } catch {
-    /* ignore */
-  }
+function tipoLabel(tipo: string) {
+  if (tipo === 'entrega') return 'Entrega'
+  if (tipo === 'retirada') return 'Retirada'
+  return tipo
+}
+
+/** Notinha térmica estilo iFood (80 mm). */
+function Notinha({
+  p,
+  variant = 'detail',
+}: {
+  p: Pedido
+  variant?: 'compact' | 'detail' | 'print'
+}) {
+  const compact = variant === 'compact'
+  const print = variant === 'print' || variant === 'detail'
+  const when = new Date(p.createdAt).toLocaleString('pt-BR', {
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  })
+
+  return (
+    <div className={`notinha notinha-${variant}`}>
+      <div className="notinha-brand">PEDIDO</div>
+      <div className="notinha-num">#{p.numero}</div>
+      {print && <div className="notinha-meta">{when}</div>}
+      <div className="notinha-dash" aria-hidden />
+
+      <div className="notinha-block">
+        <div className="notinha-k">Cliente</div>
+        <div className="notinha-v">{p.cliente.nome || 'Sem nome'}</div>
+        {print && <div className="notinha-sub">{p.cliente.telefone}</div>}
+      </div>
+
+      <div className="notinha-block">
+        <div className="notinha-k">{tipoLabel(p.tipo)}</div>
+        {p.enderecoTexto ? <div className="notinha-v">{p.enderecoTexto}</div> : null}
+        <div className="notinha-sub">{STATUS_LABEL[p.status] || p.status}</div>
+      </div>
+
+      <div className="notinha-dash" aria-hidden />
+
+      <ul className="notinha-itens">
+        {p.itens.map((i, idx) => (
+          <li key={idx}>
+            <div className="notinha-item-row">
+              <span className="notinha-item-main">
+                <strong>{i.quantidade}x</strong> {i.nome}
+              </span>
+              {print && (
+                <span className="notinha-item-price">{brl(i.precoUnitCentavos * i.quantidade)}</span>
+              )}
+            </div>
+            {i.tamanho ? <div className="notinha-item-sub">{i.tamanho}</div> : null}
+          </li>
+        ))}
+      </ul>
+
+      {p.observacoes && (
+        <>
+          <div className="notinha-dash" aria-hidden />
+          <div className="notinha-block">
+            <div className="notinha-k">Observações</div>
+            <div className={`notinha-v${compact ? ' notinha-clamp' : ''}`}>{p.observacoes}</div>
+          </div>
+        </>
+      )}
+
+      <div className="notinha-dash" aria-hidden />
+      <div className="notinha-total">
+        <span>Total</span>
+        <strong>{brl(p.totalCentavos)}</strong>
+      </div>
+      {print && <div className="notinha-pay">Pagamento: {p.pagamento || '—'}</div>}
+      {variant === 'print' && <div className="notinha-foot">*** fim do pedido ***</div>}
+    </div>
+  )
 }
 
 export function PedidosPage() {
   const [pedidos, setPedidos] = useState<Pedido[]>([])
   const [erro, setErro] = useState('')
+  const [openId, setOpenId] = useState<string | null>(null)
   const [printId, setPrintId] = useState<string | null>(null)
   const known = useRef<Set<string>>(new Set())
   const primed = useRef(false)
@@ -60,7 +134,7 @@ export function PedidosPage() {
       const list = await api<Pedido[]>('/api/pedidos')
       if (primed.current) {
         for (const p of list) {
-          if (p.status === 'novo' && !known.current.has(p.id)) playBeep()
+          if (p.status === 'novo' && !known.current.has(p.id)) playPedidoAlert()
         }
       }
       known.current = new Set(list.map((p) => p.id))
@@ -78,6 +152,18 @@ export function PedidosPage() {
     return () => clearInterval(t)
   }, [])
 
+  useEffect(() => {
+    if (!openId && !printId) return
+    function onKey(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        setPrintId(null)
+        setOpenId(null)
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [openId, printId])
+
   async function marcarLido(id: string) {
     const p = pedidos.find((x) => x.id === id)
     if (!p || p.lidoEm) return
@@ -94,6 +180,18 @@ export function PedidosPage() {
     }
   }
 
+  async function openPedido(id: string) {
+    setPrintId(null)
+    setOpenId(id)
+    await marcarLido(id)
+  }
+
+  async function openPrintPreview(id: string) {
+    setOpenId(null)
+    setPrintId(id)
+    await marcarLido(id)
+  }
+
   async function setStatus(id: string, status: string) {
     await marcarLido(id)
     await api(`/api/pedidos/${id}/status`, {
@@ -107,6 +205,8 @@ export function PedidosPage() {
     if (!confirm(`Excluir o pedido #${p.numero}?`)) return
     try {
       await api(`/api/pedidos/${p.id}`, { method: 'DELETE' })
+      if (openId === p.id) setOpenId(null)
+      if (printId === p.id) setPrintId(null)
       await load(true)
     } catch (e) {
       setErro(e instanceof Error ? e.message : 'Erro')
@@ -124,14 +224,20 @@ export function PedidosPage() {
     return map
   }, [pedidos])
 
-  const printing = pedidos.find((p) => p.id === printId)
+  const open = pedidos.find((p) => p.id === openId) ?? null
+  const printing = pedidos.find((p) => p.id === printId) ?? null
+  const openCol = open
+    ? open.status === 'pronto'
+      ? 'saiu'
+      : open.status
+    : null
 
   return (
     <div>
       <div className="topbar no-print">
         <div>
           <EditableStoreTitle field="pedidosTitulo" defaultLabel="Pedidos" />
-          <p className="muted">Atualiza a cada 5s. Som em pedido novo. Ponto neon = não lido.</p>
+          <p className="muted">Atualiza a cada 5s. Clique no card para abrir. Imprimir mostra o preview.</p>
         </div>
         <button className="btn secondary" type="button" onClick={() => load()}>
           Atualizar
@@ -149,37 +255,24 @@ export function PedidosPage() {
               const unread = !p.lidoEm
               return (
                 <div
-                  className={`ticket${unread ? ' ticket-unread' : ''}`}
+                  className={`ticket ticket-notinha${unread ? ' ticket-unread' : ''}`}
                   key={p.id}
-                  onClick={() => void marcarLido(p.id)}
+                  onClick={() => void openPedido(p.id)}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' || e.key === ' ') void marcarLido(p.id)
+                    if (e.key === 'Enter' || e.key === ' ') void openPedido(p.id)
                   }}
                   role="button"
                   tabIndex={0}
                 >
-                  <div className="ticket-head">
-                    <strong>
-                      #{p.numero} — {brl(p.totalCentavos)}
-                    </strong>
-                    {unread && (
-                      <span
-                        className="ticket-neon-dot"
-                        title="Não lido — clique para marcar como lido"
-                        aria-label="Pedido não lido"
-                      />
-                    )}
-                  </div>
-                  <div className="muted">
-                    {p.cliente.nome || p.cliente.telefone} · {p.tipo}
-                  </div>
-                  <div className="muted">{p.itens.map((i) => `${i.quantidade}x ${i.nome}`).join(', ')}</div>
-                  {p.observacoes && (
-                    <div className="muted ticket-obs" title={p.observacoes}>
-                      {p.observacoes.split('\n').slice(0, 3).join(' · ')}
-                    </div>
+                  {unread && (
+                    <span
+                      className="ticket-neon-dot ticket-neon-float"
+                      title="Não lido"
+                      aria-label="Pedido não lido"
+                    />
                   )}
-                  <div className="row" style={{ marginTop: 8 }} onClick={(e) => e.stopPropagation()}>
+                  <Notinha p={p} variant="compact" />
+                  <div className="ticket-actions" onClick={(e) => e.stopPropagation()}>
                     {col.key === 'novo' && (
                       <button className="btn" type="button" onClick={() => setStatus(p.id, 'preparo')}>
                         Preparar
@@ -205,23 +298,26 @@ export function PedidosPage() {
                       </button>
                     )}
                     <button
-                      className="btn secondary"
+                      className="btn secondary ticket-print"
                       type="button"
-                      onClick={() => {
-                        void marcarLido(p.id)
-                        setPrintId(p.id)
-                      }}
+                      title="Preview de impressão"
+                      aria-label={`Imprimir pedido #${p.numero}`}
+                      onClick={() => void openPrintPreview(p.id)}
                     >
-                      Imprimir
+                      <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
+                        <path
+                          fill="currentColor"
+                          d="M18 3H6a1 1 0 0 0-1 1v4h2V5h10v3h2V4a1 1 0 0 0-1-1zm1 7H5a3 3 0 0 0-3 3v4a1 1 0 0 0 1 1h3v3a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1v-3h3a1 1 0 0 0 1-1v-4a3 3 0 0 0-3-3zM16 19H8v-4h8v4zm3-6a1 1 0 1 1 0-2 1 1 0 0 1 0 2z"
+                        />
+                      </svg>
                     </button>
                     {(col.key === 'entregue' || col.key === 'cancelado') && (
                       <button
-                        className="btn-ghost danger-text"
+                        className="btn-ghost danger-text ticket-print"
                         type="button"
                         title={`Excluir pedido #${p.numero}`}
                         aria-label={`Excluir pedido #${p.numero}`}
                         onClick={() => void excluir(p)}
-                        style={{ padding: '6px 8px', lineHeight: 0 }}
                       >
                         <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
                           <path
@@ -239,49 +335,101 @@ export function PedidosPage() {
         ))}
       </div>
 
-      {printing && (
-        <div className="comanda card">
-          <h3>Comanda #{printing.numero}</h3>
-          <p>
-            {new Date(printing.createdAt).toLocaleString('pt-BR')}
-            <br />
-            {printing.cliente.nome || 'Cliente'} — {printing.cliente.telefone}
-            <br />
-            {printing.tipo.toUpperCase()}
-            {printing.enderecoTexto ? ` — ${printing.enderecoTexto}` : ''}
-          </p>
-          <ul>
-            {printing.itens.map((i, idx) => (
-              <li key={idx}>
-                {i.quantidade}x {i.nome} {i.tamanho} — {brl(i.precoUnitCentavos * i.quantidade)}
-              </li>
-            ))}
-          </ul>
-          <p>
-            <strong>Total {brl(printing.totalCentavos)}</strong>
-            <br />
-            Pagamento: {printing.pagamento || '-'}
-            {printing.observacoes ? (
-              <>
-                <br />
-                Obs: {printing.observacoes}
-              </>
-            ) : null}
-          </p>
-          <div className="row no-print">
-            <button
-              className="btn"
-              type="button"
-              onClick={() => {
-                window.print()
-              }}
-            >
-              Imprimir 80 mm
-            </button>
-            <button className="btn secondary" type="button" onClick={() => setPrintId(null)}>
-              Fechar
-            </button>
+      {open && (
+        <div
+          className="notinha-backdrop no-print"
+          onClick={() => setOpenId(null)}
+          role="presentation"
+        >
+          <div
+            className="notinha-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Pedido #${open.numero}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="notinha-sheet">
+              <Notinha p={open} variant="detail" />
+            </div>
+            <div className="notinha-modal-actions">
+              {openCol === 'novo' && (
+                <button className="btn" type="button" onClick={() => void setStatus(open.id, 'preparo')}>
+                  Preparar
+                </button>
+              )}
+              {openCol === 'preparo' && (
+                <button
+                  className="btn"
+                  type="button"
+                  onClick={() => void setStatus(open.id, open.tipo === 'entrega' ? 'saiu' : 'pronto')}
+                >
+                  {open.tipo === 'entrega' ? 'Saiu' : 'Pronto'}
+                </button>
+              )}
+              {(openCol === 'saiu' || open.status === 'pronto') && (
+                <button className="btn" type="button" onClick={() => void setStatus(open.id, 'entregue')}>
+                  Entregue
+                </button>
+              )}
+              {open.status !== 'cancelado' && open.status !== 'entregue' && (
+                <button className="btn danger" type="button" onClick={() => void setStatus(open.id, 'cancelado')}>
+                  Cancelar
+                </button>
+              )}
+              <button className="btn secondary" type="button" onClick={() => void openPrintPreview(open.id)}>
+                Imprimir
+              </button>
+              <button className="btn secondary" type="button" onClick={() => setOpenId(null)}>
+                Fechar
+              </button>
+            </div>
           </div>
+        </div>
+      )}
+
+      {printing && (
+        <div
+          className="notinha-backdrop notinha-preview-backdrop no-print"
+          onClick={() => setPrintId(null)}
+          role="presentation"
+        >
+          <div
+            className="notinha-preview-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label={`Preview impressão pedido #${printing.numero}`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="notinha-preview-head">
+              <strong>Preview da impressão</strong>
+              <span className="muted">Bobina 80 mm · igual à notinha impressa</span>
+            </div>
+            <div className="notinha-preview-stage">
+              <div className="notinha-roll">
+                <Notinha p={printing} variant="print" />
+              </div>
+            </div>
+            <div className="notinha-modal-actions">
+              <button
+                className="btn"
+                type="button"
+                onClick={() => {
+                  window.print()
+                }}
+              >
+                Confirmar impressão
+              </button>
+              <button className="btn secondary" type="button" onClick={() => setPrintId(null)}>
+                Cancelar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {printing && (
+        <div className="notinha-print-only" aria-hidden>
+          <Notinha p={printing} variant="print" />
         </div>
       )}
     </div>

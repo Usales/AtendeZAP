@@ -402,3 +402,74 @@ model SuporteMsg {
 
   @@index([empresaId, createdAt])
 }
+
+// ============================================================
+// APRENDIZADO — tabelas novas (sem relações com models existentes)
+// Destino = ramo (IntentRamo) de um passo `intencao` de uma Automacao
+// ============================================================
+
+model FraseAprendida {
+  id          Int      @id @default(autoincrement())
+  empresaId   String
+  automacaoId String
+  stepId      String
+  ramoId      String
+  texto       String // normalizado com normalizeIntentText
+  origem      String   @default("manual") // manual | sugerida | auto
+  ativa       Boolean  @default(true)
+  usos        Int      @default(0) // quantas vezes foi a razão do casamento
+  criadaEm    DateTime @default(now())
+
+  @@index([empresaId, ativa])
+  @@index([empresaId, automacaoId, stepId, ramoId])
+}
+
+model MensagemNaoEntendida {
+  id                 Int      @id @default(autoincrement())
+  empresaId          String
+  conversaId         String?
+  texto              String
+  textoNormalizado   String
+  origem             String   @default("global") // global (onUnknown) | intencao (falha dentro do nó)
+  automacaoId        String? // onde falhou (origem = intencao)
+  stepId             String?
+  destinoAutomacaoId String? // ramo em que o cliente caiu logo depois
+  destinoStepId      String?
+  destinoRamoId      String?
+  processada         Boolean  @default(false)
+  criadaEm           DateTime @default(now())
+
+  @@index([empresaId, criadaEm])
+  @@index([empresaId, conversaId, criadaEm])
+  @@index([textoNormalizado])
+}
+
+model SugestaoFrase {
+  id               Int      @id @default(autoincrement())
+  empresaId        String
+  textoNormalizado String // chave de agrupamento
+  textoSugerido    String // versão enxuta que será gravada (editável na aprovação)
+  ocorrencias      Int      @default(0)
+  automacaoId      String?
+  stepId           String?
+  ramoId           String?
+  destinoLabel     String? // "Automação › passo › ramo"
+  confianca        Float    @default(0)
+  status           String   @default("pendente") // pendente | aprovada | rejeitada | auto
+  fraseId          Int?
+  criadaEm         DateTime @default(now())
+  atualizadaEm     DateTime @updatedAt
+
+  @@unique([empresaId, textoNormalizado])
+  @@index([empresaId, status])
+}
+
+model MetricaDia {
+  id        Int    @id @default(autoincrement())
+  empresaId String
+  data      String // YYYY-MM-DD (America/Sao_Paulo)
+  falhas    Int    @default(0) // mensagens que o bot não entendeu
+  resgates  Int    @default(0) // casamentos que só aconteceram graças a frase aprendida
+
+  @@unique([empresaId, data])
+}

@@ -4,6 +4,7 @@ export type StepTipo =
   | 'whatsapp'
   | 'mensagem'
   | 'enquete'
+  | 'pergunta_livre'
   | 'digitando'
   | 'espera'
   | 'encerrar'
@@ -94,6 +95,7 @@ const TIPOS = new Set<string>([
   'whatsapp',
   'mensagem',
   'enquete',
+  'pergunta_livre',
   'digitando',
   'espera',
   'encerrar',

@@ -10,6 +10,7 @@ import { AutomacaoPage } from './pages/Automacao'
 import { MontarAutomacaoPage } from './pages/MontarAutomacao'
 import { EmpresasPage } from './pages/Empresas'
 import { ClientesPage } from './pages/Clientes'
+import { AprendizadoPage } from './pages/Aprendizado'
 import { ConversasPage } from './pages/Conversas'
 import { DashboardPage } from './pages/Dashboard'
 import { CampanhasPage } from './pages/Campanhas'
@@ -66,6 +67,9 @@ const I = {
   // headphones
   support:
     'M12 1a9 9 0 0 0-9 9v5a3 3 0 0 0 3 3h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H5v-1a7 7 0 0 1 14 0v1h-2a2 2 0 0 0-2 2v3a2 2 0 0 0 2 2h1a3 3 0 0 0 3-3v-5a9 9 0 0 0-9-9z',
+  // lightbulb / aprendizado
+  learn:
+    'M9 21c0 .55.45 1 1 1h4c.55 0 1-.45 1-1v-1H9v1zm3-19C8.14 2 5 5.14 5 9c0 2.38 1.19 4.47 3 5.74V17c0 .55.45 1 1 1h6c.55 0 1-.45 1-1v-2.26c1.81-1.27 3-3.36 3-5.74 0-3.86-3.14-7-7-7z',
 }
 
 function Shell({ children }: { children: ReactNode }) {
@@ -422,6 +426,10 @@ function Shell({ children }: { children: ReactNode }) {
               </NavLink>
             </>
           )}
+          <NavLink to="/aprendizado" className={linkClass} title="Aprendizado">
+            <Icon d={I.learn} />
+            <span className="rail-label">Aprendizado</span>
+          </NavLink>
         </nav>
 
         <div className="rail-foot">
@@ -514,6 +522,7 @@ export function App() {
       <Route path="/preferencias" element={<Private><PreferenciasPage /></Private>} />
       <Route path="/empresas" element={<Private><EmpresasPage /></Private>} />
       <Route path="/clientes" element={<Private><ClientesPage /></Private>} />
+      <Route path="/aprendizado" element={<Private><AprendizadoPage /></Private>} />
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   )

@@ -63,13 +63,21 @@ export async function buildApp() {
     reply.header('X-Content-Type-Options', 'nosniff')
     reply.header('X-Frame-Options', 'DENY')
     reply.header('Referrer-Policy', 'strict-origin-when-cross-origin')
-    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
+    reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(self)')
     if (env.isProd) {
       reply.header('Strict-Transport-Security', 'max-age=31536000; includeSubDomains')
     }
     reply.header(
       'Content-Security-Policy',
-      "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; script-src 'self'; connect-src 'self'; frame-ancestors 'none'",
+      [
+        "default-src 'self'",
+        "img-src 'self' data: blob: https://*.tile.openstreetmap.org",
+        "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+        "font-src 'self' https://fonts.gstatic.com data:",
+        "script-src 'self'",
+        "connect-src 'self' https://nominatim.openstreetmap.org",
+        "frame-ancestors 'none'",
+      ].join('; '),
     )
     return payload
   })
