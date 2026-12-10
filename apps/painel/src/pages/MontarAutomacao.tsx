@@ -40,6 +40,12 @@ type IntentRamo = {
 
 type PrecoOpProximo = 'somar' | 'subtrair' | 'multiplicar' | 'dividir'
 
+type EnqueteOpcao = {
+  id: string
+  texto: string
+  nextStepId: string | null
+}
+
 type PedidoOpcao = {
   id: string
   texto: string
@@ -69,7 +75,7 @@ type Step = {
   id: string
   tipo: StepTipo
   texto: string
-  opcoes: string[]
+  opcoes: EnqueteOpcao[]
   delayMs: number
   digitando: boolean
   ramos: IntentRamo[]
@@ -83,6 +89,27 @@ type Step = {
   x: number
   y: number
   outPort: OutPort
+}
+
+function emptyEnqueteOpcao(texto = ''): EnqueteOpcao {
+  return { id: uid(), texto, nextStepId: null }
+}
+
+function parseEnqueteOpcao(raw: unknown): EnqueteOpcao | null {
+  if (typeof raw === 'string') {
+    const texto = raw.trim().slice(0, 120)
+    if (!texto) return null
+    return emptyEnqueteOpcao(texto)
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  const texto = String(o.texto ?? o.label ?? o.title ?? '').trim().slice(0, 120)
+  if (!texto && !o.id) return null
+  return {
+    id: String(o.id || uid()),
+    texto,
+    nextStepId: o.nextStepId ? String(o.nextStepId) : null,
+  }
 }
 
 function syncNextIds(ids: string[], steps: Step[]): { nextStepIds: string[]; nextStepId: string | null } {
@@ -398,7 +425,9 @@ function parseFluxo(raw: string): Step[] {
           id: String(s.id || uid()),
           tipo: (ok.has(s.tipo as StepTipo) ? s.tipo : 'mensagem') as StepTipo,
           texto: String(s.texto ?? ''),
-          opcoes: Array.isArray(s.opcoes) ? s.opcoes.map(String) : [],
+          opcoes: Array.isArray(s.opcoes)
+            ? s.opcoes.map(parseEnqueteOpcao).filter((x): x is EnqueteOpcao => Boolean(x))
+            : [],
           delayMs: Math.max(0, Number(s.delayMs) || 0),
           digitando: Boolean(s.digitando),
           ramos: Array.isArray(s.ramos)
@@ -479,7 +508,11 @@ function defaultStep(tipo: StepTipo, x: number, y: number): Step {
       return {
         ...base,
         texto: 'Escolha uma opção:',
-        opcoes: ['Ver cardápio', 'Fazer pedido', 'Falar com atendente'],
+        opcoes: [
+          emptyEnqueteOpcao('Ver cardápio'),
+          emptyEnqueteOpcao('Fazer pedido'),
+          emptyEnqueteOpcao('Falar com atendente'),
+        ],
         digitando: true,
         delayMs: 700,
       }
@@ -533,7 +566,7 @@ type Edge = {
   fromId: string
   toId: string
   label?: string
-  kind: 'next' | 'ramo' | 'quiz'
+  kind: 'next' | 'ramo' | 'quiz' | 'enquete'
   ramoId?: string
   perguntaId?: string
   opcaoId?: string
@@ -586,6 +619,20 @@ function buildEdges(steps: Step[]): Edge[] {
         }
       }
     }
+    if (s.tipo === 'enquete') {
+      for (const op of s.opcoes) {
+        if (op.nextStepId && ids.has(op.nextStepId)) {
+          edges.push({
+            key: `${s.id}:enq:${op.id}>${op.nextStepId}`,
+            fromId: s.id,
+            toId: op.nextStepId,
+            label: op.texto.slice(0, 24),
+            kind: 'enquete',
+            opcaoId: op.id,
+          })
+        }
+      }
+    }
   }
   return edges
 }
@@ -600,6 +647,7 @@ function edgeFrom(
   portPos: Record<string, { x: number; y: number }>,
   ramoId?: string,
   quizKey?: string,
+  enqueteOpcaoId?: string,
 ) {
   if (kind === 'ramo' && ramoId) {
     const hit = portPos[`${s.id}:ramo:${ramoId}`]
@@ -607,6 +655,10 @@ function edgeFrom(
   }
   if (kind === 'quiz' && quizKey) {
     const hit = portPos[`${s.id}:quiz:${quizKey}`]
+    if (hit) return hit
+  }
+  if (kind === 'enquete' && enqueteOpcaoId) {
+    const hit = portPos[`${s.id}:enq:${enqueteOpcaoId}`]
     if (hit) return hit
   }
   const hit = portPos[`${s.id}:out`]
@@ -664,7 +716,7 @@ export function MontarAutomacaoPage() {
     ramoId?: string
     perguntaId?: string
     opcaoId?: string
-    kind: 'next' | 'ramo' | 'quiz' | 'all'
+    kind: 'next' | 'ramo' | 'quiz' | 'enquete' | 'all'
   } | null>(null)
   const dragRef = useRef<{
     mode: 'node' | 'pan'
@@ -857,6 +909,10 @@ export function MontarAutomacaoPage() {
               nextStepId: o.nextStepId === stepId ? null : o.nextStepId,
             })),
           })),
+          opcoes: s.opcoes.map((o) => ({
+            ...o,
+            nextStepId: o.nextStepId === stepId ? null : o.nextStepId,
+          })),
         }
       })
     })
@@ -875,6 +931,7 @@ export function MontarAutomacaoPage() {
       x: src.x + 36,
       y: src.y + 36,
       ramos: src.ramos.map((r) => ({ ...r, id: uid() })),
+      opcoes: src.opcoes.map((o) => ({ ...o, id: uid() })),
       perguntas: src.perguntas.map((p) => ({
         ...p,
         id: uid(),
@@ -913,6 +970,7 @@ export function MontarAutomacaoPage() {
             ...s,
             ...syncNextIds(nextIds, prev),
             ramos: s.ramos.map((r) => ({ ...r, nextStepId: toId })),
+            opcoes: s.opcoes.map((o) => ({ ...o, nextStepId: toId })),
             perguntas: s.perguntas.map((p) => ({
               ...p,
               opcoes: p.opcoes.map((o) => ({ ...o, nextStepId: toId })),
@@ -946,6 +1004,14 @@ export function MontarAutomacaoPage() {
                       o.id === linking.opcaoId ? { ...o, nextStepId: toId } : o,
                     ),
                   },
+            ),
+          }
+        }
+        if (linking.kind === 'enquete') {
+          return {
+            ...s,
+            opcoes: s.opcoes.map((o) =>
+              o.id === linking.opcaoId ? { ...o, nextStepId: toId } : o,
             ),
           }
         }
@@ -987,6 +1053,14 @@ export function MontarAutomacaoPage() {
                       o.id === edge.opcaoId ? { ...o, nextStepId: null } : o,
                     ),
                   },
+            ),
+          }
+        }
+        if (edge.kind === 'enquete') {
+          return {
+            ...s,
+            opcoes: s.opcoes.map((o) =>
+              o.id === edge.opcaoId ? { ...o, nextStepId: null } : o,
             ),
           }
         }
@@ -1093,7 +1167,7 @@ export function MontarAutomacaoPage() {
 
   function beginLink(
     fromId: string,
-    kind: 'next' | 'ramo' | 'quiz' | 'all',
+    kind: 'next' | 'ramo' | 'quiz' | 'enquete' | 'all',
     ramoId?: string,
     perguntaId?: string,
     opcaoId?: string,
@@ -1163,7 +1237,13 @@ export function MontarAutomacaoPage() {
     try {
       const snapshot = structuredClone(steps).map((st) => {
         if (st.tipo === 'enquete') {
-          return { ...st, opcoes: st.opcoes.map((o) => o.trim()).filter(Boolean).slice(0, 10) }
+          return {
+            ...st,
+            opcoes: st.opcoes
+              .map((o) => ({ ...o, texto: o.texto.trim() }))
+              .filter((o) => o.texto)
+              .slice(0, 10),
+          }
         }
         if (st.tipo === 'acao' && st.acao === 'pedido') {
           return {
@@ -1299,7 +1379,7 @@ export function MontarAutomacaoPage() {
                     e.kind === 'quiz' && e.perguntaId && e.opcaoId
                       ? `${e.perguntaId}:${e.opcaoId}`
                       : undefined
-                  const p1 = edgeFrom(a, e.kind, portPos, e.ramoId, quizKey)
+                  const p1 = edgeFrom(a, e.kind, portPos, e.ramoId, quizKey, e.opcaoId)
                   const p2 = edgeTo(b, portPos)
                   const mid = edgeMid(p1, p2)
                   return (
@@ -1324,7 +1404,7 @@ export function MontarAutomacaoPage() {
                     ? `${e.perguntaId}:${e.opcaoId}`
                     : undefined
                 const mid = edgeMid(
-                  edgeFrom(a, e.kind, portPos, e.ramoId, quizKey),
+                  edgeFrom(a, e.kind, portPos, e.ramoId, quizKey, e.opcaoId),
                   edgeTo(b, portPos),
                 )
                 return (
@@ -1599,22 +1679,24 @@ export function MontarAutomacaoPage() {
                                 className="btn secondary"
                                 disabled={s.opcoes.length >= 10}
                                 onClick={() =>
-                                  patchStep(s.id, { opcoes: [...s.opcoes, ''].slice(0, 10) })
+                                  patchStep(s.id, {
+                                    opcoes: [...s.opcoes, emptyEnqueteOpcao()].slice(0, 10),
+                                  })
                                 }
                               >
                                 + Opção
                               </button>
                             </div>
                             {s.opcoes.map((opt, oi) => (
-                              <div key={oi} className="n8n-opcao">
+                              <div key={opt.id} className="n8n-opcao">
                                 <label>
                                   Opção {oi + 1}
                                   <textarea
                                     rows={2}
-                                    value={opt}
+                                    value={opt.texto}
                                     onChange={(e) => {
                                       const next = s.opcoes.slice()
-                                      next[oi] = e.target.value
+                                      next[oi] = { ...opt, texto: e.target.value }
                                       patchStep(s.id, { opcoes: next })
                                     }}
                                   />
@@ -1634,6 +1716,16 @@ export function MontarAutomacaoPage() {
                                     <path fill="currentColor" d={TRASH_PATH} />
                                   </svg>
                                 </button>
+                                <button
+                                  type="button"
+                                  className={`n8n-port n8n-quiz-port${linking?.fromId === s.id && linking.kind === 'all' ? ' is-link-all' : ''}`}
+                                  data-port-id={`${s.id}:enq:${opt.id}`}
+                                  title="Ligar esta opção ao próximo nó"
+                                  onClick={(e) => {
+                                    e.stopPropagation()
+                                    beginLink(s.id, 'enquete', undefined, undefined, opt.id)
+                                  }}
+                                />
                               </div>
                             ))}
                           </div>

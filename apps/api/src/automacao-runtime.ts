@@ -1,5 +1,6 @@
 import { prisma } from './db.js'
 import {
+  enqueteTitulos,
   entryStepId,
   matchComandoDiretoPrefix,
   matchEnqueteOption,
@@ -241,13 +242,14 @@ export async function resumeAutomacaoFromStep(
     if (step.tipo === 'enquete') {
       if (step.digitando) await sendBaileysTyping(tenant.empresaId, to, step.delayMs || 700)
       else if (step.delayMs > 0) await sleep(step.delayMs)
-      const opts = step.opcoes.length ? step.opcoes : ['Opção 1', 'Opção 2']
-      if (opts.length <= 3) {
+      const opts = enqueteTitulos(step.opcoes)
+      const titles = opts.length ? opts : ['Opção 1', 'Opção 2']
+      if (titles.length <= 3) {
         await sendButtons(
           tenant,
           to,
           step.texto || 'Escolha uma opção:',
-          opts.map((title, i) => ({ id: `auto_opt_${step!.id}_${i}`, title })),
+          titles.map((title, i) => ({ id: `auto_opt_${step!.id}_${i}`, title })),
         )
       } else {
         await sendList(
@@ -255,7 +257,7 @@ export async function resumeAutomacaoFromStep(
           to,
           step.texto || 'Escolha uma opção:',
           'Ver opções',
-          opts.map((title, i) => ({ id: `auto_opt_${step!.id}_${i}`, title })),
+          titles.map((title, i) => ({ id: `auto_opt_${step!.id}_${i}`, title })),
         )
       }
       const auto: AutoCtx = { automacaoId, waitingStepId: step.id, falhas: 0 }
@@ -457,7 +459,8 @@ export async function handleAutomacaoIncoming(
     if (m && m[1] === waiting.id) {
       const idx = Number(m[2])
       if (waiting.tipo === 'enquete' && idx >= 0 && idx < waiting.opcoes.length) {
-        const next = nextLinearStep(steps, waiting.id)
+        const branched = waiting.opcoes[idx]?.nextStepId || null
+        const next = branched || nextLinearStep(steps, waiting.id)?.id || null
         await resumeAutomacaoFromStep(
           hooks,
           tenant,
@@ -465,7 +468,7 @@ export async function handleAutomacaoIncoming(
           convId,
           writeAutoCtx(contextoJson, { ...auto, waitingStepId: null, falhas: 0 }),
           auto.automacaoId,
-          next?.id ?? null,
+          next,
         )
         return true
       }
@@ -484,7 +487,9 @@ export async function handleAutomacaoIncoming(
           ? 'Não consigo abrir áudio/imagem por aqui. Pode *escrever* a resposta?'
           : 'Não consigo abrir áudio/imagem por aqui. Pode escrever ou escolher uma das opções?'
       if (waiting.tipo === 'enquete' && waiting.opcoes.length) {
-        const lista = waiting.opcoes.map((o, i) => `${i + 1}. ${o}`).join('\n')
+        const lista = enqueteTitulos(waiting.opcoes)
+          .map((o, i) => `${i + 1}. ${o}`)
+          .join('\n')
         msg = `${msg}\n${lista}`
       }
       if (falhas >= 2) msg += '\n\nOu digite *atendente*.'
@@ -539,9 +544,11 @@ export async function handleAutomacaoIncoming(
   }
 
   if (waiting.tipo === 'enquete') {
-    const idx = matchEnqueteOption(userText, waiting.opcoes)
+    const titulos = enqueteTitulos(waiting.opcoes)
+    const idx = matchEnqueteOption(userText, titulos)
     if (idx >= 0) {
-      const next = nextLinearStep(steps, waiting.id)
+      const branched = waiting.opcoes[idx]?.nextStepId || null
+      const next = branched || nextLinearStep(steps, waiting.id)?.id || null
       await resumeAutomacaoFromStep(
         hooks,
         tenant,
@@ -549,7 +556,7 @@ export async function handleAutomacaoIncoming(
         convId,
         writeAutoCtx(contextoJson, { ...auto, waitingStepId: null, falhas: 0 }),
         auto.automacaoId,
-        next?.id ?? null,
+        next,
       )
       return true
     }
@@ -565,7 +572,7 @@ export async function handleAutomacaoIncoming(
     })
     const falhas = auto.falhas + 1
     await saveConvAuto(convId, contextoJson, { ...auto, falhas }, 'auto', falhas)
-    const lista = waiting.opcoes.map((o, i) => `${i + 1}. ${o}`).join('\n')
+    const lista = titulos.map((o, i) => `${i + 1}. ${o}`).join('\n')
     await sendText(
       tenant,
       to,

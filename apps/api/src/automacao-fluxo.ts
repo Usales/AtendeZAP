@@ -57,11 +57,18 @@ export type PedidoPergunta = {
   opcoes: PedidoOpcao[]
 }
 
+/** Opção da enquete (nó tipo enquete) — ramo opcional no canvas. */
+export type EnqueteOpcao = {
+  id: string
+  texto: string
+  nextStepId: string | null
+}
+
 export type FluxoStep = {
   id: string
   tipo: StepTipo
   texto: string
-  opcoes: string[]
+  opcoes: EnqueteOpcao[]
   delayMs: number
   digitando: boolean
   ramos: IntentRamo[]
@@ -168,6 +175,32 @@ function parsePedidoOpcao(raw: unknown): PedidoOpcao | null {
   }
 }
 
+export function parseEnqueteOpcao(raw: unknown): EnqueteOpcao | null {
+  if (typeof raw === 'string') {
+    const texto = raw.trim().slice(0, 120)
+    if (!texto) return null
+    return { id: uid(), texto, nextStepId: null }
+  }
+  if (!raw || typeof raw !== 'object') return null
+  const o = raw as Record<string, unknown>
+  const texto = String(o.texto ?? o.label ?? o.title ?? '').trim().slice(0, 120)
+  if (!texto) return null
+  return {
+    id: String(o.id || uid()).slice(0, 40),
+    texto,
+    nextStepId: o.nextStepId ? String(o.nextStepId) : null,
+  }
+}
+
+export function parseEnqueteOpcoes(raw: unknown): EnqueteOpcao[] {
+  if (!Array.isArray(raw)) return []
+  return raw.map(parseEnqueteOpcao).filter((x): x is EnqueteOpcao => Boolean(x)).slice(0, 10)
+}
+
+export function enqueteTitulos(opcoes: EnqueteOpcao[]): string[] {
+  return opcoes.map((o) => o.texto).filter(Boolean)
+}
+
 export function parsePedidoPerguntas(raw: unknown): PedidoPergunta[] {
   if (!Array.isArray(raw)) return []
   return raw
@@ -237,9 +270,7 @@ export function parseFluxoDoc(raw: string): FluxoDoc {
             id: String(s.id || uid()),
             tipo,
             texto: String(s.texto ?? ''),
-            opcoes: Array.isArray(s.opcoes)
-              ? s.opcoes.map((x) => String(x).trim()).filter(Boolean).slice(0, 10)
-              : [],
+            opcoes: parseEnqueteOpcoes(s.opcoes),
             delayMs: Math.max(0, Math.min(60_000, Number(s.delayMs) || 0)),
             digitando: Boolean(s.digitando),
             ramos: Array.isArray(s.ramos) ? s.ramos.map(parseRamo).slice(0, 20) : [],
