@@ -63,6 +63,17 @@ export function parseStatusMsgs(textosJson?: string | null): StatusMsgs {
   return out
 }
 
+/** Msg ao Encerrar/Devolver atendimento humano (Inbox → WhatsApp). */
+export const MSG_ENCERRAR_DEFAULT =
+  'Atendimento encerrado. O assistente automático voltou. Digite *menu*.'
+
+export function parseMsgEncerrar(textosJson?: string | null): string {
+  const t = parseTextos(textosJson)
+  const v =
+    typeof t.msgEncerrarAtendimento === 'string' ? t.msgEncerrarAtendimento.trim() : ''
+  return (v || MSG_ENCERRAR_DEFAULT).slice(0, 500)
+}
+
 type DiaKey = 'dom' | 'seg' | 'ter' | 'qua' | 'qui' | 'sex' | 'sab'
 type HorariosMap = Record<DiaKey, [string, string][]>
 

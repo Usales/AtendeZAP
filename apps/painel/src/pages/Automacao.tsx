@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState, type DragEvent, type FormEvent } from 're
 import { useNavigate } from 'react-router-dom'
 import { api, authFetchHeaders, getEmpresaId, getUser } from '../api'
 import {
+  MSG_ENCERRAR_DEFAULT,
+  parseMsgEncerrar,
   parseStatusMsgs,
   parseTextos,
   STATUS_FIELDS,
@@ -49,6 +51,12 @@ const STATUS_TAB = {
   hint: 'Msgs enviadas no WhatsApp ao mover o card no kanban (recebido → finalização). Prefixo automático: Pedido #N:',
 } as const
 
+const ENCERRAR_TAB = {
+  id: 'encerramento',
+  label: 'Encerramento',
+  hint: 'Mensagem enviada no WhatsApp ao Encerrar ou Devolver o atendimento humano na Inbox.',
+} as const
+
 const AUTO_TAB = {
   id: 'automacoes',
   label: 'Automações',
@@ -64,6 +72,7 @@ const ATALHOS_TAB = {
 type AbaFluxo =
   | (typeof FASES)[number]['id']
   | typeof STATUS_TAB.id
+  | typeof ENCERRAR_TAB.id
   | typeof AUTO_TAB.id
   | typeof ATALHOS_TAB.id
 
@@ -197,6 +206,8 @@ export function AutomacaoPage() {
   const [statusMsgs, setStatusMsgs] = useState<StatusMsgs>(STATUS_MSG_DEFAULT)
   const [statusSaving, setStatusSaving] = useState(false)
   const [statusOpenKey, setStatusOpenKey] = useState<string | null>(null)
+  const [msgEncerrar, setMsgEncerrar] = useState(MSG_ENCERRAR_DEFAULT)
+  const [encerrarSaving, setEncerrarSaving] = useState(false)
   const [erro, setErro] = useState('')
   const [msg, setMsg] = useState('')
   const [loading, setLoading] = useState(true)
@@ -216,9 +227,10 @@ export function AutomacaoPage() {
   const [atalhosCount, setAtalhosCount] = useState(0)
   const isSuper = getUser()?.perfil === 'super_admin'
   const isStatusTab = faseAtiva === STATUS_TAB.id
+  const isEncerrarTab = faseAtiva === ENCERRAR_TAB.id
   const isAutoTab = faseAtiva === AUTO_TAB.id
   const isAtalhosTab = faseAtiva === ATALHOS_TAB.id
-  const isBlocoTab = !isStatusTab && !isAutoTab && !isAtalhosTab
+  const isBlocoTab = !isStatusTab && !isEncerrarTab && !isAutoTab && !isAtalhosTab
 
   async function load() {
     const [b, a, cfg, at] = await Promise.all([
@@ -230,6 +242,7 @@ export function AutomacaoPage() {
     setBlocos(b)
     setAutomacoes(a)
     setStatusMsgs(parseStatusMsgs(cfg.textosJson))
+    setMsgEncerrar(parseMsgEncerrar(cfg.textosJson))
     setAtalhosCount(at.length)
   }
 
@@ -269,6 +282,30 @@ export function AutomacaoPage() {
   async function restoreStatusDefaults() {
     await saveStatusMsgs({ ...STATUS_MSG_DEFAULT })
     setMsg('Mensagens de status restauradas ao padrão.')
+  }
+
+  async function saveMsgEncerrar(text: string) {
+    setEncerrarSaving(true)
+    setErro('')
+    setMsg('')
+    try {
+      const fresh = await api<{ textosJson?: string }>('/api/config')
+      const base = parseTextos(fresh.textosJson)
+      const cleaned = (text.trim() || MSG_ENCERRAR_DEFAULT).slice(0, 500)
+      await api('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          textosJson: JSON.stringify({ ...base, msgEncerrarAtendimento: cleaned }),
+        }),
+      })
+      setMsgEncerrar(cleaned)
+      setMsg('Mensagem de encerramento salva.')
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro ao salvar encerramento')
+      throw err
+    } finally {
+      setEncerrarSaving(false)
+    }
   }
 
   useEffect(() => {
@@ -616,6 +653,17 @@ export function AutomacaoPage() {
         </button>
         <button
           type="button"
+          className={isEncerrarTab ? 'on' : ''}
+          onClick={() => {
+            setFaseAtiva(ENCERRAR_TAB.id)
+            setShowNew(false)
+            setShowNewAuto(false)
+          }}
+        >
+          {ENCERRAR_TAB.label}
+        </button>
+        <button
+          type="button"
           className={isAtalhosTab ? 'on' : ''}
           onClick={() => {
             setFaseAtiva(ATALHOS_TAB.id)
@@ -650,12 +698,33 @@ export function AutomacaoPage() {
 
       {!isAutoTab && !isAtalhosTab && (
         <div className="auto-fase-hint muted">
-          {isStatusTab ? STATUS_TAB.hint : FASES.find((f) => f.id === faseAtiva)?.hint}
+          {isStatusTab
+            ? STATUS_TAB.hint
+            : isEncerrarTab
+              ? ENCERRAR_TAB.hint
+              : FASES.find((f) => f.id === faseAtiva)?.hint}
         </div>
       )}
 
       {isAtalhosTab ? (
         <AtalhosPanel onCount={setAtalhosCount} />
+      ) : isEncerrarTab ? (
+        <div className="auto-list">
+          <StatusMsgEditor
+            statusKey="encerrar"
+            label="Encerrar / Devolver atendimento"
+            hint="Inbox → cliente no WhatsApp"
+            subtitle="Texto · atendimento humano"
+            value={msgEncerrar}
+            defaultText={MSG_ENCERRAR_DEFAULT}
+            previewPrefix=""
+            forceOpen
+            busy={encerrarSaving}
+            onSave={async (text) => {
+              await saveMsgEncerrar(text)
+            }}
+          />
+        </div>
       ) : isStatusTab ? (
         <div className="auto-list">
           {STATUS_FIELDS.map(({ key, label, hint }) => (
@@ -982,6 +1051,9 @@ function StatusMsgEditor({
   forceOpen,
   busy,
   onSave,
+  subtitle,
+  defaultText,
+  previewPrefix = 'Pedido #1: ',
 }: {
   statusKey: string
   label: string
@@ -990,11 +1062,16 @@ function StatusMsgEditor({
   forceOpen?: boolean
   busy?: boolean
   onSave: (text: string) => Promise<void>
+  subtitle?: string
+  defaultText?: string
+  previewPrefix?: string
 }) {
   const [open, setOpen] = useState(Boolean(forceOpen))
   const [body, setBody] = useState(value)
   const [dirty, setDirty] = useState(false)
   const [localMsg, setLocalMsg] = useState('')
+  const fallback =
+    defaultText ?? STATUS_MSG_DEFAULT[statusKey as keyof StatusMsgs] ?? ''
 
   useEffect(() => {
     if (forceOpen) setOpen(true)
@@ -1011,7 +1088,9 @@ function StatusMsgEditor({
         <button type="button" className="auto-card-toggle" onClick={() => setOpen((v) => !v)}>
           <div>
             <strong>{label}</strong>
-            <span className="muted">Texto · kanban · {hint}</span>
+            <span className="muted">
+              {subtitle || 'Texto · kanban'} · {hint}
+            </span>
           </div>
         </button>
         <div className="auto-card-aside">
@@ -1067,11 +1146,10 @@ function StatusMsgEditor({
                 <button
                   type="button"
                   className="btn-ghost"
-                  disabled={busy}
+                  disabled={busy || !fallback}
                   onClick={() => {
-                    const def = STATUS_MSG_DEFAULT[statusKey as keyof StatusMsgs]
-                    setBody(def)
-                    setDirty(def !== value)
+                    setBody(fallback)
+                    setDirty(fallback !== value)
                     setLocalMsg('')
                   }}
                 >
@@ -1084,7 +1162,8 @@ function StatusMsgEditor({
               <div className="wa-preview-body">
                 <div className="wa-bubble">
                   <div>
-                    <strong>Pedido #1:</strong> {body || '…'}
+                    {previewPrefix ? <strong>{previewPrefix}</strong> : null}
+                    {body || '…'}
                   </div>
                 </div>
               </div>
