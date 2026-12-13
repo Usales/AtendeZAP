@@ -103,6 +103,60 @@ export function isDentroHorario(horariosJson: string | null | undefined, now = n
   })
 }
 
+const DIA_LABEL: Record<(typeof DIAS)[number], string> = {
+  dom: 'Domingo',
+  seg: 'Segunda',
+  ter: 'Terça',
+  qua: 'Quarta',
+  qui: 'Quinta',
+  sex: 'Sexta',
+  sab: 'Sábado',
+}
+
+/** Resumo da semana p/ respostas do nó Dados da loja. */
+export function horariosSemanaLabel(horariosJson: string | null | undefined): string {
+  let raw: Record<string, unknown> = {}
+  try {
+    raw = JSON.parse(horariosJson || '{}') as Record<string, unknown>
+  } catch {
+    return 'Horário não configurado.'
+  }
+  if (typeof raw.abre === 'string' && typeof raw.fecha === 'string') {
+    const fechado = Array.isArray(raw.fechado) ? (raw.fechado as string[]) : []
+    const abertos = DIAS.filter((d) => {
+      const closed = fechado.some((x) => {
+        const n = x
+          .toLowerCase()
+          .normalize('NFD')
+          .replace(/\p{M}/gu, '')
+        return n === d || n.startsWith(DIA_LABEL[d].toLowerCase().slice(0, 3))
+      })
+      return !closed
+    })
+    if (!abertos.length) return 'Sem dias de funcionamento configurados.'
+    const primeiro = abertos[0]!
+    const ultimo = abertos[abertos.length - 1]!
+    const faixa = `${raw.abre} às ${raw.fecha}`
+    if (abertos.length === 7) return `Todos os dias, das ${faixa}.`
+    if (abertos.length >= 2 && abertos.every((d, i) => i === 0 || DIAS.indexOf(d) === DIAS.indexOf(abertos[i - 1]!) + 1)) {
+      return `De ${DIA_LABEL[primeiro]} a ${DIA_LABEL[ultimo]}, das ${faixa}.`
+    }
+    return `${abertos.map((d) => DIA_LABEL[d]).join(', ')}: das ${faixa}.`
+  }
+  const linhas: string[] = []
+  for (const d of DIAS) {
+    const slots = Array.isArray((raw as HorariosMap)[d])
+      ? ((raw as HorariosMap)[d] as [string, string][])
+      : []
+    if (!slots.length) {
+      linhas.push(`${DIA_LABEL[d]}: fechado`)
+      continue
+    }
+    linhas.push(`${DIA_LABEL[d]}: ${slots.map(([a, b]) => `${a} às ${b}`).join(', ')}`)
+  }
+  return linhas.length ? linhas.join('\n') : 'Horário não configurado.'
+}
+
 /** Texto amigável do slot de hoje (p/ mensagem fora de hora). */
 export function horarioHojeLabel(horariosJson: string | null | undefined, now = new Date()): string {
   let raw: Record<string, unknown> = {}

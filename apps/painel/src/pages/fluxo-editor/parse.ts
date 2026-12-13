@@ -8,6 +8,7 @@ import {
   type PrecoOpProximo,
   type Step,
   type StepTipo,
+  ensureLojaRamos,
   ACOES,
   DEFAULT_PORT,
   OPS_PROXIMO,
@@ -153,7 +154,9 @@ export function parseFluxo(raw: string): Step[] {
     const p = JSON.parse(raw || '{}') as { steps?: Partial<Step>[] }
     const ok = new Set(TOOLS.map((t) => t.tipo))
     const steps = Array.isArray(p.steps)
-      ? p.steps.map((s, i) => ({
+      ? p.steps
+          .filter((s) => String(s?.tipo) !== 'catalogo')
+          .map((s, i) => ({
           id: String(s.id || uid()),
           tipo: (ok.has(s.tipo as StepTipo) ? s.tipo : 'mensagem') as StepTipo,
           texto: String(s.texto ?? ''),
@@ -189,9 +192,12 @@ export function parseFluxo(raw: string): Step[] {
           x: Number.isFinite(Number(s.x)) ? Number(s.x) : 120 + (i % 3) * 280,
           y: Number.isFinite(Number(s.y)) ? Number(s.y) : 100 + Math.floor(i / 3) * 180,
           outPort: parseOutPort(s.outPort),
+          enviarLocalizacao: Boolean(s.enviarLocalizacao),
         }))
       : []
-    const withWa = ensureWhatsapp(steps)
+    const withWa = ensureWhatsapp(steps).map((s) =>
+      s.tipo === 'loja' ? { ...s, ramos: ensureLojaRamos(s.ramos) } : s,
+    )
     return withWa.map((s) => {
       const cur = s.nextStepIds?.length ? s.nextStepIds : s.nextStepId ? [s.nextStepId] : []
       return { ...s, ...syncNextIds(cur, withWa) }

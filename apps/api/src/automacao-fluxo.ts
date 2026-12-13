@@ -11,6 +11,7 @@ export type StepTipo =
   | 'intencao'
   | 'acao'
   | 'comando_direto'
+  | 'loja'
 
 export type AcaoBuiltIn =
   | 'cardapio'
@@ -86,6 +87,8 @@ export type FluxoStep = {
   /** Posição no canvas (estilo n8n). */
   x: number
   y: number
+  /** Nó Loja: envia pin WhatsApp no gatilho de endereço. */
+  enviarLocalizacao: boolean
 }
 
 export type FluxoDoc = { steps: FluxoStep[] }
@@ -109,6 +112,7 @@ const TIPOS = new Set<string>([
   'intencao',
   'acao',
   'comando_direto',
+  'loja',
 ])
 
 const ACOES = new Set<string>([
@@ -284,6 +288,7 @@ export function parseFluxoDoc(raw: string): FluxoDoc {
             perguntas: parsePedidoPerguntas(s.perguntas),
             x: Number.isFinite(Number(s.x)) ? Number(s.x) : 80,
             y: Number.isFinite(Number(s.y)) ? Number(s.y) : 80,
+            enviarLocalizacao: Boolean(s.enviarLocalizacao),
           }
         })
       : []
@@ -322,7 +327,14 @@ export function scoreIntentPhrase(userRaw: string, phraseRaw: string): number {
   if (!user || !phrase) return 0
   if (user === phrase) return 1
   // substring só com limites de palavra (senão "oi" ∈ "boa noite")
-  if (containsAsWords(user, phrase)) return phrase.length >= 4 ? 0.92 : 0.75
+  // ponytail: frase curta enterrada em texto longo (ex. resposta "Endereço da…") ≠ pergunta
+  if (containsAsWords(user, phrase)) {
+    if (user.length - phrase.length > 40) return 0
+    const uTok = user.split(' ').filter(Boolean).length
+    const pTok = phrase.split(' ').filter(Boolean).length
+    if (pTok <= 2 && uTok > pTok + 6) return 0
+    return phrase.length >= 4 ? 0.92 : 0.75
+  }
   if (containsAsWords(phrase, user) && user.length >= 4) return 0.8
 
   const ut = new Set(user.split(' ').filter((t) => t.length > 1))

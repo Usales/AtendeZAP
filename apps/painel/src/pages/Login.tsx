@@ -62,6 +62,9 @@ export function LoginPage() {
   const [intro, setIntro] = useState<IntroPhase>('boot')
   const [health, setHealth] = useState<'ok' | 'down' | '…'>('…')
   const [info, setInfo] = useState<PublicInfo | null>(null)
+  const [bootAuth, setBootAuth] = useState<'check' | 'in' | 'out'>(() =>
+    getUser() ? 'in' : 'check',
+  )
 
   useEffect(() => {
     fetch('/health', { credentials: 'include' })
@@ -72,8 +75,23 @@ export function LoginPage() {
       .catch(() => {})
   }, [])
 
-  // Coreografia: ícone no centro → título → sobem juntos → resto
   useEffect(() => {
+    if (bootAuth !== 'check') return
+    api<{ user: User }>('/api/auth/me')
+      .then((r) => {
+        if (r.user) {
+          setSession(r.user)
+          setBootAuth('in')
+        } else {
+          setBootAuth('out')
+        }
+      })
+      .catch(() => setBootAuth('out'))
+  }, [bootAuth])
+
+  // Coreografia só depois de saber que não há sessão (senão o splash remonta a cada /api/auth/me)
+  useEffect(() => {
+    if (bootAuth !== 'out') return
     const reduce = window.matchMedia('(prefers-reduced-motion: reduce)').matches
     if (reduce) {
       setIntro('done')
@@ -89,13 +107,14 @@ export function LoginPage() {
         riseFromTop.current = stageRef.current?.getBoundingClientRect().top ?? 0
         setIntro('rise')
       }, 2400),
+      window.setTimeout(() => setIntro((p) => (p === 'done' ? p : 'done')), 4500),
     )
 
     return () => {
       cancelAnimationFrame(start)
       timers.forEach(clearTimeout)
     }
-  }, [])
+  }, [bootAuth])
 
   useLayoutEffect(() => {
     if (intro !== 'rise') return
@@ -138,24 +157,6 @@ export function LoginPage() {
     }, 420)
     return () => window.clearTimeout(t)
   }, [intro, emailId])
-
-  const [bootAuth, setBootAuth] = useState<'check' | 'in' | 'out'>(() =>
-    getUser() ? 'in' : 'check',
-  )
-
-  useEffect(() => {
-    if (bootAuth !== 'check') return
-    api<{ user: User }>('/api/auth/me')
-      .then((r) => {
-        if (r.user) {
-          setSession(r.user)
-          setBootAuth('in')
-        } else {
-          setBootAuth('out')
-        }
-      })
-      .catch(() => setBootAuth('out'))
-  }, [bootAuth])
 
   if (bootAuth === 'check') return null
   if (bootAuth === 'in' || getUser()) return <Navigate to="/" replace />

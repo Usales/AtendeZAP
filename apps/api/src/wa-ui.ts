@@ -5,6 +5,14 @@ export async function sendText(tenant: TenantSnap, to: string, body: string) {
   return sendWhatsApp(tenant, to, { type: 'text', text: { body } })
 }
 
+export async function sendLocation(
+  tenant: TenantSnap,
+  to: string,
+  loc: { latitude: number; longitude: number; name?: string; address?: string },
+) {
+  return sendWhatsApp(tenant, to, { type: 'location', location: loc })
+}
+
 export async function sendButtons(
   tenant: TenantSnap,
   to: string,

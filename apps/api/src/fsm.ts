@@ -19,6 +19,7 @@ import {
   startAutomacao,
   tryMatchComandoDireto,
   tryMatchGlobalIntent,
+  tryMatchLojaTriggers,
 } from './automacao-runtime.js'
 import { aprendizado } from './aprendizado/instancia.js'
 
@@ -411,6 +412,11 @@ export async function handleIncoming(
     if (cmdHit) return
   }
 
+  // Loja é universal: também no meio do pedido (senão "faz entrega" vira opção do quiz).
+  if (incoming.kind === 'text') {
+    if (await tryMatchLojaTriggers(tenant, to, incoming.text)) return
+  }
+
   // Fluxo de pedido
   if (conv.estado.startsWith('pedido_')) {
     const handled = await handleOrderStep(
@@ -457,8 +463,9 @@ export async function handleIncoming(
     return
   }
 
+  // Pin fora do pedido: silêncio. A dica antiga (“Para usar a localização…”)
+  // re-disparava o gatilho Loja (palavra localização) e ping-pong entre 2 sessões.
   if (incoming.kind === 'location' && !conv.estado.startsWith('pedido_')) {
-    await sendText(tenant, to, 'Para usar a localização, comece um pedido no *menu*.')
     return
   }
 
@@ -468,6 +475,7 @@ export async function handleIncoming(
 
     // Texto livre → intenção global (ex.: “me vê o cardápio”)
     // Cumprimentos não entram no match (evita "oi"∈"noite" e ramo errado).
+    // Loja já foi tentada acima (antes do pedido/auto).
     if (!isGreeting(cmd)) {
       const matched = await tryMatchGlobalIntent(
         hooks,

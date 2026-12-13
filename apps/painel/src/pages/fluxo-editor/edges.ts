@@ -17,6 +17,8 @@ export function buildEdges(steps: Step[]): Edge[] {
   for (const s of steps) {
     if (s.tipo === 'intencao') {
       // ramos abaixo
+    } else if (s.tipo === 'loja') {
+      // só entrada (WhatsApp → nó); sem saída no canvas
     } else {
       const outs =
         s.nextStepIds?.length > 0
@@ -77,7 +79,9 @@ export function buildEdges(steps: Step[]): Edge[] {
 }
 
 export function headerPortY(s: Step) {
-  return s.tipo === 'whatsapp' ? s.y + WA_NODE / 2 : s.y + 26
+  return s.tipo === 'whatsapp' || s.tipo === 'loja'
+    ? s.y + WA_NODE / 2
+    : s.y + 26
 }
 
 export function edgeFrom(
@@ -102,7 +106,8 @@ export function edgeFrom(
   }
   const hit = portPos[`${s.id}:out`]
   if (hit) return hit
-  const w = s.tipo === 'whatsapp' ? WA_NODE : NODE_W
+  const w =
+    s.tipo === 'whatsapp' || s.tipo === 'loja' ? WA_NODE : NODE_W
   return { x: s.x + w, y: headerPortY(s) }
 }
 

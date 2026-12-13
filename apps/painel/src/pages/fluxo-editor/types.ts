@@ -9,6 +9,7 @@ export type StepTipo =
   | 'intencao'
   | 'acao'
   | 'comando_direto'
+  | 'loja'
 
 export type AcaoBuiltIn =
   | 'cardapio'
@@ -85,6 +86,8 @@ export type Step = {
   x: number
   y: number
   outPort: OutPort
+  /** Nó Loja: junto com o texto de endereço, manda o pin (lat/lng da config). */
+  enviarLocalizacao: boolean
 }
 
 export const NODE_W = 260
@@ -92,6 +95,91 @@ export const WA_NODE = 72
 export const DEFAULT_PORT: OutPort = { side: 'r', t: 0.4 }
 export const WA_ICON =
   'M12 2C6.5 2 2 6.5 2 12c0 1.9.5 3.6 1.4 5.1L2 22l5.1-1.3A9.9 9.9 0 0 0 12 22c5.5 0 10-4.5 10-10S17.5 2 12 2zm5.1 14.3c-.2.6-1.2 1.1-1.9 1.2-.5.1-1.1.2-3.6-.8-3.1-1.2-5.1-4.3-5.3-4.5-.2-.2-1.5-2-1.5-3.8s.9-2.7 1.3-3.1c.3-.3.7-.5 1-.5h.7c.2 0 .5 0 .7.6l1 2.4c.1.2 0 .5-.1.7l-.4.6c-.2.2-.4.4-.2.8.2.4.9 1.5 2 2.4 1.3 1.1 2.4 1.5 2.8 1.7.4.2.6.1.8-.1l.7-.8c.2-.2.4-.2.7-.1l2.1 1c.3.1.5.2.6.4.1.3.1 1.1-.2 1.7z'
+
+/** Ícone cilindro / database (nó Loja). */
+export const LOJA_DB_ICON =
+  'M12 2C7.03 2 3 3.79 3 6v12c0 2.21 4.03 4 9 4s9-1.79 9-4V6c0-2.21-4.03-4-9-4zm0 2c4.14 0 7 .97 7 2s-2.86 2-7 2-7-.97-7-2 2.86-2 7-2zm0 16c-4.14 0-7-.97-7-2v-1.09c1.52.7 4.05 1.09 7 1.09s5.48-.39 7-1.09V18c0 1.03-2.86 2-7 2zm0-5c-4.14 0-7-.97-7-2v-1.09c1.52.7 4.05 1.09 7 1.09s5.48-.39 7-1.09V13c0 1.03-2.86 2-7 2zm0-5c-4.14 0-7-.97-7-2V7.91c1.52.7 4.05 1.09 7 1.09s5.48-.39 7-1.09V8c0 1.03-2.86 2-7 2z'
+
+/** Campos do nó Loja + frases-gatilho (ramos.rotulo = id). */
+export const LOJA_CAMPOS: { id: string; label: string; exemplos: string[] }[] = [
+  {
+    id: 'status',
+    label: 'Status',
+    exemplos: ['loja aberta', 'está aberta', 'vocês estão abertos', 'está aberto agora', 'a loja está aberta'],
+  },
+  {
+    id: 'horario',
+    label: 'Horário',
+    exemplos: [
+      'que horas abre',
+      'que hora abre',
+      'horário',
+      'que horas a loja abre',
+      'abre que horas',
+      'funciona que dia',
+      'quando abre',
+      'horário de funcionamento',
+    ],
+  },
+  {
+    id: 'lotada',
+    label: 'Lotada',
+    exemplos: ['está lotada', 'tem fila', 'lotado'],
+  },
+  {
+    id: 'entrega',
+    label: 'Entrega',
+    exemplos: ['faz entrega', 'tem delivery', 'entregam', 'vocês entregam', 'fazem entrega', 'delivery'],
+  },
+  {
+    id: 'retirada',
+    label: 'Retirada',
+    exemplos: ['posso retirar', 'tem retirada', 'buscar no local'],
+  },
+  {
+    id: 'espera',
+    label: 'Espera',
+    exemplos: ['quanto tempo', 'tempo de espera', 'demora quanto'],
+  },
+  {
+    id: 'pix',
+    label: 'Chave Pix',
+    exemplos: ['chave pix', 'pix', 'qual o pix'],
+  },
+  {
+    id: 'endereco',
+    label: 'Endereço',
+    exemplos: ['endereço', 'onde fica', 'qual o endereço', 'manda a localização'],
+  },
+  {
+    id: 'cardapio',
+    label: 'Link do cardápio',
+    exemplos: ['link do cardapio', 'site do cardapio', 'cardápio online'],
+  },
+  {
+    id: 'fora_hora',
+    label: 'Msg fora do horário',
+    exemplos: ['fora do horario', 'já fechou', 'ainda abre'],
+  },
+]
+
+export function defaultLojaRamos(): IntentRamo[] {
+  return LOJA_CAMPOS.map((c) => ({
+    id: c.id,
+    rotulo: c.id,
+    frases: [...c.exemplos],
+    nextStepId: null,
+  }))
+}
+
+export function ensureLojaRamos(ramos: IntentRamo[]): IntentRamo[] {
+  return LOJA_CAMPOS.map((c) => {
+    const hit = ramos.find((r) => r.id === c.id || r.rotulo === c.id)
+    return hit
+      ? { ...hit, id: c.id, rotulo: c.id }
+      : { id: c.id, rotulo: c.id, frases: [...c.exemplos], nextStepId: null }
+  })
+}
 
 export const EXEMPLOS_CARDAPIO = [
   'cardapio',
@@ -191,6 +279,13 @@ export const TOOLS: { tipo: StepTipo; label: string; hint: string; color: string
     color: '#0369a1',
     icon: 'M4.5 6.5A2.5 2.5 0 0 1 7 4h10a2.5 2.5 0 0 1 2.5 2.5v11A2.5 2.5 0 0 1 17 20H7a2.5 2.5 0 0 1-2.5-2.5v-11Zm3.2 2.1v1.6h8.6V8.6H7.7Zm0 3.4v1.6h5.8v-1.6H7.7Zm0 3.4v1.6h8.6v-1.6H7.7Z',
   },
+  {
+    tipo: 'loja',
+    label: 'Dados da loja',
+    hint: 'Gatilho universal — ligue ao WhatsApp',
+    color: '#7c3aed',
+    icon: LOJA_DB_ICON,
+  },
 ]
 
 export const ACOES: { id: AcaoBuiltIn; label: string }[] = [
@@ -264,6 +359,7 @@ export function defaultStep(tipo: StepTipo, x: number, y: number): Step {
     x,
     y,
     outPort: { ...DEFAULT_PORT },
+    enviarLocalizacao: false,
   }
   switch (tipo) {
     case 'whatsapp':
@@ -322,6 +418,9 @@ export function defaultStep(tipo: StepTipo, x: number, y: number): Step {
       }
     case 'acao':
       return { ...base, acao: 'cardapio', delayMs: 500, digitando: true }
+    case 'loja':
+      // ponytail: listener global (ramos = gatilhos); arma ao ligar no WhatsApp
+      return { ...base, delayMs: 0, texto: 'Dados da loja', ramos: defaultLojaRamos() }
     default:
       return base
   }

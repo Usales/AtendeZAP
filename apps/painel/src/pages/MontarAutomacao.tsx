@@ -21,6 +21,7 @@ import {
   PEDIDO_PROMPT_EXEMPLO,
   TOOLS,
   TRASH_PATH,
+  LOJA_DB_ICON,
   WA_ICON,
   WA_NODE,
   defaultStep,
@@ -29,6 +30,7 @@ import {
   toolOf,
   uid,
 } from './fluxo-editor/types'
+import { LojaNodePanel } from './fluxo-editor/LojaNodePanel'
 import { ValorInput } from './fluxo-editor/ValorInput'
 
 export function MontarAutomacaoPage() {
@@ -223,8 +225,9 @@ export function MontarAutomacaoPage() {
     const rect = boardRef.current?.getBoundingClientRect()
     const cx = rect ? rect.width / 2 : 400
     const cy = rect ? rect.height / 2 : 300
-    const x = (cx - pan.x) / zoom - (tipo === 'whatsapp' ? WA_NODE / 2 : 130)
-    const y = (cy - pan.y) / zoom - (tipo === 'whatsapp' ? WA_NODE / 2 : 40)
+    const iconTipo = tipo === 'whatsapp' || tipo === 'loja'
+    const x = (cx - pan.x) / zoom - (iconTipo ? WA_NODE / 2 : 130)
+    const y = (cy - pan.y) / zoom - (iconTipo ? WA_NODE / 2 : 40)
     const step = defaultStep(tipo, Math.round(x), Math.round(y))
     setSteps((prev) => [...prev, step])
     openNode(step.id)
@@ -685,7 +688,13 @@ export function MontarAutomacaoPage() {
               <button
                 key={t.tipo}
                 type="button"
-                className={`n8n-palette-item${t.tipo === 'whatsapp' ? ' n8n-palette-wa' : ''}`}
+                className={`n8n-palette-item${
+                  t.tipo === 'whatsapp'
+                    ? ' n8n-palette-wa'
+                    : t.tipo === 'loja'
+                      ? ' n8n-palette-loja'
+                      : ''
+                }`}
                 style={{ ['--node-accent' as string]: t.color }}
                 title={t.hint}
                 onClick={() => addNode(t.tipo)}
@@ -776,6 +785,7 @@ export function MontarAutomacaoPage() {
                 const isSel = sel === s.id
                 const open = Boolean(expanded[s.id])
                 const isWa = s.tipo === 'whatsapp'
+                const isLoja = s.tipo === 'loja'
                 return (
                   <article
                     key={s.id}
@@ -855,6 +865,69 @@ export function MontarAutomacaoPage() {
                         <span className="n8n-wa-ico" aria-label="WhatsApp">
                           <svg viewBox="0 0 24 24" width="36" height="36" aria-hidden>
                             <path fill="currentColor" d={WA_ICON} />
+                          </svg>
+                        </span>
+                      </header>
+                    ) : isLoja ? (
+                      <header className="n8n-node-head n8n-wa-head n8n-loja-head">
+                        {pendingDelete === s.id ? (
+                          <div
+                            className="n8n-node-del-confirm n8n-wa-del-confirm n8n-loja-del-confirm"
+                            onPointerDown={(e) => e.stopPropagation()}
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              className="n8n-del-yes"
+                              onClick={() => removeStep(s.id)}
+                            >
+                              Excluir
+                            </button>
+                            <button
+                              type="button"
+                              className="n8n-del-no"
+                              onClick={() => setPendingDelete(null)}
+                            >
+                              Cancelar
+                            </button>
+                          </div>
+                        ) : (
+                          <>
+                            <button
+                              type="button"
+                              className="n8n-node-btn n8n-node-trash n8n-loja-trash"
+                              title="Excluir nó"
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setPendingDelete(s.id)
+                              }}
+                            >
+                              <svg viewBox="0 0 24 24" width="14" height="14" aria-hidden>
+                                <path fill="currentColor" d={TRASH_PATH} />
+                              </svg>
+                            </button>
+                            <button
+                              type="button"
+                              className={`n8n-node-btn n8n-node-chevron n8n-loja-chevron ${open ? 'open' : ''}`}
+                              title={open ? 'Recolher' : 'Expandir'}
+                              onClick={(e) => {
+                                e.stopPropagation()
+                                setSel(s.id)
+                                toggleExpand(s.id)
+                              }}
+                            >
+                              <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden>
+                                <path
+                                  fill="currentColor"
+                                  d="M7.4 9.2 12 13.8l4.6-4.6 1.4 1.4L12 16.6 6 10.6z"
+                                />
+                              </svg>
+                            </button>
+                          </>
+                        )}
+                        <span className="n8n-loja-ico" aria-label="Dados da loja">
+                          <svg viewBox="0 0 24 24" width="36" height="36" aria-hidden>
+                            <path fill="currentColor" d={LOJA_DB_ICON} />
                           </svg>
                         </span>
                       </header>
@@ -953,7 +1026,9 @@ export function MontarAutomacaoPage() {
                       </header>
                     )}
 
-                    {s.tipo !== 'encerrar' && s.tipo !== 'intencao' && (
+                    {s.tipo !== 'encerrar' &&
+                      s.tipo !== 'intencao' &&
+                      s.tipo !== 'loja' && (
                       <button
                         type="button"
                         className={`n8n-port n8n-out-port${linking?.fromId === s.id && linking.kind === 'all' ? ' is-link-all' : ''}`}
@@ -970,8 +1045,14 @@ export function MontarAutomacaoPage() {
                       />
                     )}
 
-                    {open && (
+                    {open && !isWa && (
                       <div className="n8n-node-body" onPointerDown={(e) => e.stopPropagation()}>
+                        {isLoja && (
+                          <LojaNodePanel
+                            step={s}
+                            onPatch={(patch) => patchStep(s.id, patch)}
+                          />
+                        )}
                         {(s.tipo === 'mensagem' ||
                           s.tipo === 'enquete' ||
                           s.tipo === 'encerrar' ||

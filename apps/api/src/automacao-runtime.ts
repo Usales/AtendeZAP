@@ -17,12 +17,14 @@ import {
 } from './automacao-fluxo.js'
 import { aprendizado } from './aprendizado/instancia.js'
 import { isBaileysOpen, sendBaileysMedia, sendBaileysTyping } from './baileys/manager.js'
+import { getConfig } from './blocks.js'
 import { readAnexoFile } from './bloco-anexos.js'
+import { buildLojaCampoReply } from './loja-replies.js'
 import type { Incoming } from './incoming.js'
 import { parseCtx, type OrderCtx } from './order-context.js'
 import { appendObservacaoLinha, setQuizBranchHandler } from './order-flow.js'
 import type { TenantSnap } from './tenant-cache.js'
-import { sendButtons, sendList, sendText } from './wa-ui.js'
+import { sendButtons, sendList, sendLocation, sendText } from './wa-ui.js'
 
 type RuntimeHooks = {
   sendCardapio: (tenant: TenantSnap, to: string) => Promise<void>
@@ -199,6 +201,12 @@ export async function resumeAutomacaoFromStep(
       continue
     }
 
+    // Listeners globais — no linear só avançam.
+    if (step.tipo === 'loja') {
+      step = nextLinearStep(steps, step.id)
+      continue
+    }
+
     if (step.tipo === 'digitando' || step.tipo === 'espera') {
       await humanPause(tenant, to, step)
       step = nextLinearStep(steps, step.id)
@@ -363,6 +371,120 @@ export async function tryMatchComandoDireto(
   return false
 }
 
+function waLinksTo(steps: FluxoStep[], targetId: string): boolean {
+  const wa = steps.find((s) => s.tipo === 'whatsapp')
+  if (!wa) return false
+  const outs =
+    wa.nextStepIds?.length > 0 ? wa.nextStepIds : wa.nextStepId ? [wa.nextStepId] : []
+  return outs.includes(targetId)
+}
+
+/** Cooldown só no mesmo campo (evita eco endereço↔pin; não bloqueia “entrega” depois de “pix”). */
+const lojaReplyCooldown = new Map<string, number>()
+const LOJA_COOLDOWN_MS = 12_000
+
+const LOJA_FRASES_FALLBACK: Record<string, string[]> = {
+  status: ['loja aberta', 'está aberta', 'vocês estão abertos', 'está aberto agora', 'a loja está aberta'],
+  horario: [
+    'que horas abre',
+    'que hora abre',
+    'horário',
+    'horario',
+    'que horas a loja abre',
+    'abre que horas',
+    'quando abre',
+    'horário de funcionamento',
+  ],
+  lotada: ['está lotada', 'tem fila', 'lotado'],
+  entrega: ['faz entrega', 'tem delivery', 'entregam', 'vocês entregam', 'fazem entrega', 'delivery'],
+  retirada: ['posso retirar', 'tem retirada', 'buscar no local'],
+  espera: ['quanto tempo', 'tempo de espera', 'demora quanto'],
+  pix: ['chave pix', 'pix', 'qual o pix'],
+  endereco: ['endereço', 'onde fica', 'qual o endereço', 'manda a localização'],
+  cardapio: ['link do cardapio', 'site do cardapio', 'cardápio online'],
+  fora_hora: ['fora do horario', 'já fechou', 'ainda abre'],
+}
+
+function isGreetingText(s: string) {
+  const t = s
+    .trim()
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/\p{M}/gu, '')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+  return /^(oi|ola|oie|opa|hey|e ai|eai|bom dia|boa tarde|boa noite)(\s|$)/u.test(t)
+}
+
+/**
+ * Nó Dados da loja — gatilho universal (como Intenção), armado ao ligar no WhatsApp.
+ * Responde com o dado da config e mantém o fluxo onde estava.
+ * Checkboxes (lotada/entrega/retirada) só escolhem o texto on/off — nunca silenciam o gatilho.
+ */
+export async function tryMatchLojaTriggers(
+  tenant: TenantSnap,
+  to: string,
+  userText: string,
+): Promise<boolean> {
+  // "boa tarde" etc. nunca disparam status/horário
+  if (isGreetingText(userText)) return false
+
+  const digits = to.replace(/\D/g, '')
+  const list = await prisma.automacao.findMany({
+    where: { empresaId: tenant.empresaId, ativo: true },
+    orderBy: [{ ordem: 'asc' }, { createdAt: 'asc' }],
+  })
+  let best: { campo: string; score: number } | null = null
+  for (const a of list) {
+    const { steps } = parseFluxoDoc(a.fluxoJson)
+    for (const s of steps) {
+      if (s.tipo !== 'loja') continue
+      if (!waLinksTo(steps, s.id)) continue
+      const ramos = (s.ramos || [])
+        .map((r) => {
+          const id = r.rotulo || r.id
+          const frases =
+            r.frases?.length > 0 ? r.frases : LOJA_FRASES_FALLBACK[id] || LOJA_FRASES_FALLBACK[r.id] || []
+          return { ...r, frases }
+        })
+        .filter((r) => r.frases.length)
+      if (!ramos.length) continue
+      const hit = matchIntentRamos(userText, ramos)
+      if (!hit) continue
+      const campo = hit.ramo.rotulo || hit.ramo.id
+      const coolKey = `${tenant.empresaId}:${digits}:${campo}`
+      if (Date.now() < (lojaReplyCooldown.get(coolKey) || 0)) continue
+      if (!best || hit.score > best.score) {
+        best = { campo, score: hit.score }
+      }
+    }
+  }
+  if (!best) return false
+  const cfg = await getConfig(tenant.empresaId)
+  if (!cfg) return false
+  const reply = buildLojaCampoReply(best.campo, cfg, tenant.nome)
+  if (!reply) return false
+  lojaReplyCooldown.set(`${tenant.empresaId}:${digits}:${best.campo}`, Date.now() + LOJA_COOLDOWN_MS)
+  await sendText(tenant, to, reply)
+  // ponytail: pin na config basta — a flag do fluxo às vezes não foi salva com "Salvar loja"
+  if (
+    best.campo === 'endereco' &&
+    cfg.lat != null &&
+    cfg.lng != null &&
+    Number.isFinite(cfg.lat) &&
+    Number.isFinite(cfg.lng)
+  ) {
+    await sendLocation(tenant, to, {
+      latitude: cfg.lat,
+      longitude: cfg.lng,
+      name: tenant.nome,
+      address: (cfg.enderecoTexto || '').trim() || undefined,
+    })
+  }
+  return true
+}
+
 /** Procura intenção em todas as automações ativas (texto livre). */
 export async function tryMatchGlobalIntent(
   hooks: RuntimeHooks,
@@ -498,6 +620,16 @@ export async function handleAutomacaoIncoming(
     return true
   }
 
+  // Loja / Comando Direto: resposta paralela — mantém o passo em espera.
+  if (incoming.kind === 'text' && userText.trim()) {
+    if (await tryMatchComandoDireto(hooks, tenant, to, convId, contextoJson, userText)) {
+      return true
+    }
+    if (await tryMatchLojaTriggers(tenant, to, userText)) {
+      return true
+    }
+  }
+
   if (waiting.tipo === 'pergunta_livre') {
     const texto = userText.trim()
     if (!texto) {
@@ -584,10 +716,6 @@ export async function handleAutomacaoIncoming(
   }
 
   if (waiting.tipo === 'intencao') {
-    // Pedido pronto tem prioridade sobre ramos de intenção.
-    if (await tryMatchComandoDireto(hooks, tenant, to, convId, contextoJson, userText)) {
-      return true
-    }
     const ramos = await aprendizado.ramosEnriquecidos(
       tenant.empresaId,
       auto.automacaoId,

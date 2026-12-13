@@ -110,7 +110,10 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (empresaId) headers.set('X-Empresa-Id', empresaId)
 
   const res = await fetch(path, { ...init, headers, credentials: 'include' })
-  if (res.status === 401 && !path.includes('/api/auth/login')) {
+  // /api/auth/me no login devolve 401 se não há cookie — não recarregar /login (loop no splash)
+  const onLogin = window.location.pathname.startsWith('/login')
+  const authProbe = path.includes('/api/auth/login') || path.includes('/api/auth/me')
+  if (res.status === 401 && !authProbe && !onLogin) {
     logout()
     window.location.href = '/login'
     throw new Error('Não autenticado')
