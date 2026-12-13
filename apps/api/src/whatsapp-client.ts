@@ -31,6 +31,19 @@ async function bumpOutboundCount(empresaId: string) {
   })
 }
 
+/** Teto comercial (MSGS_MES_LIMITE_PADRAO); 0 = ilimitado. */
+async function assertMsgsMesOk(empresaId: string) {
+  const lim = env.msgsMesLimite
+  if (!lim) return
+  const conta = await prisma.whatsappConta.findUnique({ where: { empresaId } })
+  if (!conta) return
+  const ref = monthRef()
+  const n = conta.msgsMesRef === ref ? conta.msgsEnviadasMes : 0
+  if (n >= lim) {
+    throw new Error(`Limite mensal de ${lim} mensagens atingido (plano)`)
+  }
+}
+
 function extractText(payload: Record<string, unknown>): string | null {
   if (payload.type === 'text' && payload.text && typeof payload.text === 'object') {
     const t = payload.text as { body?: string }
@@ -89,6 +102,7 @@ export async function sendWhatsApp(
 ): Promise<SendResult> {
   const { assertOutboundAllowed } = await import('./billing.js')
   await assertOutboundAllowed(tenant.empresaId)
+  await assertMsgsMesOk(tenant.empresaId)
   const telefone = to.replace(/\D/g, '')
   if (isNonDmPeer(to) || isNonDmPeer(telefone)) {
     // silencioso: bot/fora de hora não devem cair em canal/grupo
@@ -195,7 +209,13 @@ export async function sendWhatsApp(
     return { id, dryRun: true }
   }
 
-  // Fallback Cloud API (se ainda configurada)
+  if (!env.cloudApiEnabled) {
+    throw new Error(
+      'WhatsApp desconectado (Baileys) e Cloud API desligada. Conecte o QR ou defina CLOUD_API_ENABLED=1.',
+    )
+  }
+
+  // Fallback Cloud API (opt-in via CLOUD_API_ENABLED)
   const body = {
     messaging_product: 'whatsapp',
     recipient_type: 'individual',
@@ -251,15 +271,24 @@ export async function sendFromPanel(
   tenant: TenantSnap,
   to: string,
   texto: string,
-  opts?: { panelUserId?: string | null },
+  opts?: {
+    panelUserId?: string | null
+    quotedWaMessageId?: string | null
+    replyToId?: string | null
+    replyPreview?: { texto: string; direcao: string; remetente?: string } | null
+  },
 ): Promise<SendResult & { queuedAlert?: boolean }> {
   const { assertOutboundAllowed } = await import('./billing.js')
   await assertOutboundAllowed(tenant.empresaId)
+  await assertMsgsMesOk(tenant.empresaId)
   const telefone = to.replace(/\D/g, '')
 
   if (isBaileysOpen(tenant.empresaId)) {
     const r = await sendBaileysText(tenant.empresaId, telefone, texto, {
       panelUserId: opts?.panelUserId,
+      quotedWaMessageId: opts?.quotedWaMessageId,
+      replyToId: opts?.replyToId,
+      replyPreview: opts?.replyPreview,
     })
     await bumpOutboundCount(tenant.empresaId)
     return r

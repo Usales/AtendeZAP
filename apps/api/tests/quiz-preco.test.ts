@@ -62,6 +62,9 @@ describe('foldQuizRespostasToItens', () => {
   it('ignora "1 sabor" mesmo com preço (não é produto)', () => {
     assert.equal(isMetaQuizAnswer('1 sabor'), true)
     assert.equal(isMetaQuizAnswer('2 sabores'), true)
+    assert.equal(isMetaQuizAnswer('quero 1 sabor'), true)
+    assert.equal(isMetaQuizAnswer('1 sabor!'), true)
+    assert.equal(isMetaQuizAnswer('apenas um sabor'), true)
     const itens = foldQuizRespostasToItens(
       [
         {

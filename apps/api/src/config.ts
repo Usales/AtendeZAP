@@ -48,7 +48,10 @@ export const env = {
   port: Number(process.env.PORT ?? 3000),
   host: process.env.HOST ?? '0.0.0.0',
   databaseUrl: process.env.DATABASE_URL ?? 'file:./dev.db',
-  dryRun: bool(process.env.WHATSAPP_DRY_RUN, true),
+  // Default false: omitir a env não silencia envios. Use WHATSAPP_DRY_RUN=true só em lab.
+  dryRun: bool(process.env.WHATSAPP_DRY_RUN, false),
+  /** Cloud API (Graph webhook + fallback de envio). Default off — go-live é Baileys-first. */
+  cloudApiEnabled: bool(process.env.CLOUD_API_ENABLED, false),
   graphVersion: 'v27.0',
   jwtSecret,
   allowTrycloudflare,
@@ -58,15 +61,19 @@ export const env = {
   supportHours: process.env.SUPPORT_HOURS || 'Seg–Sex 9h–18h (horário de Brasília)',
   supportTelegram: (process.env.SUPPORT_TELEGRAM || '').trim(),
   companyName: process.env.COMPANY_LEGAL_NAME || 'AtendeZap',
-  priceLabel: process.env.PRICE_LABEL || 'R$ 29,90/mês via Pix',
-  pixCopiaCola:
-    process.env.PIX_COPIA_COLA ||
-    '00020126330014br.gov.bcb.pix011106594233165520400005303986540529.905802BR5923Gabriel Henriques Sales6009Sao Paulo62230519daqr21222467529778663046BC2',
-  pixBeneficiario: process.env.PIX_BENEFICIARIO || 'Gabriel Henriques Sales',
+  priceLabel: process.env.PRICE_LABEL || 'Consulte o valor no painel',
+  pixCopiaCola: process.env.PIX_COPIA_COLA || '',
+  pixBeneficiario: process.env.PIX_BENEFICIARIO || '',
   maxAtendentes: Number(process.env.MAX_ATENDENTES_PADRAO || 5),
   maxNumeros: Number(process.env.MAX_NUMEROS_WA_PADRAO || 1),
+  /** 0 = sem teto. Alinha contagem msgsEnviadasMes ao plano comercial. */
+  msgsMesLimite: Math.max(0, Number(process.env.MSGS_MES_LIMITE_PADRAO || 0)),
+  /** Destinatários por campanha (clamp 1–1000). */
+  campMaxDest: Math.min(1000, Math.max(1, Number(process.env.CAMP_MAX_DEST || 200))),
   // Inbox + WhatsApp fazem vários polls; 180/min estoura fácil no painel.
   rateLimitPerMin: Number(process.env.API_RATE_LIMIT_PER_MIN || 900),
+  // Aberturas de EventSource por IP / min (separado do rate da API)
+  sseConnectPerMin: Number(process.env.SSE_CONNECT_PER_MIN || 60),
   donSalerno: {
     phoneNumberId: process.env.DON_SALERNO_PHONE_NUMBER_ID ?? 'don-salerno-phone-id',
     accessToken: process.env.DON_SALERNO_ACCESS_TOKEN ?? 'don-salerno-token',

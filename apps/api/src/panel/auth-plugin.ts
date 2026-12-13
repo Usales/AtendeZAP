@@ -126,14 +126,17 @@ export async function registerAuthRoutes(app: FastifyInstance) {
     if (!body.prefs || typeof body.prefs !== 'object') {
       return reply.code(400).send({ error: 'prefs obrigatório' })
     }
-    // ponytail: sem schema rígido — painel normaliza no cliente; cap tamanho
-    const raw = JSON.stringify(body.prefs)
-    if (raw.length > 20_000) return reply.code(400).send({ error: 'prefs grande demais' })
+    const rawIn = JSON.stringify(body.prefs)
+    if (rawIn.length > 20_000) return reply.code(400).send({ error: 'prefs grande demais' })
+    const { parseUiPrefsInput } = await import('./schemas/ui-prefs.js')
+    const parsed = parseUiPrefsInput(body.prefs)
+    if (!parsed.ok) return reply.code(400).send({ error: parsed.error })
+    const raw = JSON.stringify(parsed.prefs)
     await prisma.usuarioPainel.update({
       where: { id: req.user!.id },
       data: { prefsJson: raw },
     })
-    return { ok: true }
+    return { ok: true, prefs: parsed.prefs }
   })
 
   app.post('/api/auth/me/aceite', { preHandler: [requireAuth] }, async (req, reply) => {
@@ -222,10 +225,11 @@ export async function registerAuthRoutes(app: FastifyInstance) {
 export async function requireAuth(req: FastifyRequest, reply: { code: (n: number) => { send: (b: unknown) => unknown } }) {
   const header = req.headers.authorization
   const cookieTok = (req as FastifyRequest & { cookies?: Record<string, string> }).cookies?.[COOKIE]
-  // Preferência: cookie httpOnly. Bearer só como fallback (dev/legado). Query ?token= removido (vaza em logs).
-  const raw =
-    (typeof cookieTok === 'string' && cookieTok) ||
-    (header?.startsWith('Bearer ') ? header.slice(7) : '')
+  // Cookie httpOnly é o caminho. Bearer só em DEV (ATENDEZAP_PROD=0) — em prod amplia XSS/log.
+  const { env } = await import('../config.js')
+  const bearer =
+    !env.isProd && header?.startsWith('Bearer ') ? header.slice(7) : ''
+  const raw = (typeof cookieTok === 'string' && cookieTok) || bearer
   if (!raw) {
     return reply.code(401).send({ error: 'Não autenticado' })
   }

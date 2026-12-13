@@ -31,7 +31,6 @@ export type UiPrefs = {
   inboxFiltro: InboxFiltroPref
   confirmEncerrar: boolean
   confirmLimpar: boolean
-  confirmTransferir: boolean
   /** Inbox: oculta histórico; sobram só as filas (espera/atendimento/fora de hora) */
   esconderConversasAntigas: boolean
   /** Inbox: lista em 3 seções (Em espera / Em atendimento / Fora de hora) */
@@ -69,7 +68,6 @@ const DEFAULTS: UiPrefs = {
   inboxFiltro: 'todos',
   confirmEncerrar: false,
   confirmLimpar: true,
-  confirmTransferir: true,
   esconderConversasAntigas: false,
   modoAtendente: false,
 }
@@ -143,7 +141,6 @@ export function normalizeUiPrefs(raw: Partial<UiPrefs> | null | undefined): UiPr
         : 'todos',
     confirmEncerrar: Boolean(r.confirmEncerrar),
     confirmLimpar: r.confirmLimpar !== false,
-    confirmTransferir: r.confirmTransferir !== false,
     esconderConversasAntigas: Boolean(r.esconderConversasAntigas),
     modoAtendente: Boolean(r.modoAtendente),
   }

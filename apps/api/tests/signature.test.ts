@@ -15,4 +15,11 @@ describe('X-Hub-Signature-256', () => {
     assert.equal(verifyXHubSignature256(body, 'sha256=deadbeef', 'test-secret'), false)
     assert.equal(verifyXHubSignature256(body, undefined, 'test-secret'), false)
   })
+
+  it('rejeita appSecret vazio', () => {
+    const body = '{"ok":true}'
+    const header = signBody(body, '')
+    assert.equal(verifyXHubSignature256(body, header, ''), false)
+    assert.equal(verifyXHubSignature256(body, header, '   '), false)
+  })
 })

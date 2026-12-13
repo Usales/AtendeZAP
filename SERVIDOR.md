@@ -59,11 +59,14 @@ Instale como serviço Windows: `cloudflared service install` (depois de ter o co
 
 Guia completo: [`docs/GOLIVE.md`](docs/GOLIVE.md)
 
-- `ATENDEZAP_PROD=1` (o `servidor.ps1` já define) + `JWT_SECRET` ≥32 chars
-- Sessão só em cookie `httpOnly` (sem JWT no `localStorage` / sem `?token=` no SSE)
+- `ATENDEZAP_PROD=1` (o `servidor.ps1` já define) + `JWT_SECRET` ≥32 chars (também cifra tokens WA + sessões Baileys at-rest)
+- Sessão só em cookie `httpOnly` (Bearer desligado em produção; sem JWT no `localStorage` / sem `?token=` no SSE)
 - `ALLOW_TRYCLOUDFLARE=0` + `PUBLIC_URL` / `ALLOWED_ORIGINS` no domínio fixo
-- Backup: `scripts\backup-all.ps1` (+ `instalar-backup.ps1`) — inclui DB, `sessions/`, `uploads/`
-- Restore testado: `scripts\restore-backup.ps1 -Stamp …`
-- Monitor: UptimeRobot em `/health` ou `scripts\health-watch.ps1`
+- Pix/beneficiário só no `.env` local — nunca no git / `.env.example`
+- Tempo real (SSE) é **por processo**: após restart o painel reconecta; multi-instância precisa Redis pub/sub
+- Rate limit in-memory (API + SSE); multi-processo → Redis
+- Backup: `scripts\backup-all.ps1` (+ `instalar-backup.ps1`) — DB via `VACUUM INTO`, + `sessions/` (já cifradas), `uploads/`
+- Restore: API **parada** → `scripts\restore-backup.ps1 -Stamp …` (ou `-StopApi`)
+- Monitor: UptimeRobot em `/health` (`ok`/`db`/`whatsapp`) ou `scripts\health-watch.ps1`
 - Túnel fixo: `scripts\tunel-nomeado.ps1` (não use trycloudflare com cliente real)
 - Aceite Termos + Baileys no primeiro login; páginas `/termos` `/privacidade` `/dpa`

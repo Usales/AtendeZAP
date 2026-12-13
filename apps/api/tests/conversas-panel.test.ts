@@ -71,7 +71,10 @@ describe('painel conversas etapa 4', () => {
       headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
     })
     assert.equal(list.statusCode, 200)
-    const rows = list.json() as { id: string; telefone: string; atendimentoHumano: boolean }[]
+    const payload = list.json() as {
+      items: { id: string; telefone: string; atendimentoHumano: boolean }[]
+    }
+    const rows = payload.items
     const mine = rows.find((r) => r.telefone === phone)
     assert.ok(mine)
     assert.equal(mine.atendimentoHumano, true)
@@ -155,8 +158,8 @@ describe('painel conversas etapa 4', () => {
       headers: { cookie: `az_session=${token}`, 'x-empresa-id': empresaId },
     })
     assert.equal(list.statusCode, 200)
-    const rows = list.json() as { id: string }[]
-    assert.equal(rows.some((r) => r.id === conv.id), true)
+    const payload = list.json() as { items: { id: string }[] }
+    assert.equal(payload.items.some((r) => r.id === conv.id), true)
 
     await app.inject({
       method: 'POST',

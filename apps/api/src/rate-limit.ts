@@ -1,4 +1,8 @@
-/** Rate limit simples in-memory (por IP). Ponytail: sobe para Redis se multi-instância. */
+/**
+ * Rate limit in-memory (por IP).
+ * ponytail: reseta no restart e não escala multi-processo.
+ * Upgrade: Redis (INCR + EXPIRE) compartilhado entre workers/instâncias.
+ */
 const buckets = new Map<string, { n: number; reset: number }>()
 
 export function checkRateLimit(key: string, limit: number, windowMs = 60_000): boolean {

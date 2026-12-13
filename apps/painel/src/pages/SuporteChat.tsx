@@ -2,13 +2,16 @@ import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
 import { api, authFetchHeaders, getUser, openEvents } from '../api'
 import { EMOJI_CATS, loadRecentEmojis, pushRecentEmoji } from '../emoji-data'
 import { UserAvatar } from '../EditPerfilModal'
+import { SuporteInboxPage } from './SuporteInbox'
 
 type Msg = {
   id: string
+  ticketId?: string | null
   texto: string
   file: string | null
   mime: string | null
   nomeFile: string | null
+  interna?: boolean
   createdAt: string
   autor: {
     id: string
@@ -17,6 +20,12 @@ type Msg = {
     hasFoto?: boolean
     fotoUrl?: string | null
   }
+}
+
+type TicketBrief = {
+  id: string
+  status: string
+  numero: number
 }
 
 type TypingPeer = { userId: string; nome: string; perfil: string }
@@ -134,9 +143,10 @@ function AnexoBubble({ m }: { m: Msg }) {
   )
 }
 
-export function SuporteChatPage() {
+function SuportePortalPage() {
   const me = getUser()
   const [msgs, setMsgs] = useState<Msg[]>([])
+  const [ticket, setTicket] = useState<TicketBrief | null>(null)
   const [texto, setTexto] = useState('')
   const [erro, setErro] = useState('')
   const [busy, setBusy] = useState(false)
@@ -158,8 +168,13 @@ export function SuporteChatPage() {
   }, [emojiCat, emojiRecent])
 
   async function load() {
-    const list = await api<Msg[]>('/api/suporte/mensagens')
-    setMsgs(list)
+    const [list, tickets] = await Promise.all([
+      api<Msg[]>('/api/suporte/mensagens'),
+      api<TicketBrief[]>('/api/suporte/tickets').catch(() => [] as TicketBrief[]),
+    ])
+    setMsgs(list.filter((m) => !m.interna))
+    const open = tickets.find((t) => t.status !== 'encerrado')
+    setTicket(open || tickets[0] || null)
   }
 
   useEffect(() => {
@@ -173,11 +188,17 @@ export function SuporteChatPage() {
     const unsub = openEvents((name, data) => {
       if (name === 'suporte') {
         const m = data as Msg
-        if (!m?.id) return
+        if (!m?.id || m.interna) return
         setMsgs((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]))
         if (m.autor.id !== me?.id) {
           setTypingPeers((prev) => prev.filter((p) => p.userId !== m.autor.id))
         }
+        return
+      }
+      if (name === 'suporte_ticket') {
+        const t = data as TicketBrief
+        if (!t?.id) return
+        setTicket((prev) => (prev && prev.id === t.id ? { ...prev, ...t } : prev || t))
         return
       }
       if (name !== 'suporte_typing') return
@@ -266,6 +287,7 @@ export function SuporteChatPage() {
       })
       setTexto('')
       setMsgs((prev) => (prev.some((x) => x.id === created.id) ? prev : [...prev, created]))
+      void load()
     } catch (err) {
       setErro(err instanceof Error ? err.message : 'Erro')
     } finally {
@@ -368,6 +390,14 @@ export function SuporteChatPage() {
       {erro && (
         <div className="flash-msg">
           <span className="error">{erro}</span>
+        </div>
+      )}
+
+      {ticket?.status === 'encerrado' && (
+        <div className="flash-msg">
+          <span className="muted">
+            Ticket #{ticket.numero} encerrado. Envie uma mensagem para abrir um novo.
+          </span>
         </div>
       )}
 
@@ -532,4 +562,9 @@ export function SuporteChatPage() {
       </form>
     </div>
   )
+}
+
+export function SuporteChatPage() {
+  if (getUser()?.perfil === 'super_admin') return <SuporteInboxPage />
+  return <SuportePortalPage />
 }

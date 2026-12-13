@@ -8,8 +8,10 @@ type WaStatus = {
   qrDataUrl: string | null
   phoneE164: string | null
   lastError: string | null
+  hasSavedSession?: boolean
   msgsEnviadasMes: number
   msgsMesRef: string
+  msgsMesLimite?: number | null
   aviso: string
 }
 
@@ -173,9 +175,14 @@ export function WhatsAppPage() {
           </p>
           <p className="muted">{wa?.aviso}</p>
           <p className="muted">
-            Mensagens enviadas no mês (contagem interna): <strong>{wa?.msgsEnviadasMes ?? 0}</strong>
+            Mensagens enviadas no mês: <strong>{wa?.msgsEnviadasMes ?? 0}</strong>
+            {wa?.msgsMesLimite ? ` / ${wa.msgsMesLimite}` : ''}
             {wa?.msgsMesRef ? ` (${wa.msgsMesRef})` : ''}
+            {!wa?.msgsMesLimite ? ' — sem teto (MSGS_MES_LIMITE_PADRAO)' : ''}
           </p>
+          {wa?.hasSavedSession && wa.status !== 'open' && (
+            <p className="muted">Sessão salva no disco — retomando após restart…</p>
+          )}
         </div>
       </div>
     </div>

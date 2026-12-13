@@ -9,7 +9,7 @@
     "dev:all": "npm run dev & npm run dev:painel",
     "build": "npm run build -w @atendezap/api && npm run build -w @atendezap/painel",
     "build:painel": "npm run build -w @atendezap/painel",
-    "start:server": "npm run build:painel && npm run start:prod -w @atendezap/api",
+    "start:server": "npm run build && npm run start:prod -w @atendezap/api",
     "test": "npm run test -w @atendezap/api",
     "db:push": "npm run db:push -w @atendezap/api",
     "db:seed": "npm run db:seed -w @atendezap/api",

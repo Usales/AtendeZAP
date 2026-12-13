@@ -139,7 +139,26 @@ export function LoginPage() {
     return () => window.clearTimeout(t)
   }, [intro, emailId])
 
-  if (getUser()) return <Navigate to="/" replace />
+  const [bootAuth, setBootAuth] = useState<'check' | 'in' | 'out'>(() =>
+    getUser() ? 'in' : 'check',
+  )
+
+  useEffect(() => {
+    if (bootAuth !== 'check') return
+    api<{ user: User }>('/api/auth/me')
+      .then((r) => {
+        if (r.user) {
+          setSession(r.user)
+          setBootAuth('in')
+        } else {
+          setBootAuth('out')
+        }
+      })
+      .catch(() => setBootAuth('out'))
+  }, [bootAuth])
+
+  if (bootAuth === 'check') return null
+  if (bootAuth === 'in' || getUser()) return <Navigate to="/" replace />
 
   async function onSubmit(e: FormEvent) {
     e.preventDefault()

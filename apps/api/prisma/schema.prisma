@@ -2,7 +2,7 @@ generator client {
   provider = "prisma-client-js"
 }
 
-// Stage 1 local: SQLite (sem Docker). Produção: troque para PostgreSQL + Neon/Railway.
+// Local/dev: sqlite. Produção 24h: PostgreSQL — ver docs/POSTGRES.md
 datasource db {
   provider = "sqlite"
   url      = env("DATABASE_URL")
@@ -44,7 +44,8 @@ model Empresa {
   pedidos      Pedido[]
   usuarios     UsuarioPainel[]
   adicionais   Adicional[]
-  suporteMsgs  SuporteMsg[]
+  suporteMsgs    SuporteMsg[]
+  suporteTickets SuporteTicket[]
 }
 
 model WhatsappConta {
@@ -84,7 +85,8 @@ model UsuarioPainel {
   conversas Conversas[] @relation("AtendenteConversas")
   notas     NotaInterna[]
   auditorias Auditoria[]
-  suporteMsgs SuporteMsg[]
+  suporteMsgs    SuporteMsg[]
+  suporteTickets SuporteTicket[] @relation("SuporteAssignee")
 
   @@index([empresaId, onlineAt])
 }
@@ -206,6 +208,10 @@ model Mensagem {
   payloadJson   String?
   /** Preenchido no REVOKE (apagar para todos) — conteúdo permanece no painel */
   apagadaEm     DateTime?
+  /** Mensagem citada (reply) no painel */
+  replyToId     String?
+  editedAt      DateTime?
+  encaminhada   Boolean   @default(false)
   createdAt     DateTime  @default(now())
 
   empresa Empresa @relation(fields: [empresaId], references: [id], onDelete: Cascade)
@@ -213,6 +219,7 @@ model Mensagem {
   @@unique([empresaId, waMessageId])
   @@index([empresaId, createdAt])
   @@index([empresaId, telefone, createdAt])
+  @@index([empresaId, replyToId])
 }
 
 model BlocoAutomacao {
@@ -386,21 +393,48 @@ model PedidoItem {
   @@index([pedidoId])
 }
 
-/** Chat de suporte da empresa com o operador (super_admin). */
+/** Ticket de suporte (estilo Zendesk) — um aberto por empresa. */
+model SuporteTicket {
+  id          String    @id @default(cuid())
+  numero      Int       @unique
+  empresaId   String
+  status      String // em_espera | em_atendimento | fora_hora | encerrado
+  prioridade  String    @default("normal") // baixa | normal | alta | urgente
+  assunto     String    @default("")
+  tagsJson    String    @default("[]")
+  assigneeId  String?
+  ultimaMsgAt DateTime  @default(now())
+  encerradoAt DateTime?
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+
+  empresa   Empresa        @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  assignee  UsuarioPainel? @relation("SuporteAssignee", fields: [assigneeId], references: [id], onDelete: SetNull)
+  mensagens SuporteMsg[]
+
+  @@index([status, ultimaMsgAt])
+  @@index([empresaId, status])
+}
+
+/** Mensagem de um ticket de suporte (interna = só operador). */
 model SuporteMsg {
   id        String   @id @default(cuid())
   empresaId String
+  ticketId  String?
   autorId   String
   texto     String   @default("")
   file      String?
   mime      String?
   nomeFile  String?
+  interna   Boolean  @default(false)
   createdAt DateTime @default(now())
 
-  empresa Empresa       @relation(fields: [empresaId], references: [id], onDelete: Cascade)
-  autor   UsuarioPainel @relation(fields: [autorId], references: [id], onDelete: Cascade)
+  empresa Empresa        @relation(fields: [empresaId], references: [id], onDelete: Cascade)
+  ticket  SuporteTicket? @relation(fields: [ticketId], references: [id], onDelete: Cascade)
+  autor   UsuarioPainel  @relation(fields: [autorId], references: [id], onDelete: Cascade)
 
   @@index([empresaId, createdAt])
+  @@index([ticketId, createdAt])
 }
 
 // ============================================================

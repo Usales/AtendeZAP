@@ -61,6 +61,21 @@ const base: EmpresaBilling = {
 }
 
 {
+  // 23h BRT do dia 5 = ainda ciclo 1–5; em UTC já é dia 6 → bug antigo
+  const now = new Date('2026-03-05T23:00:00-03:00')
+  const e = {
+    ...base,
+    situacao: 'paga' as const,
+    pagoAte: null,
+    cicloDiaIni: 1,
+    cicloDiaFim: 5,
+  }
+  assert(pagamentoEmDia(e, now), '23h BRT do dia 5 ainda na janela (não UTC)')
+  const s = resolveBilling(e, now)
+  assert(s.situacao === 'paga' && s.podeComunicar, 'paga às 23h SP no fim do ciclo')
+}
+
+{
   const now = new Date('2026-03-10T12:00:00Z')
   const s = resolveBilling(
     {

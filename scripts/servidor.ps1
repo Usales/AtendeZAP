@@ -15,9 +15,9 @@ powercfg /change standby-timeout-dc 0 2>$null
 $env:ATENDEZAP_PROD = '1'
 $env:NODE_ENV = 'production'
 
-Write-Host 'Build do painel...' -ForegroundColor Yellow
-npm run build:painel
-if ($LASTEXITCODE -ne 0) { throw 'Falha no build do painel' }
+Write-Host 'Build API + painel...' -ForegroundColor Yellow
+npm run build
+if ($LASTEXITCODE -ne 0) { throw 'Falha no build' }
 
-Write-Host 'Iniciando API (painel em / )...' -ForegroundColor Green
+Write-Host 'Iniciando API (dist + painel em / )...' -ForegroundColor Green
 npm run start:prod -w @atendezap/api

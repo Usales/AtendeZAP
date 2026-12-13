@@ -597,11 +597,6 @@ export function PreferenciasPage() {
           checked={prefs.confirmLimpar}
           onChange={(v) => patch({ confirmLimpar: v })}
         />
-        <PrefSwitch
-          title={t('confirmTransfer', prefs.locale)}
-          checked={prefs.confirmTransferir}
-          onChange={(v) => patch({ confirmTransferir: v })}
-        />
       </section>
 
       <section className="settings-card pref-card pref-card-last">

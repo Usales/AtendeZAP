@@ -54,8 +54,11 @@ const STATUS_TAB = {
 const ENCERRAR_TAB = {
   id: 'encerramento',
   label: 'Encerramento',
-  hint: 'Mensagem enviada no WhatsApp ao Encerrar ou Devolver o atendimento humano na Inbox.',
+  hint: 'Msgs ao Encerrar/Devolver na Inbox e quando a loja está fora do horário comercial.',
 } as const
+
+const MSG_FORA_HORA_DEFAULT =
+  'Estamos fora do horário agora. Assim que abrirmos, retornamos! Digite *menu*.'
 
 const AUTO_TAB = {
   id: 'automacoes',
@@ -208,6 +211,8 @@ export function AutomacaoPage() {
   const [statusOpenKey, setStatusOpenKey] = useState<string | null>(null)
   const [msgEncerrar, setMsgEncerrar] = useState(MSG_ENCERRAR_DEFAULT)
   const [encerrarSaving, setEncerrarSaving] = useState(false)
+  const [msgForaHora, setMsgForaHora] = useState(MSG_FORA_HORA_DEFAULT)
+  const [foraHoraSaving, setForaHoraSaving] = useState(false)
   const [erro, setErro] = useState('')
   const [msg, setMsg] = useState('')
   const [loading, setLoading] = useState(true)
@@ -236,13 +241,14 @@ export function AutomacaoPage() {
     const [b, a, cfg, at] = await Promise.all([
       api<Bloco[]>('/api/blocos'),
       api<AutomacaoItem[]>('/api/automacoes'),
-      api<{ textosJson?: string }>('/api/config'),
+      api<{ textosJson?: string; msgForaHora?: string | null }>('/api/config'),
       api<{ id: string }[]>('/api/atalhos').catch(() => [] as { id: string }[]),
     ])
     setBlocos(b)
     setAutomacoes(a)
     setStatusMsgs(parseStatusMsgs(cfg.textosJson))
     setMsgEncerrar(parseMsgEncerrar(cfg.textosJson))
+    setMsgForaHora((cfg.msgForaHora || '').trim() || MSG_FORA_HORA_DEFAULT)
     setAtalhosCount(at.length)
   }
 
@@ -305,6 +311,26 @@ export function AutomacaoPage() {
       throw err
     } finally {
       setEncerrarSaving(false)
+    }
+  }
+
+  async function saveMsgForaHora(text: string) {
+    setForaHoraSaving(true)
+    setErro('')
+    setMsg('')
+    try {
+      const cleaned = text.trim().slice(0, 500)
+      await api('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({ msgForaHora: cleaned }),
+      })
+      setMsgForaHora(cleaned || MSG_FORA_HORA_DEFAULT)
+      setMsg(cleaned ? 'Mensagem fora de horário salva.' : 'Fora de horário: sem envio automático.')
+    } catch (err) {
+      setErro(err instanceof Error ? err.message : 'Erro ao salvar fora de horário')
+      throw err
+    } finally {
+      setForaHoraSaving(false)
     }
   }
 
@@ -722,6 +748,20 @@ export function AutomacaoPage() {
             busy={encerrarSaving}
             onSave={async (text) => {
               await saveMsgEncerrar(text)
+            }}
+          />
+          <StatusMsgEditor
+            statusKey="fora_hora"
+            label="Fora de horário comercial"
+            hint="WhatsApp automático quando a loja está fechada/pausada/fora da grade"
+            subtitle="Texto · bot"
+            value={msgForaHora}
+            defaultText={MSG_FORA_HORA_DEFAULT}
+            previewPrefix=""
+            forceOpen
+            busy={foraHoraSaving}
+            onSave={async (text) => {
+              await saveMsgForaHora(text)
             }}
           />
         </div>

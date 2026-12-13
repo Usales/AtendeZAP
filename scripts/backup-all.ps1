@@ -1,4 +1,4 @@
-﻿# Backup: SQLite + sessions Baileys + uploads
+﻿# Backup: SQLite (VACUUM INTO) + sessions Baileys + uploads
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $PSScriptRoot
 $DestRoot = Join-Path $Root 'backups'
@@ -7,8 +7,12 @@ $Dest = Join-Path $DestRoot $stamp
 New-Item -ItemType Directory -Force -Path $Dest | Out-Null
 
 $Db = Join-Path $Root 'apps\api\prisma\dev.db'
+$DestDb = Join-Path $Dest 'dev.db'
 if (Test-Path $Db) {
-  Copy-Item $Db (Join-Path $Dest 'dev.db')
+  # Snapshot consistente (inclui WAL) — não use Copy-Item em DB quente
+  $backupJs = Join-Path $PSScriptRoot 'backup-sqlite.mjs'
+  & node $backupJs $Db $DestDb
+  if ($LASTEXITCODE -ne 0) { throw "Backup SQLite falhou (VACUUM INTO)" }
 } else {
   Write-Warning "DB não encontrado: $Db"
 }

@@ -17,9 +17,9 @@ type Mensalidade = {
   percentualRestante: number
   periodoLabel: string
   priceLabel: string
-  pixCopiaCola: string
-  pixBeneficiario: string
-  pixQrUrl: string
+  pixCopiaCola: string | null
+  pixBeneficiario: string | null
+  pixQrUrl: string | null
   supportWhatsapp: string | null
   supportHours: string
 }
@@ -169,39 +169,48 @@ export function MensalidadePage() {
 
       <div className="card" style={{ margin: '0 1.35rem 1.35rem' }}>
         <h3 style={{ marginTop: 0 }}>Como renovar</h3>
-        <p className="muted">
-          O pagamento é <strong>mensal</strong> por este Pix para{' '}
-          <strong>{data.pixBeneficiario}</strong>. Dúvidas ou envio de comprovante: abra{' '}
-          <strong>Suporte</strong> no menu (ícone de fones, abaixo de Mensalidade) e fale direto com o
-          operador no chat — dá para anexar o comprovante.
-          {data.supportHours ? ` Atendimento: ${data.supportHours}.` : ''} Quando confirmarmos, a data
-          “pago até” é atualizada e o tempo livre/cobertura volta a aparecer aqui.
-        </p>
-
-        <div className="mensal-pix">
-          <div className="mensal-pix-qr">
-            <img src={data.pixQrUrl} alt="QR Code Pix da mensalidade" width={220} height={220} />
-          </div>
-          <div className="mensal-pix-copy">
-            <label>
-              Pix copia e cola
-              <textarea
-                readOnly
-                rows={4}
-                value={data.pixCopiaCola}
-                onFocus={(e) => e.currentTarget.select()}
-              />
-            </label>
-            <div className="row" style={{ marginTop: 8, flexWrap: 'wrap', gap: 8 }}>
-              <button type="button" className="btn" onClick={() => void copiarPix()}>
-                {copiado ? 'Copiado!' : 'Copiar código Pix'}
-              </button>
-              <a className="btn secondary" href="/suporte-chat">
-                Abrir Suporte
-              </a>
+        {data.pixCopiaCola && data.pixQrUrl ? (
+          <>
+            <p className="muted">
+              O pagamento é <strong>mensal</strong> por este Pix para{' '}
+              <strong>{data.pixBeneficiario || 'o beneficiário cadastrado'}</strong>. Dúvidas ou envio
+              de comprovante: abra <strong>Suporte</strong> no menu e fale direto com o operador no
+              chat — dá para anexar o comprovante.
+              {data.supportHours ? ` Atendimento: ${data.supportHours}.` : ''} Quando confirmarmos, a
+              data “pago até” é atualizada e o tempo livre/cobertura volta a aparecer aqui.
+            </p>
+            <div className="mensal-pix">
+              <div className="mensal-pix-qr">
+                <img src={data.pixQrUrl} alt="QR Code Pix da mensalidade" width={220} height={220} />
+              </div>
+              <div className="mensal-pix-copy">
+                <label>
+                  Pix copia e cola
+                  <textarea
+                    readOnly
+                    rows={4}
+                    value={data.pixCopiaCola}
+                    onFocus={(e) => e.currentTarget.select()}
+                  />
+                </label>
+                <div className="row" style={{ marginTop: 8, flexWrap: 'wrap', gap: 8 }}>
+                  <button type="button" className="btn" onClick={() => void copiarPix()}>
+                    {copiado ? 'Copiado!' : 'Copiar código Pix'}
+                  </button>
+                  <a className="btn secondary" href="/suporte-chat">
+                    Abrir Suporte
+                  </a>
+                </div>
+              </div>
             </div>
-          </div>
-        </div>
+          </>
+        ) : (
+          <p className="muted">
+            O Pix da mensalidade fica disponível para o <strong>dono</strong> da conta. Em caso de
+            dúvida, peça ao dono ou abra o <a href="/suporte-chat">Suporte</a>.
+            {data.supportHours ? ` Atendimento: ${data.supportHours}.` : ''}
+          </p>
+        )}
       </div>
     </div>
   )

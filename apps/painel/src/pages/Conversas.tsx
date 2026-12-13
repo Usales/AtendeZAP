@@ -1,7 +1,22 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
-import { api, authFetchHeaders, getEmpresaId, openEvents } from '../api'
+import { api, openEvents } from '../api'
+import { ChatAvatar, GrupoMembroAva, PeerAvatar } from '../components/conversas/avatars'
+import { BubbleMedia, isStickerMsg, MediaLightbox } from '../components/conversas/media-bubbles'
 import { EditableStoreTitle } from '../components/EditableStoreTitle'
+import {
+  canEditOutbound,
+  MsgContextMenu,
+  MsgEditPrompt,
+  MsgForwardModal,
+  MsgReactPicker,
+  MsgReactions,
+  MsgReplyQuote,
+  MsgSelectBar,
+  type MsgMenuAction,
+  type MsgReaction,
+  type ReplyPreview,
+} from '../components/MsgActions'
 import { WaFormattedText } from '../components/WaFormattedText'
 import { EMOJI_CATS, loadRecentEmojis, pushRecentEmoji } from '../emoji-data'
 import { UserAvatar } from '../EditPerfilModal'
@@ -12,279 +27,36 @@ import {
   setOpenInboxConversaId,
   type UiPrefs,
 } from '../ui-prefs'
-
-type Conversa = {
-  id: string
-  telefone: string
-  telefoneFmt?: string
-  nomeExibicao?: string
-  estado: string
-  atendimentoHumano: boolean
-  pendentePainel: boolean
-  alertaJanela24h: boolean
-  janela24hAberta: boolean
-  online?: boolean
-  composing?: boolean
-  statusTexto?: string
-  bloqueado?: boolean
-  isLid?: boolean
-  isCanal?: boolean
-  isGrupo?: boolean
-  isWhatsAppOficial?: boolean
-  waLid?: string | null
-  empresaNome?: string | null
-  tipoContato?: string
-  salvo?: boolean
-  fotoUrl?: string | null
-  tags?: string[]
-  naoLidas?: number
-  ultimaPreview?: string | null
-  ultimaPreviewAt?: string | null
-  ultimaPreviewDir?: string | null
-  ultimaPreviewStatus?: string | null
-  atendenteId?: string | null
-  atendenteNome?: string | null
-  fixada?: boolean
-  ultimaMsgClienteAt: string | null
-  cliente: {
-    id?: string
-    nome: string | null
-    telefone: string
-    bloqueado?: boolean
-    waLid?: string | null
-    empresaNome?: string | null
-    tipoContato?: string
-    salvo?: boolean
-    fotoUrl?: string | null
-  }
-}
-
-type InboxAba = 'conversas' | 'atualizacoes' | 'comunidades'
-
-type InboxBucket = 'fora_hora' | 'em_atendimento' | 'em_espera' | 'historico'
-
-const INBOX_SECOES: { id: InboxBucket; label: string }[] = [
-  { id: 'em_espera', label: 'Em espera' },
-  { id: 'em_atendimento', label: 'Em atendimento' },
-  { id: 'fora_hora', label: 'Fora de hora' },
-]
-
-function bucketInbox(c: Conversa): InboxBucket {
-  const tags = c.tags || []
-  const fora = c.estado === 'fora_hora' || tags.includes('fora_hora')
-  if (fora && !c.atendenteId) return 'fora_hora'
-  if (c.atendimentoHumano && c.atendenteId) return 'em_atendimento'
-  // Robô ativo (fluxo / pedido) fica visível em Em espera — senão some no Histórico
-  // (e some de vez com “esconder conversas antigas”).
-  if (c.estado === 'auto' || c.estado.startsWith('pedido_')) return 'em_espera'
-  if (c.pendentePainel || (c.atendimentoHumano && !c.atendenteId)) return 'em_espera'
-  return 'historico'
-}
-
-/** Compose liberado só depois de assumir (1:1 sem dono). */
-function precisaAssumir(c: Conversa) {
-  if (c.isCanal || c.isGrupo || c.isWhatsAppOficial) return false
-  return !c.atendimentoHumano || !c.atendenteId
-}
-
-function sortInboxRows(rows: Conversa[]) {
-  return [...rows].sort((a, b) => {
-    const fa = a.fixada ? 1 : 0
-    const fb = b.fixada ? 1 : 0
-    if (fb !== fa) return fb - fa
-    const ta = a.ultimaPreviewAt ? new Date(a.ultimaPreviewAt).getTime() : 0
-    const tb = b.ultimaPreviewAt ? new Date(b.ultimaPreviewAt).getTime() : 0
-    if (tb !== ta) return tb - ta
-    return (b.naoLidas ?? 0) - (a.naoLidas ?? 0)
-  })
-}
-
-// ponytail: self-check da classificação exclusiva das filas
-if (import.meta.env.DEV) {
-  const stub = (p: Partial<Conversa>): Conversa =>
-    ({
-      id: 'x',
-      telefone: '1',
-      estado: 'ativo',
-      atendimentoHumano: false,
-      pendentePainel: false,
-      alertaJanela24h: false,
-      janela24hAberta: true,
-      ultimaMsgClienteAt: null,
-      cliente: { nome: null, telefone: '1' },
-      ...p,
-    }) as Conversa
-  console.assert(bucketInbox(stub({ estado: 'fora_hora' })) === 'fora_hora')
-  console.assert(bucketInbox(stub({ tags: ['fora_hora'], atendenteId: 'a', atendimentoHumano: true })) === 'em_atendimento')
-  console.assert(bucketInbox(stub({ pendentePainel: true })) === 'em_espera')
-  console.assert(bucketInbox(stub({ atendimentoHumano: true })) === 'em_espera')
-  console.assert(bucketInbox(stub({ estado: 'pedido_smart_quiz' })) === 'em_espera')
-  console.assert(bucketInbox(stub({ estado: 'auto' })) === 'em_espera')
-  console.assert(bucketInbox(stub({})) === 'historico')
-}
-
-type WaComunidade = {
-  id: string
-  nome: string
-  participantes: number
-  anuncios: boolean
-  fotoUrl?: string | null
-}
-
-type Mensagem = {
-  id: string
-  direcao: string
-  tipo: string
-  texto: string | null
-  status: string | null
-  apagadaEm?: string | null
-  createdAt: string
-  mediaUrl?: string | null
-  mediaMime?: string | null
-  mediaNome?: string | null
-  remetenteNome?: string | null
-  remetenteTelefone?: string | null
-}
-
-type Nota = {
-  id: string
-  texto: string
-  createdAt: string
-  autorNome?: string
-  autor?: { nome: string }
-}
-
-type Atalho = {
-  id: string
-  fase: string
-  pasta?: string
-  titulo: string
-  corpo: string
-  tecla?: string | null
-  usuarioId: string | null
-}
-
-type Atendente = {
-  id: string
-  nome: string
-  perfil: string
-  online: boolean
-  hasFoto?: boolean
-  fotoUrl?: string | null
-}
-
-type PopsingState = {
-  conversaId: string | null
-  mode: 'salvar' | 'renomear' | 'novo'
-  nome: string
-  empresaNome: string
-  telefone: string
-  tipoContato: string
-  isLid: boolean
-}
-
-type WaStatus = {
-  status: 'idle' | 'connecting' | 'qr' | 'open' | 'close'
-  qrDataUrl: string | null
-  phoneE164: string | null
-  lastError: string | null
-}
+import { tickClass, tickTitle, ticks } from './conversas/delivery-ticks'
+import { dayKey, dayLabel, formatTelBr, isLidDigits, NomeComVerificado } from './conversas/format'
+import {
+  IconAbaAtualizacoes,
+  IconAbaComunidades,
+  IconAbaConversas,
+  IconAttach,
+  IconCanal,
+  IconEmoji,
+  IconGrupo,
+  IconMore,
+  IconPin,
+  IconRecent,
+  IconSearch,
+  IconSend,
+} from './conversas/icons'
+import { bucketInbox, INBOX_SECOES, precisaAssumir, sortInboxRows, TAG_PRESETS } from './conversas/inbox'
+import type {
+  Atalho,
+  Conversa,
+  InboxAba,
+  InboxBucket,
+  Mensagem,
+  Nota,
+  PopsingState,
+  WaComunidade,
+  WaStatus,
+} from './conversas/types'
 
 const KEEP_LINK_KEY = 'az_manter_ligacao'
-const TAG_PRESETS = ['vip', 'atraso', 'reclamacao', 'fora_hora', 'pedido']
-
-/** Estados WA: pending(relógio) → sent(1✓) → delivered(2✓ cinza) → read(2✓ azul) */
-function tickTitle(status: string | null | undefined) {
-  if (status === 'read') return 'Lida'
-  if (status === 'delivered') return 'Entregue'
-  if (status === 'sent') return 'Enviada'
-  if (status === 'failed') return 'Falhou o envio'
-  return 'Aguardando envio'
-}
-
-function TickClockIcon() {
-  return (
-    <svg className="tick-clock" viewBox="0 0 16 16" width="12" height="12" aria-hidden>
-      <circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" strokeWidth="1.4" />
-      <path
-        d="M8 4.75V8.1l2.35 1.4"
-        fill="none"
-        stroke="currentColor"
-        strokeWidth="1.4"
-        strokeLinecap="round"
-        strokeLinejoin="round"
-      />
-    </svg>
-  )
-}
-
-function ticks(status: string | null | undefined) {
-  if (status === 'read' || status === 'delivered') {
-    return (
-      <>
-        <span>✓</span>
-        <span>✓</span>
-      </>
-    )
-  }
-  if (status === 'sent') return <span>✓</span>
-  if (status === 'failed') return <span>!</span>
-  return <TickClockIcon />
-}
-
-function tickClass(status: string | null | undefined) {
-  if (status === 'read') return 'tick read'
-  if (status === 'delivered') return 'tick delivered'
-  if (status === 'sent') return 'tick sent'
-  if (status === 'failed') return 'tick failed'
-  return 'tick pending'
-}
-
-function IconMore() {
-  return (
-    <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
-      <path fill="currentColor" d="M12 8c1.1 0 2-.9 2-2s-.9-2-2-2-2 .9-2 2 .9 2 2 2zm0 2c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2zm0 6c-1.1 0-2 .9-2 2s.9 2 2 2 2-.9 2-2-.9-2-2-2z" />
-    </svg>
-  )
-}
-
-function IconPin({ size = 16 }: { size?: number }) {
-  return (
-    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
-      <path fill="currentColor" d="M16 12V4h1V2H7v2h1v8l-2 2v2h5.2v6h1.6v-6H18v-2l-2-2z" />
-    </svg>
-  )
-}
-
-function IconAttach() {
-  return (
-    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-      <path fill="currentColor" d="M16.5 6.5v10.2a4.5 4.5 0 0 1-9 0V6.1a2.9 2.9 0 0 1 5.8 0v9.7a1.3 1.3 0 0 1-2.6 0V7.2h1.5v8.6a2.8 2.8 0 0 0 5.6 0V6.1a4.4 4.4 0 0 0-8.8 0v10.6a5.9 5.9 0 0 0 11.8 0V6.5h-1.5z" />
-    </svg>
-  )
-}
-
-function IconEmoji() {
-  return (
-    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-      <path
-        fill="currentColor"
-        d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm-3.2 8.2a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4zm6.4 0a1.2 1.2 0 1 1 0-2.4 1.2 1.2 0 0 1 0 2.4zM12 17.2c-2.2 0-4.1-1.2-5-3h10c-.9 1.8-2.8 3-5 3z"
-      />
-    </svg>
-  )
-}
-
-function IconRecent({ size = 16 }: { size?: number }) {
-  return (
-    <svg viewBox="0 0 24 24" width={size} height={size} aria-hidden="true">
-      <path
-        fill="currentColor"
-        d="M12 2a10 10 0 1 0 10 10A10 10 0 0 0 12 2zm0 18a8 8 0 1 1 8-8 8 8 0 0 1-8 8zm.5-13H11v6l5.2 3.1.8-1.3-4.5-2.7z"
-      />
-    </svg>
-  )
-}
 
 function splitEmojis(s: string): string[] {
   const Seg = (Intl as unknown as { Segmenter?: new (l?: string, o?: { granularity: string }) => { segment: (t: string) => Iterable<{ segment: string }> } }).Segmenter
@@ -305,415 +77,6 @@ function isEmojiOnlyText(text: string) {
   return parts.length > 0 && parts.length <= 3
 }
 
-function IconSearch() {
-  return (
-    <svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
-      <path fill="currentColor" d="M15.5 14h-.8l-.3-.3A6.5 6.5 0 1 0 14 15.5l.3.3v.8l5 5 1.5-1.5-5-5zm-6 0A4.5 4.5 0 1 1 14 9.5 4.5 4.5 0 0 1 9.5 14z" />
-    </svg>
-  )
-}
-
-function IconSend() {
-  return (
-    <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true">
-      <path fill="currentColor" d="M2 21 23 12 2 3v7l15 2-15 2v7z" />
-    </svg>
-  )
-}
-
-function IconAbaConversas() {
-  return (
-    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-      <path fill="currentColor" d="M4 4h11a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H9l-4 3v-3H4a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2zm13 5h1a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2h-1v2l-3-2.2H11.5" />
-    </svg>
-  )
-}
-
-function IconAbaAtualizacoes() {
-  return (
-    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-      <path fill="currentColor" d="M12 3a7 7 0 0 1 7 7c0 2.4-1.2 4.5-3 5.7V18a1 1 0 0 1-1 1h-6a1 1 0 0 1-1-1v-2.3A7 7 0 0 1 12 3zm-2 17h4v1a1 1 0 0 1-1 1h-2a1 1 0 0 1-1-1v-1z" />
-    </svg>
-  )
-}
-
-function IconAbaComunidades() {
-  return (
-    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-      <path fill="currentColor" d="M8.5 13a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7zm7-1a3 3 0 1 1 0-6 3 3 0 0 1 0 6zM3 19.2C3 16.5 6.1 15 8.5 15s5.5 1.5 5.5 4.2V20H3v-.8zM14 20v-.6c0-1.5.6-2.7 1.6-3.5.9-.6 2.1-.9 3.4-.9 2.1 0 5 1.2 5 3.5V20H14z" />
-    </svg>
-  )
-}
-
-function IconCanal() {
-  return (
-    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-      <path fill="currentColor" d="M12 3 4.5 6.2v5.1C4.5 16.1 7.7 20.3 12 21.5c4.3-1.2 7.5-5.4 7.5-10.2V6.2L12 3zm0 2.1 5.5 2.3v4c0 3.7-2.4 7-5.5 8.1-3.1-1.1-5.5-4.4-5.5-8.1v-4L12 5.1z" />
-    </svg>
-  )
-}
-
-function IconGrupo() {
-  return (
-    <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
-      <path fill="currentColor" d="M8.5 13a3.5 3.5 0 1 1 0-7 3.5 3.5 0 0 1 0 7zm7-1a3 3 0 1 1 0-6 3 3 0 0 1 0 6zM3 19.2C3 16.5 6.1 15 8.5 15s5.5 1.5 5.5 4.2V20H3v-.8zM14 20v-.6c0-1.5.6-2.7 1.6-3.5.9-.6 2.1-.9 3.4-.9 2.1 0 5 1.2 5 3.5V20H14z" />
-    </svg>
-  )
-}
-
-/** Selo verificado estilo Meta/WhatsApp (conta oficial). */
-function IconVerifiedMeta({ size = 16 }: { size?: number }) {
-  return (
-    <svg
-      className="wa-verified"
-      viewBox="0 0 20 20"
-      width={size}
-      height={size}
-      aria-label="Verificado"
-      role="img"
-    >
-      <circle cx="10" cy="10" r="10" fill="#25D366" />
-      <path
-        fill="#fff"
-        d="M8.7 13.6 5.4 10.3l1.2-1.2 2.1 2.1 4.7-4.7 1.2 1.2-5.9 5.9z"
-      />
-    </svg>
-  )
-}
-
-function dayKey(iso: string) {
-  const d = new Date(iso)
-  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`
-}
-
-function dayLabel(iso: string) {
-  const d = new Date(iso)
-  const today = new Date()
-  const yest = new Date()
-  yest.setDate(today.getDate() - 1)
-  if (dayKey(iso) === dayKey(today.toISOString())) return 'Hoje'
-  if (dayKey(iso) === dayKey(yest.toISOString())) return 'Ontem'
-  return d.toLocaleDateString('pt-BR', { day: '2-digit', month: 'short', year: 'numeric' })
-}
-
-function iniciais(nome: string) {
-  return nome
-    .split(/\s+/)
-    .slice(0, 2)
-    .map((p) => p[0]?.toUpperCase() || '')
-    .join('')
-}
-
-/** Cache de blob por URL — evita piscar iniciais a cada poll da inbox. */
-const authBlobCache = new Map<string, string>()
-
-function isPublicStaticUrl(url: string) {
-  return url.startsWith('/') && !url.startsWith('/api/')
-}
-
-function useAuthBlobUrl(url: string | null | undefined) {
-  const [src, setSrc] = useState<string | null>(() => {
-    if (!url) return null
-    if (url.startsWith('data:') || /^https?:\/\//i.test(url) || isPublicStaticUrl(url)) return url
-    return authBlobCache.get(url) ?? null
-  })
-  const [failed, setFailed] = useState(false)
-
-  useEffect(() => {
-    if (!url) {
-      setSrc(null)
-      setFailed(false)
-      return
-    }
-    if (url.startsWith('data:') || /^https?:\/\//i.test(url) || isPublicStaticUrl(url)) {
-      setSrc(url)
-      setFailed(false)
-      return
-    }
-    const cached = authBlobCache.get(url)
-    if (cached) {
-      setSrc(cached)
-      setFailed(false)
-      return
-    }
-    // não zera src antigo → mantém foto enquanto busca (sem flash de iniciais)
-    setFailed(false)
-    let cancelled = false
-    ;(async () => {
-      const res = await fetch(url, { headers: authFetchHeaders(), credentials: 'include' })
-      if (!res.ok || cancelled) {
-        if (!cancelled && !authBlobCache.has(url)) setFailed(true)
-        return
-      }
-      const blob = await res.blob()
-      const type = (res.headers.get('content-type') || blob.type || '').split(';')[0]!.trim()
-      const objectUrl = URL.createObjectURL(type ? new Blob([blob], { type }) : blob)
-      authBlobCache.set(url, objectUrl)
-      if (!cancelled) setSrc(objectUrl)
-    })().catch(() => {
-      if (!cancelled && !authBlobCache.has(url)) setFailed(true)
-    })
-    return () => {
-      cancelled = true
-      // ponytail: não revoke — cache global; upgrade = LRU se memória apertar
-    }
-  }, [url])
-
-  return { src, failed, setFailed }
-}
-
-function ChatAvatar({
-  foto,
-  nome,
-  online,
-  size,
-}: {
-  foto: string | null
-  nome: string
-  online: boolean
-  size?: 'sm'
-}) {
-  const { src } = useAuthBlobUrl(foto)
-  // com foto carregada: mantém; iniciais só se nunca houve src
-  return (
-    <div className={`appchat-ava ${online ? 'online' : ''} ${size || ''}`}>
-      {src ? <img src={src} alt="" /> : iniciais(nome)}
-      {online && <span className="dot-online" />}
-    </div>
-  )
-}
-
-function PeerAvatar({
-  foto,
-  className,
-  fallback,
-}: {
-  foto: string | null
-  className?: string
-  fallback: ReactNode
-}) {
-  const { src } = useAuthBlobUrl(foto)
-  return (
-    <div className={`appchat-ava ${className || ''}`} aria-hidden="true">
-      {src ? <img src={src} alt="" /> : fallback}
-    </div>
-  )
-}
-
-function GrupoMembroAva({
-  foto,
-  nome,
-  onOpen,
-}: {
-  foto: string | null
-  nome: string
-  onOpen?: (src: string, nome: string) => void
-}) {
-  const { src } = useAuthBlobUrl(foto)
-  if (src && onOpen) {
-    return (
-      <button
-        type="button"
-        className="perfil-grupo-membro-ava clickable"
-        title="Ver foto"
-        aria-label={`Ver foto de ${nome || 'participante'}`}
-        onClick={(e) => {
-          e.stopPropagation()
-          onOpen(src, `${(nome || 'participante').replace(/[^\w\-]+/gi, '_').slice(0, 40)}.jpg`)
-        }}
-      >
-        <img src={src} alt="" />
-      </button>
-    )
-  }
-  return (
-    <div className="perfil-grupo-membro-ava" aria-hidden="true">
-      {src ? <img src={src} alt="" /> : <span>{(nome || '?').slice(0, 1).toUpperCase()}</span>}
-    </div>
-  )
-}
-
-/** Electron/Cursor bloqueia blob:/data: em <audio>/<video> (URL safety check). Cookie + ?empresaId= basta. */
-function mediaElementSrc(url: string) {
-  if (!url || url.startsWith('data:') || /^https?:\/\//i.test(url)) return url
-  const emp = getEmpresaId()
-  if (!emp) return url
-  const u = new URL(url, typeof window !== 'undefined' ? window.location.origin : 'http://local')
-  if (!u.searchParams.has('empresaId')) u.searchParams.set('empresaId', emp)
-  return `${u.pathname}${u.search}`
-}
-
-/** LID WhatsApp ≠ celular (mesma heurística do backend). */
-function isLidDigits(digits: string) {
-  const d = digits.replace(/\D/g, '')
-  return d.length >= 15 || (d.length >= 14 && !d.startsWith('55'))
-}
-
-function formatTelBr(digits: string) {
-  const d = digits.replace(/\D/g, '')
-  if (!d || isLidDigits(d)) return ''
-  if (d.length >= 12 && d.startsWith('55')) {
-    const rest = d.slice(2)
-    if (rest.length === 11) return `+55 ${rest.slice(0, 2)} ${rest.slice(2, 7)}-${rest.slice(7)}`
-    if (rest.length === 10) return `+55 ${rest.slice(0, 2)} ${rest.slice(2, 6)}-${rest.slice(6)}`
-  }
-  return d ? `+${d}` : ''
-}
-
-function MediaLightbox({
-  src,
-  nome,
-  onClose,
-}: {
-  src: string
-  nome: string
-  onClose: () => void
-}) {
-  useEffect(() => {
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose()
-    }
-    window.addEventListener('keydown', onKey)
-    return () => window.removeEventListener('keydown', onKey)
-  }, [onClose])
-
-  return (
-    <div className="media-lightbox" role="dialog" aria-modal="true" aria-label="Imagem" onClick={onClose}>
-      <button type="button" className="media-lightbox-x" aria-label="Fechar" onClick={onClose}>
-        ×
-      </button>
-      <a
-        className="media-lightbox-dl"
-        href={src}
-        download={nome || 'imagem.jpg'}
-        onClick={(e) => e.stopPropagation()}
-      >
-        Baixar
-      </a>
-      <img src={src} alt={nome || ''} onClick={(e) => e.stopPropagation()} />
-    </div>
-  )
-}
-
-function isStickerMsg(tipo?: string | null, mime?: string | null, nome?: string | null) {
-  if ((tipo || '').toLowerCase() === 'sticker') return true
-  const nomeL = (nome || '').toLowerCase()
-  if (nomeL.startsWith('sticker.')) return true
-  return (mime || '').toLowerCase().includes('webp') && nomeL.includes('sticker')
-}
-
-function AudioBubble({
-  src,
-  type,
-  onError,
-  autoplay,
-}: {
-  src: string
-  type?: string
-  onError: () => void
-  autoplay?: boolean
-}) {
-  const ref = useRef<HTMLAudioElement | null>(null)
-  useEffect(() => {
-    if (!autoplay || !ref.current) return
-    void ref.current.play().catch(() => {})
-  }, [autoplay, src])
-  return (
-    <audio
-      ref={ref}
-      className="bubble-media-audio"
-      controls
-      preload={autoplay ? 'auto' : 'metadata'}
-      onError={onError}
-    >
-      <source src={src} type={type} />
-      Seu navegador não reproduz este áudio.
-    </audio>
-  )
-}
-
-function BubbleMedia({
-  url,
-  mime,
-  nome,
-  sticker,
-  onOpenImage,
-  autoplay,
-}: {
-  url: string
-  mime: string | null
-  nome: string | null
-  sticker?: boolean
-  onOpenImage?: (src: string, nome: string) => void
-  autoplay?: boolean
-}) {
-  const mimeL = (mime || '').toLowerCase().split(';')[0]!.trim()
-  const nomeL = (nome || '').toLowerCase()
-  const isImg =
-    mimeL.startsWith('image/') ||
-    nomeL.endsWith('.webp') ||
-    nomeL.endsWith('.png') ||
-    nomeL.endsWith('.jpg') ||
-    nomeL.endsWith('.jpeg') ||
-    nomeL.startsWith('sticker.')
-  const isAudio =
-    mimeL.startsWith('audio/') ||
-    nomeL.endsWith('.ogg') ||
-    nomeL.endsWith('.opus') ||
-    nomeL.endsWith('.mp3') ||
-    nomeL.endsWith('.m4a') ||
-    nomeL.startsWith('audio.')
-  const isVideo = mimeL.startsWith('video/') || nomeL.endsWith('.mp4') || nomeL.startsWith('video.')
-  // Áudio/vídeo: URL direta (sem blob). Imagem/doc: blob com auth header.
-  const { src, failed, setFailed } = useAuthBlobUrl(isAudio || isVideo ? null : url)
-
-  if (isAudio) {
-    if (failed) return <div className="bubble-media-fallback">Áudio</div>
-    const type = mimeL.includes('ogg') || nomeL.endsWith('.ogg') || nomeL.endsWith('.opus')
-      ? 'audio/ogg; codecs=opus'
-      : mimeL || undefined
-    return (
-      <AudioBubble
-        src={mediaElementSrc(url)}
-        type={type}
-        autoplay={autoplay}
-        onError={() => setFailed(true)}
-      />
-    )
-  }
-  if (isVideo) {
-    if (failed) return <div className="bubble-media-fallback">{nome || 'Vídeo'}</div>
-    return (
-      <video
-        className="bubble-media-video"
-        controls
-        src={mediaElementSrc(url)}
-        preload="metadata"
-        onError={() => setFailed(true)}
-      />
-    )
-  }
-  if (failed || !src) {
-    return <div className="bubble-media-fallback">{nome || 'Mídia'}</div>
-  }
-  if (isImg) {
-    return (
-      <button
-        type="button"
-        className={`bubble-media ${sticker ? 'sticker' : ''}`}
-        onClick={() => onOpenImage?.(src, nome || (sticker ? 'sticker.webp' : 'imagem.jpg'))}
-      >
-        <img src={src} alt={nome || ''} onError={() => setFailed(true)} />
-      </button>
-    )
-  }
-  return (
-    <a className="bubble-media-doc" href={src} target="_blank" rel="noreferrer" download={nome || undefined}>
-      {nome || 'Documento'}
-    </a>
-  )
-}
-
 export function ConversasPage() {
   const [params, setParams] = useSearchParams()
   const aba: InboxAba =
@@ -723,6 +86,9 @@ export function ConversasPage() {
         ? 'comunidades'
         : 'conversas'
   const [lista, setLista] = useState<Conversa[]>([])
+  const [listaHasMore, setListaHasMore] = useState(false)
+  const [listaCursor, setListaCursor] = useState<string | null>(null)
+  const [loadingMaisLista, setLoadingMaisLista] = useState(false)
   const [loadingLista, setLoadingLista] = useState(true)
   const [loadingSala, setLoadingSala] = useState(false)
   const [comunidades, setComunidades] = useState<WaComunidade[]>([])
@@ -750,7 +116,6 @@ export function ConversasPage() {
   const [notaTxt, setNotaTxt] = useState('')
   const [atalhos, setAtalhos] = useState<Atalho[]>([])
   const [atalhoPasta, setAtalhoPasta] = useState('todas')
-  const [atendentes, setAtendentes] = useState<Atendente[]>([])
   const [busca, setBusca] = useState('')
   const [filtroTag, setFiltroTag] = useState('')
   const [filtroModo, setFiltroModo] = useState<'todos' | 'humano' | 'bot' | 'naoLidas'>(
@@ -787,6 +152,13 @@ export function ConversasPage() {
   const [grupoBusy, setGrupoBusy] = useState(false)
   const [refreshing, setRefreshing] = useState(false)
   const [rebaixando, setRebaixando] = useState<string | null>(null)
+  const [replyTo, setReplyTo] = useState<Mensagem | null>(null)
+  const [msgSelectMode, setMsgSelectMode] = useState(false)
+  const [msgSelected, setMsgSelected] = useState<Set<string>>(new Set())
+  const [msgMenu, setMsgMenu] = useState<{ msg: Mensagem; x: number; y: number } | null>(null)
+  const [reactFor, setReactFor] = useState<Mensagem | null>(null)
+  const [forwardIds, setForwardIds] = useState<string[] | null>(null)
+  const [editMsg, setEditMsg] = useState<Mensagem | null>(null)
   const [qrOpen, setQrOpen] = useState(false)
   const [wa, setWa] = useState<WaStatus | null>(null)
   const [waBusy, setWaBusy] = useState(false)
@@ -886,12 +258,13 @@ export function ConversasPage() {
     }
   }
 
-  async function loadLista(qOverride?: string) {
+  async function loadLista(qOverride?: string, opts?: { append?: boolean; cursor?: string | null }) {
     if (aba === 'comunidades') {
       await loadComunidades()
       return [] as Conversa[]
     }
     const qsParams = new URLSearchParams()
+    qsParams.set('limit', '200')
     if (aba === 'atualizacoes') qsParams.set('escopo', 'canais')
     const q = qOverride ?? busca
     if (q.trim()) qsParams.set('q', q.trim())
@@ -901,15 +274,37 @@ export function ConversasPage() {
       if (filtroModo === 'bot') qsParams.set('filtro', 'bot')
       if (filtroModo === 'naoLidas') qsParams.set('naoLidas', '1')
     }
+    if (opts?.append && opts.cursor) qsParams.set('cursor', opts.cursor)
     const qs = qsParams.toString()
-    setLoadingLista(true)
+    if (opts?.append) setLoadingMaisLista(true)
+    else setLoadingLista(true)
     try {
-      const rows = await api<Conversa[]>(`/api/conversas${qs ? `?${qs}` : ''}`)
-      setLista(rows)
+      const data = await api<{
+        items: Conversa[]
+        hasMore: boolean
+        nextCursor: string | null
+      }>(`/api/conversas?${qs}`)
+      const rows = data.items || []
+      if (opts?.append) {
+        setLista((prev) => {
+          const seen = new Set(prev.map((c) => c.id))
+          return [...prev, ...rows.filter((r) => !seen.has(r.id))]
+        })
+      } else {
+        setLista(rows)
+      }
+      setListaHasMore(Boolean(data.hasMore))
+      setListaCursor(data.nextCursor)
       return rows
     } finally {
       setLoadingLista(false)
+      setLoadingMaisLista(false)
     }
+  }
+
+  async function carregarMaisLista() {
+    if (!listaHasMore || !listaCursor || loadingMaisLista) return
+    await loadLista(undefined, { append: true, cursor: listaCursor })
   }
 
   async function openConv(id: string) {
@@ -921,6 +316,13 @@ export function ConversasPage() {
     setMenuId(null)
     setMsg('')
     setErro('')
+    if (loadedFor.current !== id) {
+      setReplyTo(null)
+      setMsgSelectMode(false)
+      setMsgSelected(new Set())
+      setMsgMenu(null)
+      setReactFor(null)
+    }
     setLoadingSala(true)
     try {
       const data = await api<{
@@ -1062,10 +464,11 @@ export function ConversasPage() {
     setPopsing(null)
     loadLista().catch((e) => setErro(e.message))
     api<Atalho[]>('/api/atalhos').then(setAtalhos).catch(() => {})
-    api<Atendente[]>('/api/atendentes').then(setAtendentes).catch(() => {})
     api<WaStatus>('/api/whatsapp').then(setWa).catch(() => {})
 
+    let lastSseAt = Date.now()
     const unsub = openEvents((name, data) => {
+      lastSseAt = Date.now()
       if (name === 'inbox' || name === 'receipt') {
         loadLista().catch(() => {})
         const id = selRef.current
@@ -1112,11 +515,13 @@ export function ConversasPage() {
     const ping = setInterval(() => {
       api('/api/presence/ping', { method: 'POST', body: '{}' }).catch(() => {})
     }, 45000)
+    // Poll só se SSE estiver quieto (>45s) — evita carga duplicada com EventSource
     const poll = setInterval(() => {
+      if (Date.now() - lastSseAt < 45_000) return
       loadLista().catch(() => {})
       const id = selRef.current
       if (id && !selectModeRef.current) openConv(id).catch(() => {})
-    }, 12000)
+    }, 30_000)
 
     return () => {
       unsub()
@@ -1262,17 +667,6 @@ export function ConversasPage() {
   function fotoDe(c: Conversa) {
     if (c.isWhatsAppOficial) return c.fotoUrl || '/whatsapp-oficial.svg'
     return c.fotoUrl || c.cliente.fotoUrl || null
-  }
-
-  function NomeComVerificado({ c }: { c: Conversa }) {
-    const nome = nomeDe(c)
-    if (!c.isWhatsAppOficial) return <>{nome}</>
-    return (
-      <span className="wa-oficial-nome">
-        <IconVerifiedMeta />
-        <span>{nome}</span>
-      </span>
-    )
   }
 
   function abrirPopsing(c: Conversa, mode: 'salvar' | 'renomear') {
@@ -1722,11 +1116,15 @@ export function ConversasPage() {
     setEmojiOpen(false)
     try {
       await assumirSePreciso()
+      const payload = atalhoId
+        ? { atalhoId, replyToMsgId: replyTo?.id }
+        : { texto, replyToMsgId: replyTo?.id }
       const res = await api<{ blocked24h?: boolean; message: string }>(`/api/conversas/${sel}/responder`, {
         method: 'POST',
-        body: JSON.stringify(atalhoId ? { atalhoId } : { texto }),
+        body: JSON.stringify(payload),
       })
       setTexto('')
+      setReplyTo(null)
       if (res.blocked24h) setErro(res.message)
       else setMsg(res.message)
       await openConv(sel)
@@ -1735,6 +1133,73 @@ export function ConversasPage() {
       setErro(e instanceof Error ? e.message : 'Erro ao enviar')
     } finally {
       sendingRef.current = false
+    }
+  }
+
+  function copyMsgs(ids: string[]) {
+    const texts = mensagens
+      .filter((m) => ids.includes(m.id) && !m.apagadaEm)
+      .map((m) => (m.texto || m.mediaNome || '').trim())
+      .filter(Boolean)
+    if (!texts.length) return
+    void navigator.clipboard.writeText(texts.join('\n')).then(
+      () => setMsg('Copiado.'),
+      () => setErro('Não foi possível copiar'),
+    )
+  }
+
+  async function onMsgAction(action: MsgMenuAction, m: Mensagem) {
+    setErro('')
+    try {
+      if (action === 'reply') {
+        setReplyTo(m)
+        return
+      }
+      if (action === 'react') {
+        setReactFor(m)
+        return
+      }
+      if (action === 'forward') {
+        setForwardIds([m.id])
+        return
+      }
+      if (action === 'copy') {
+        copyMsgs([m.id])
+        return
+      }
+      if (action === 'edit') {
+        setEditMsg(m)
+        return
+      }
+      if (action === 'select') {
+        setMsgSelectMode(true)
+        setMsgSelected(new Set([m.id]))
+        return
+      }
+      if (action === 'delete_wa' || action === 'delete_painel') {
+        const scope = action === 'delete_wa' ? 'wa' : 'painel'
+        if (!window.confirm(scope === 'wa' ? 'Apagar no WhatsApp para todos?' : 'Apagar só no painel?')) {
+          return
+        }
+        await api(`/api/mensagens/${m.id}?scope=${scope}`, { method: 'DELETE' })
+        if (sel) await openConv(sel)
+        setMsg(scope === 'wa' ? 'Apagada no WhatsApp.' : 'Apagada no painel.')
+      }
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha na ação')
+    }
+  }
+
+  async function reactMsg(m: Mensagem, emoji: string) {
+    setReactFor(null)
+    try {
+      await api(`/api/mensagens/${m.id}/reagir`, {
+        method: 'POST',
+        body: JSON.stringify({ emoji }),
+      })
+      if (sel) await openConv(sel)
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha ao reagir')
     }
   }
 
@@ -1779,23 +1244,6 @@ export function ConversasPage() {
       body: JSON.stringify({ tags: [...cur] }),
     })
     setConv(updated)
-    await loadLista()
-  }
-
-  async function transferir(atendenteId: string | null) {
-    if (!sel) return
-    if (loadUiPrefs().confirmTransferir) {
-      const quem = atendenteId
-        ? atendentes.find((a) => a.id === atendenteId)?.nome || 'atendente'
-        : 'a fila'
-      if (!window.confirm(`Transferir conversa para ${quem}?`)) return
-    }
-    const updated = await api<Conversa>(`/api/conversas/${sel}/transferir`, {
-      method: 'POST',
-      body: JSON.stringify({ atendenteId }),
-    })
-    setConv(updated)
-    setMsg(atendenteId ? 'Transferido.' : 'Voltou para a fila.')
     await loadLista()
   }
 
@@ -2288,6 +1736,18 @@ export function ConversasPage() {
               </>
             )
             : listaExibida.map((c) => renderConversaRow(c))}
+            {listaHasMore && (
+              <div className="inbox-sec" style={{ padding: '8px 12px' }}>
+                <button
+                  type="button"
+                  className="btn ghost"
+                  disabled={loadingMaisLista}
+                  onClick={() => void carregarMaisLista()}
+                >
+                  {loadingMaisLista ? 'Carregando…' : 'Carregar mais conversas'}
+                </button>
+              </div>
+            )}
             </>
           )}
         </div>
@@ -2390,43 +1850,6 @@ export function ConversasPage() {
                   </button>
                   {roomMenuOpen && (
                     <div className="room-menu" onClick={(e) => e.stopPropagation()}>
-                      <div className="xfer-block">
-                        <div className="xfer-label">Transferir para</div>
-                        <div className="xfer-avatars">
-                          <button
-                            type="button"
-                            className={`xfer-ava ${!conv.atendenteId ? 'active' : ''}`}
-                            title="Fila (sem dono)"
-                            onClick={() => {
-                              transferir(null).catch((err) => setErro(err.message))
-                              setRoomMenuOpen(false)
-                            }}
-                          >
-                            <span className="nav-avatar">∅</span>
-                            <span>Fila</span>
-                          </button>
-                          {atendentes.map((a) => (
-                            <button
-                              key={a.id}
-                              type="button"
-                              className={`xfer-ava ${conv.atendenteId === a.id ? 'active' : ''}`}
-                              title={`${a.nome}${a.online ? ' · online' : ''}`}
-                              onClick={() => {
-                                transferir(a.id).catch((err) => setErro(err.message))
-                                setRoomMenuOpen(false)
-                              }}
-                            >
-                              <UserAvatar
-                                userId={a.id}
-                                nome={a.nome}
-                                fotoUrl={a.fotoUrl}
-                                hasFoto={Boolean(a.hasFoto || a.fotoUrl)}
-                              />
-                              <span>{a.nome.split(/\s+/)[0]}</span>
-                            </button>
-                          ))}
-                        </div>
-                      </div>
                       <div style={{ padding: '0.35rem 0.9rem', fontSize: '0.75rem', color: 'var(--muted)' }}>Etiquetas</div>
                       {TAG_PRESETS.map((t) => (
                         <button
@@ -2511,11 +1934,42 @@ export function ConversasPage() {
                 lastDay = dk
                 const sticker = isStickerMsg(m.tipo, m.mediaMime, m.mediaNome)
                 const emojiOnly = !m.mediaUrl && !sticker && isEmojiOnlyText(m.texto || '')
+                const selectedMsg = msgSelected.has(m.id)
+                const isSys = m.tipo === 'system' || m.tipo === 'blocked_24h'
+                const rowDir = isSys ? 'center' : m.direcao === 'out' ? 'out' : 'in'
                 return (
                   <div key={m.id} className="msg-block">
                     {showDay && <div className="day-divider">{dayLabel(m.createdAt)}</div>}
                     <div
+                      className={`msg-row ${rowDir}${msgSelectMode && !isSys ? ' selectable' : ''}${selectedMsg ? ' selected' : ''}`}
+                      onClick={() => {
+                        if (!msgSelectMode || isSys) return
+                        setMsgSelected((prev) => {
+                          const next = new Set(prev)
+                          if (next.has(m.id)) next.delete(m.id)
+                          else next.add(m.id)
+                          return next
+                        })
+                      }}
+                    >
+                      {msgSelectMode && !isSys && (
+                        <input
+                          type="checkbox"
+                          className="msg-select-check"
+                          checked={selectedMsg}
+                          readOnly
+                          tabIndex={-1}
+                          aria-label="Selecionar mensagem"
+                        />
+                      )}
+                    <div
                       className={`bubble ${m.direcao === 'out' ? 'out' : 'in'} ${m.mediaUrl && !sticker ? 'has-media' : ''} ${sticker ? 'sticker' : ''} ${emojiOnly ? 'emoji-only' : ''} ${m.tipo === 'blocked_24h' ? 'blocked' : ''} ${m.tipo === 'system' ? 'system' : ''} ${m.apagadaEm ? 'revoked' : ''}`}
+                      onContextMenu={(e) => {
+                        if (isSys) return
+                        e.preventDefault()
+                        setMsgMenu({ msg: m, x: e.clientX, y: e.clientY })
+                        setReactFor(null)
+                      }}
                     >
                       {m.direcao === 'in' && m.tipo !== 'system' && m.tipo !== 'blocked_24h' && (
                         <div className="bubble-sender">
@@ -2537,60 +1991,95 @@ export function ConversasPage() {
                           })()}
                         </div>
                       )}
-                      {m.mediaUrl && (
-                        <BubbleMedia
-                          url={m.mediaUrl}
-                          mime={m.mediaMime || null}
-                          nome={m.mediaNome || (sticker ? 'sticker.webp' : 'imagem.jpg')}
-                          sticker={sticker}
-                          autoplay={
-                            uiPrefs.audioAutoplay &&
-                            m.direcao === 'in' &&
-                            m.id === mensagens[mensagens.length - 1]?.id
-                          }
-                          onOpenImage={(src, nome) => setLightbox({ src, nome })}
+                      {m.encaminhada && !m.apagadaEm && (
+                        <div className="msg-forwarded-label">Encaminhada</div>
+                      )}
+                      {m.replyPreview && !m.apagadaEm && <MsgReplyQuote preview={m.replyPreview} />}
+                      {m.apagadaEm ? (
+                        <div className="bubble-text muted">Mensagem apagada</div>
+                      ) : (
+                        <>
+                          {m.mediaUrl && (
+                            <BubbleMedia
+                              url={m.mediaUrl}
+                              mime={m.mediaMime || null}
+                              nome={m.mediaNome || (sticker ? 'sticker.webp' : 'imagem.jpg')}
+                              sticker={sticker}
+                              autoplay={
+                                uiPrefs.audioAutoplay &&
+                                m.direcao === 'in' &&
+                                m.id === mensagens[mensagens.length - 1]?.id
+                              }
+                              onOpenImage={(src, nome) => setLightbox({ src, nome })}
+                            />
+                          )}
+                          {!m.mediaUrl &&
+                            (m.tipo === 'sticker' ||
+                              m.tipo === 'image' ||
+                              m.tipo === 'audio' ||
+                              m.tipo === 'video') && (
+                              <div className="bubble-media-fallback">
+                                Não foi possível baixar
+                                <button
+                                  type="button"
+                                  className="btn-ghost"
+                                  disabled={rebaixando === m.id}
+                                  onClick={() => {
+                                    setRebaixando(m.id)
+                                    api<{ ok: boolean }>(`/api/mensagens/${m.id}/rebaixar`, {
+                                      method: 'POST',
+                                    })
+                                      .then(async () => {
+                                        if (selRef.current) await openConv(selRef.current)
+                                      })
+                                      .catch((e) =>
+                                        setErro(
+                                          e instanceof Error ? e.message : 'Não foi possível baixar',
+                                        ),
+                                      )
+                                      .finally(() => setRebaixando(null))
+                                  }}
+                                >
+                                  {rebaixando === m.id ? 'Baixando…' : 'Tentar de novo'}
+                                </button>
+                              </div>
+                            )}
+                          {(() => {
+                            const caption = (m.texto || '').trim()
+                            if (!caption) return null
+                            const nome = (m.mediaNome || '').trim()
+                            const placeholderOnly =
+                              (nome && caption === nome) ||
+                              /^(imagem\.jpe?g|preview\.jpe?g|sticker\.(webp|png)|video\.mp4|audio\.(ogg|opus|mp3|m4a)|Áudio|Figurinha|Imagem|Vídeo)$/i.test(
+                                caption,
+                              )
+                            if (placeholderOnly) return null
+                            return (
+                              <div className="bubble-text">
+                                <WaFormattedText text={caption} />
+                              </div>
+                            )
+                          })()}
+                        </>
+                      )}
+                      {!m.apagadaEm && (
+                        <MsgReactions
+                          reactions={m.reactions || []}
+                          onToggle={(emoji) => void reactMsg(m, emoji)}
                         />
                       )}
-                      {!m.mediaUrl && (m.tipo === 'sticker' || m.tipo === 'image' || m.tipo === 'audio' || m.tipo === 'video') && (
-                        <div className="bubble-media-fallback">
-                          Não foi possível baixar
-                          <button
-                            type="button"
-                            className="btn-ghost"
-                            disabled={rebaixando === m.id}
-                            onClick={() => {
-                              setRebaixando(m.id)
-                              api<{ ok: boolean }>(`/api/mensagens/${m.id}/rebaixar`, { method: 'POST' })
-                                .then(async () => {
-                                  if (selRef.current) await openConv(selRef.current)
-                                })
-                                .catch((e) => setErro(e instanceof Error ? e.message : 'Não foi possível baixar'))
-                                .finally(() => setRebaixando(null))
-                            }}
-                          >
-                            {rebaixando === m.id ? 'Baixando…' : 'Tentar de novo'}
-                          </button>
-                        </div>
+                      {reactFor?.id === m.id && (
+                        <MsgReactPicker
+                          onPick={(emoji) => void reactMsg(m, emoji)}
+                          onClose={() => setReactFor(null)}
+                        />
                       )}
-                      {(() => {
-                        const caption = (m.texto || '').trim()
-                        if (!caption) return null
-                        const nome = (m.mediaNome || '').trim()
-                        // só esconde placeholders de arquivo — legenda de imagem/promo aparece
-                        const placeholderOnly =
-                          (nome && caption === nome) ||
-                          /^(imagem\.jpe?g|preview\.jpe?g|sticker\.(webp|png)|video\.mp4|audio\.(ogg|opus|mp3|m4a)|Áudio|Figurinha|Imagem|Vídeo)$/i.test(
-                            caption,
-                          )
-                        if (placeholderOnly) return null
-                        return (
-                          <div className="bubble-text">
-                            <WaFormattedText text={caption} />
-                          </div>
-                        )
-                      })()}
                       <small>
-                        {new Date(m.createdAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })}
+                        {new Date(m.createdAt).toLocaleTimeString('pt-BR', {
+                          hour: '2-digit',
+                          minute: '2-digit',
+                        })}
+                        {m.editedAt ? ' · editada' : ''}
                         {m.direcao === 'out' && (
                           <span className={tickClass(m.status)} title={tickTitle(m.status)}>
                             {ticks(m.status)}
@@ -2598,6 +2087,7 @@ export function ConversasPage() {
                         )}
                         {m.tipo === 'blocked_24h' ? ' · não enviado' : ''}
                       </small>
+                    </div>
                     </div>
                   </div>
                 )
@@ -2645,6 +2135,34 @@ export function ConversasPage() {
                   Assumir conversa
                 </button>
               </div>
+            ) : msgSelectMode ? (
+              <MsgSelectBar
+                count={msgSelected.size}
+                onCopy={() => copyMsgs([...msgSelected])}
+                onForward={() => setForwardIds([...msgSelected])}
+                onDelete={() => {
+                  if (!msgSelected.size) return
+                  if (!window.confirm(`Apagar ${msgSelected.size} mensagem(ns) só no painel?`)) return
+                  void api('/api/mensagens/acoes', {
+                    method: 'POST',
+                    body: JSON.stringify({
+                      ids: [...msgSelected],
+                      action: 'delete_painel',
+                    }),
+                  })
+                    .then(async () => {
+                      setMsgSelectMode(false)
+                      setMsgSelected(new Set())
+                      if (sel) await openConv(sel)
+                      setMsg('Apagadas no painel.')
+                    })
+                    .catch((e) => setErro(e instanceof Error ? e.message : 'Falha ao apagar'))
+                }}
+                onCancel={() => {
+                  setMsgSelectMode(false)
+                  setMsgSelected(new Set())
+                }}
+              />
             ) : (
               <>
             <div className="atalhos-bar">
@@ -2667,6 +2185,19 @@ export function ConversasPage() {
                 ))}
               </div>
             </div>
+
+            {replyTo && (
+              <div className="msg-reply-draft">
+                <MsgReplyQuote
+                  preview={{
+                    texto: (replyTo.texto || replyTo.mediaNome || '[mídia]').slice(0, 240),
+                    direcao: replyTo.direcao,
+                    remetente: replyTo.remetenteNome || undefined,
+                  }}
+                  onClear={() => setReplyTo(null)}
+                />
+              </div>
+            )}
 
             <form
               className="appchat-compose"
@@ -2934,6 +2465,68 @@ export function ConversasPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {msgMenu && (
+        <MsgContextMenu
+          x={msgMenu.x}
+          y={msgMenu.y}
+          canEdit={canEditOutbound(msgMenu.msg.createdAt, msgMenu.msg.direcao, msgMenu.msg.apagadaEm)}
+          canDeleteWa={msgMenu.msg.direcao === 'out' && !msgMenu.msg.apagadaEm}
+          onClose={() => setMsgMenu(null)}
+          onAction={(a) => void onMsgAction(a, msgMenu.msg)}
+        />
+      )}
+
+      <MsgForwardModal
+        open={Boolean(forwardIds?.length)}
+        conversas={lista
+          .filter((c) => c.id !== sel)
+          .map((c) => ({
+            id: c.id,
+            label: `${nomeDe(c) || c.telefoneFmt || c.telefone}${c.isGrupo ? ' (grupo)' : ''}`,
+          }))}
+        onClose={() => setForwardIds(null)}
+        onConfirm={(destIds) => {
+          const ids = forwardIds || []
+          setForwardIds(null)
+          void (async () => {
+            try {
+              for (const mid of ids) {
+                await api(`/api/mensagens/${mid}/encaminhar`, {
+                  method: 'POST',
+                  body: JSON.stringify({ conversaIds: destIds }),
+                })
+              }
+              setMsgSelectMode(false)
+              setMsgSelected(new Set())
+              setMsg('Encaminhada(s).')
+              await loadLista()
+            } catch (e) {
+              setErro(e instanceof Error ? e.message : 'Falha ao encaminhar')
+            }
+          })()
+        }}
+      />
+
+      {editMsg && (
+        <MsgEditPrompt
+          initial={editMsg.texto || ''}
+          onClose={() => setEditMsg(null)}
+          onSave={(t) => {
+            const id = editMsg.id
+            setEditMsg(null)
+            void api(`/api/mensagens/${id}`, {
+              method: 'PATCH',
+              body: JSON.stringify({ texto: t }),
+            })
+              .then(async () => {
+                if (sel) await openConv(sel)
+                setMsg('Mensagem editada.')
+              })
+              .catch((e) => setErro(e instanceof Error ? e.message : 'Falha ao editar'))
+          }}
+        />
       )}
 
       {lightbox && (

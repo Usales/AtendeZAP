@@ -1,5 +1,5 @@
 import { Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom'
-import { getEmpresaId, getUser, isLoggedIn, logout, setEmpresaId, api, openEvents, patchUser, type User } from './api'
+import { getEmpresaId, getUser, logout, setEmpresaId, setSession, api, openEvents, patchUser, type User } from './api'
 import { useEffect, useState, type ReactNode } from 'react'
 import { LoginPage } from './pages/Login'
 import { PedidosPage } from './pages/Pedidos'
@@ -112,8 +112,8 @@ function Shell({ children }: { children: ReactNode }) {
     api<{ user: User }>('/api/auth/me')
       .then((r) => {
         if (!r.user) return
-        const next = patchUser(r.user)
-        if (next) setUser(next)
+        setSession(r.user)
+        setUser(r.user)
       })
       .catch(() => {})
     // merge preferencias da conta (se existirem) por cima do local
@@ -195,20 +195,20 @@ function Shell({ children }: { children: ReactNode }) {
   useEffect(() => {
     async function loadCounts() {
       try {
-        const [all, wa] = await Promise.all([
-          api<{ naoLidas?: number }[]>('/api/conversas'),
+        const [resumo, wa] = await Promise.all([
+          api<{ unread: number }>('/api/conversas/resumo'),
           api<WaBrief>('/api/whatsapp'),
         ])
-        setCounts({
-          unread: all.reduce((n, c) => n + (c.naoLidas ?? 0), 0),
-        })
-        setWaDown(wa.status === 'close' || wa.status === 'idle')
+        setCounts({ unread: resumo.unread ?? 0 })
+        // idle só conta se não houver sessão salva em retomada
+        setWaDown(wa.status === 'close' || (wa.status === 'idle' && !(wa as { hasSavedSession?: boolean }).hasSavedSession))
       } catch {
         /* ignore */
       }
     }
     loadCounts()
-    const t = setInterval(loadCounts, 12000)
+    // fallback leve se SSE cair — não polla a lista inteira
+    const t = setInterval(loadCounts, 60000)
     const unsub = openEvents((name, data) => {
       if (name === 'inbox') {
         const d = data as { dir?: string; naoLidas?: number }
@@ -216,8 +216,8 @@ function Shell({ children }: { children: ReactNode }) {
         loadCounts()
       }
       if (name === 'wa') {
-        const d = data as { status?: string }
-        setWaDown(d.status === 'close' || d.status === 'idle')
+        const d = data as { status?: string; hasSavedSession?: boolean }
+        setWaDown(d.status === 'close' || (d.status === 'idle' && !d.hasSavedSession))
       }
     })
     return () => {
@@ -397,10 +397,12 @@ function Shell({ children }: { children: ReactNode }) {
             <Icon d={I.robot} />
             <span className="rail-label">Fluxos</span>
           </NavLink>
-          <NavLink to="/mensalidade" className={linkClass} title="Mensalidade">
-            <Icon d={I.bill} />
-            <span className="rail-label">Mensalidade</span>
-          </NavLink>
+          {user?.perfil !== 'atendente' && (
+            <NavLink to="/mensalidade" className={linkClass} title="Mensalidade">
+              <Icon d={I.bill} />
+              <span className="rail-label">Mensalidade</span>
+            </NavLink>
+          )}
           <NavLink to="/suporte-chat" className={linkClass} title="Suporte">
             <Icon d={I.support} />
             <span className="rail-label">Suporte</span>
@@ -489,7 +491,30 @@ function Shell({ children }: { children: ReactNode }) {
 }
 
 function Private({ children }: { children: ReactNode }) {
-  if (!isLoggedIn()) return <Navigate to="/login" replace />
+  const [ready, setReady] = useState(Boolean(getUser()))
+  const [ok, setOk] = useState(Boolean(getUser()))
+
+  useEffect(() => {
+    if (getUser()) {
+      setReady(true)
+      setOk(true)
+      return
+    }
+    api<{ user: User }>('/api/auth/me')
+      .then((r) => {
+        if (r.user) {
+          setSession(r.user)
+          setOk(true)
+        } else {
+          setOk(false)
+        }
+      })
+      .catch(() => setOk(false))
+      .finally(() => setReady(true))
+  }, [])
+
+  if (!ready) return null
+  if (!ok) return <Navigate to="/login" replace />
   return <Shell>{children}</Shell>
 }
 
@@ -517,7 +542,14 @@ export function App() {
       <Route path="/cardapio" element={<Private><CardapioPage /></Private>} />
       <Route path="/automacao" element={<Private><AutomacaoPage /></Private>} />
       <Route path="/automacao/:id/montar" element={<Private><MontarAutomacaoPage /></Private>} />
-      <Route path="/mensalidade" element={<Private><MensalidadePage /></Private>} />
+      <Route
+        path="/mensalidade"
+        element={
+          <Private>
+            {getUser()?.perfil === 'atendente' ? <Navigate to="/" replace /> : <MensalidadePage />}
+          </Private>
+        }
+      />
       <Route path="/suporte-chat" element={<Private><SuporteChatPage /></Private>} />
       <Route path="/preferencias" element={<Private><PreferenciasPage /></Private>} />
       <Route path="/empresas" element={<Private><EmpresasPage /></Private>} />

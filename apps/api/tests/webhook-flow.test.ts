@@ -15,6 +15,7 @@ loadEnv({ path: resolve(apiDir, '.env') })
 const testDb = resolve(apiDir, 'prisma', 'test.db')
 process.env.DATABASE_URL = `file:${testDb}`
 process.env.WHATSAPP_DRY_RUN = 'true'
+process.env.CLOUD_API_ENABLED = '1'
 for (const f of [testDb, `${testDb}-journal`]) {
   if (existsSync(f)) unlinkSync(f)
 }

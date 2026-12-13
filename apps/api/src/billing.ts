@@ -30,6 +30,15 @@ export type BillingSnap = {
 }
 
 const BASE: SituacaoBase[] = ['paga', 'teste', 'suspensa']
+const FUSO_COBRANCA = 'America/Sao_Paulo'
+
+/** Dia civil do ciclo de cobrança (loja BR), não UTC do servidor. */
+export function diaCicloBilling(now: Date, fuso = FUSO_COBRANCA): number {
+  const day = Number(
+    new Intl.DateTimeFormat('en-CA', { timeZone: fuso, day: 'numeric' }).format(now),
+  )
+  return Number.isFinite(day) ? day : now.getUTCDate()
+}
 
 export function addDays(d: Date, days: number) {
   const x = new Date(d.getTime())
@@ -55,12 +64,12 @@ function dentroDisponivel(e: EmpresaBilling, now: Date) {
 /**
  * Em dia com cobertura?
  * - pagoAte no futuro → coberto até a virada
- * - sem cobertura: ok só entre cicloDiaIni e cicloDiaFim; após a virada → atraso
+ * - sem cobertura: ok só entre cicloDiaIni e cicloDiaFim (America/Sao_Paulo); após a virada → atraso
  * Mesma regra para conta paga e para teste (quando usa ciclo).
  */
 export function pagamentoEmDia(e: EmpresaBilling, now: Date) {
   if (e.pagoAte && now.getTime() <= e.pagoAte.getTime()) return true
-  const day = now.getUTCDate()
+  const day = diaCicloBilling(now)
   const ini = Math.min(Math.max(1, e.cicloDiaIni || 1), 28)
   const fim = Math.min(Math.max(ini, e.cicloDiaFim || ini), 28)
   return day >= ini && day <= fim

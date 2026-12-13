@@ -44,8 +44,10 @@ Painel **multi-empresa (multi-tenant)** para atendimento via WhatsApp: inbox est
 |-----|----------|
 | [`docs/GOLIVE.md`](docs/GOLIVE.md) | Checklist para colocar cliente real no ar |
 | [`docs/COMERCIAL.md`](docs/COMERCIAL.md) | Oferta, preço, SLA realista |
+| [`docs/POSTGRES.md`](docs/POSTGRES.md) | Troca SQLite → PostgreSQL |
 | [`SERVIDOR.md`](SERVIDOR.md) | PC 24h, túnel Cloudflare, energia |
 | [`.env.example`](.env.example) | Modelo de variáveis (copiar para `.env`) |
+| Manual ops (site estático) | Pasta irmã `../atendezap-ops-manual` — comandos copy-paste + checks de integridade |
 
 ---
 
@@ -53,14 +55,14 @@ Painel **multi-empresa (multi-tenant)** para atendimento via WhatsApp: inbox est
 
 | Área | Capacidade |
 |------|------------|
-| **Inbox (AppChat)** | Conversas WhatsApp, takeover humano, transferência, tags, bloqueio, fixar, notas internas, grupos/canais/comunidades |
-| **Pedidos** | Fluxo de pedido no WhatsApp + kanban no painel (status → mensagem automática) |
+| **Inbox (AppChat)** | Conversas WhatsApp, takeover, transferência, tags, bloqueio, fixar, notas; ações estilo WA (responder/quote, editar, reagir, encaminhar, multi-select, apagar WA/painel) |
+| **Pedidos** | Fluxo de pedido no WhatsApp (quiz smart + FSM clássico) + kanban no painel (status → mensagem automática); alerta sonoro configurável |
 | **Catálogo / Loja** | Cardápio, bairros/taxa, horários, Pix, status (aberta/pausada/lotada) |
 | **Automações** | Editor visual (estilo n8n) + runtime; blocos por fase; anexos |
 | **Campanhas** | Broadcast com filtros e throttle anti-ban |
 | **Dashboard** | Indicadores por fila / atendente |
 | **Clientes** | Onboarding de empresas + billing (`pagoAte` / situação) — `super_admin` |
-| **WhatsApp** | Conexão por **QR (Baileys)** — caminho principal; Cloud API (webhook Meta) existe como legado/fallback |
+| **WhatsApp** | Conexão por **QR (Baileys)** — go-live padrão; Cloud API (Graph) **opt-in** via `CLOUD_API_ENABLED=1` |
 | **Conta oficial WA** | Contato sentinela `telefone=0` / nome `WhatsApp` — foto, selo verificado, subtítulo “Conta oficial do WhatsApp” |
 | **Suporte** | Chat empresa ↔ operador; páginas legais + aceite Termos/Baileys no 1º login |
 
@@ -71,13 +73,15 @@ Painel **multi-empresa (multi-tenant)** para atendimento via WhatsApp: inbox est
 | Camada | Tecnologia |
 |--------|------------|
 | Monorepo | npm workspaces (`apps/*`) |
-| API | Node.js 20+, **Fastify**, TypeScript (`tsx` em prod/dev) |
-| ORM / DB | **Prisma** + **SQLite** (`apps/api/prisma/dev.db`) — schema pronto para trocar para Postgres |
-| WhatsApp | **Baileys** (`@whiskeysockets/baileys`) por empresa; sessões em `apps/api/sessions/` |
-| Painel | **React** + **Vite** + React Router |
-| Auth | Cookie `httpOnly` `az_session` (JWT assinado); **sem** token no `localStorage` |
-| Tempo real | **SSE** `GET /api/events?empresaId=…` |
-| Deploy típico | Um processo Node serve API + `apps/painel/dist` em `/`; Cloudflare Tunnel na frente |
+| API | Node.js 20+, **Fastify**, TypeScript (`tsx` só em **dev**; prod = `node dist/index.js`) |
+| ORM / DB | **Prisma** + **SQLite** (`apps/api/prisma/dev.db`) — WAL; guia Postgres em `docs/POSTGRES.md` |
+| WhatsApp | **Baileys** por empresa; sessões **encrypt-at-rest** em `apps/api/sessions/` |
+| Validação | **zod** nas bordas quentes (ações de mensagem, prefsJson, …) |
+| Painel | **React** + **Vite** + React Router; CSS particionado (`styles/*.css` via `@import`) |
+| Auth | Cookie `httpOnly` `az_session`; Bearer **só em DEV**; sem JWT no `localStorage` |
+| Tempo real | **SSE** `GET /api/events?empresaId=…` (rate-limited; reconecta com backoff) |
+| Segredos | Tokens WA + auth state Baileys cifrados (chave deriva de `JWT_SECRET`) |
+| Deploy típico | `npm run build` → `start:prod`; Cloudflare Tunnel na frente |
 
 ---
 
@@ -146,33 +150,42 @@ atendezap/
 │   │   │   ├── db.ts             # Prisma client
 │   │   │   ├── panel/            # Auth + rotas do painel
 │   │   │   │   ├── auth-plugin.ts
-│   │   │   │   └── routes.ts     # Maior superfície HTTP do produto
+│   │   │   │   ├── routes.ts     # Orquestrador fino
+│   │   │   │   ├── routes/       # Rotas por domínio (conversas, mensagens, …)
+│   │   │   │   ├── schemas/      # zod (msg-actions, ui-prefs, …)
+│   │   │   │   ├── conversa-dto.ts / conversa-actions.ts / pedido-textos.ts
 │   │   │   ├── baileys/
-│   │   │   │   ├── manager.ts    # Sessões, QR, send, grupos, fotos, history
-│   │   │   │   └── history-sync.ts
+│   │   │   │   ├── manager.ts    # Barrel (reexporta API pública)
+│   │   │   │   ├── session-*.ts / outbound.ts / inbound-message.ts / …
+│   │   │   │   └── encrypted-auth-state.ts
 │   │   │   ├── peer-identity.ts  # LID↔PN, nomes, conta oficial WA
 │   │   │   ├── fsm.ts            # Máquina de estados do bot
 │   │   │   ├── automacao-*.ts    # Fluxos JSON + runtime
-│   │   │   ├── order-flow.ts     # Pedido pelo WhatsApp
-│   │   │   ├── billing.ts        # Gate de cobrança
+│   │   │   ├── order-flow.ts     # Router pedido
+│   │   │   ├── order-quiz.ts / order-classic.ts
+│   │   │   ├── campanha-envio.ts # Fila durable + resume no boot
+│   │   │   ├── secret-box.ts     # AES-GCM (tokens WA)
+│   │   │   ├── billing.ts        # Gate de cobrança (fuso SP)
 │   │   │   ├── events.ts         # SSE / publishEmpresa
 │   │   │   └── …                 # ver seção Módulos
-│   │   ├── sessions/             # Auth Baileys (NÃO versionar)
+│   │   ├── sessions/             # Auth Baileys cifrado (NÃO versionar)
 │   │   ├── uploads/              # Mídia/fotos (NÃO versionar)
-│   │   ├── scripts/              # Utilitários one-shot (probes, etc.)
 │   │   └── tests/                # node:test via tsx
 │   └── painel/                   # Frontend
-│       ├── public/               # Assets estáticos (ex.: whatsapp-oficial.svg)
+│       ├── public/
 │       ├── src/
-│       │   ├── App.tsx           # Shell, rotas, rail, conta, aceite
+│       │   ├── App.tsx
 │       │   ├── api.ts            # fetch + cookie + X-Empresa-Id + SSE
-│       │   ├── pages/            # Uma tela por domínio
-│       │   ├── components/       # WaFormattedText, EditableStoreTitle, …
-│       │   ├── styles.css        # Design system do painel
-│       │   └── ui-prefs.ts       # Preferências locais + sync
+│       │   ├── pages/            # Conversas, MontarAutomacao, …
+│       │   │   ├── conversas/    # types, inbox, format, ticks, icons
+│       │   │   └── flujo-editor/ # types/parse/edges do editor
+│       │   ├── components/       # MsgActions, conversas/media-bubbles, …
+│       │   ├── hooks/            # useAuthBlobUrl, …
+│       │   ├── styles.css        # Agregador @import → styles/*.css
+│       │   └── ui-prefs.ts
 │       └── dist/                 # Build servido pela API em produção
-├── scripts/                      # Windows: servidor, túnel, backup, autostart
-├── docs/                         # Go-live e comercial
+├── scripts/                      # servidor, túnel, backup (VACUUM), restore, health
+├── docs/                         # GOLIVE, COMERCIAL, POSTGRES
 ├── backups/                      # Snapshots locais (NÃO versionar)
 ├── .env.example
 ├── SERVIDOR.md
@@ -341,7 +354,7 @@ Prefixo típico: `/api/*`. Auth por cookie. Tenant via usuário ou `X-Empresa-Id
 | POST | `/api/auth/logout` | |
 | GET | `/api/auth/me` | Conta atual + prefs |
 | GET | `/api/public/info` | Login: suporte, preço, etc. |
-| GET | `/health` | Monitor |
+| GET | `/health` | Monitor (`ok`, `db`, `whatsapp.open`) |
 
 ### WhatsApp
 
@@ -432,34 +445,32 @@ Cliente HTTP do painel: `apps/painel/src/api.ts` (credentials include, `X-Empres
 
 | Arquivo | Responsabilidade |
 |---------|------------------|
-| `app.ts` | Fastify app: plugins, CORS, CSP, rate limit, static do painel, registra rotas |
-| `config.ts` | Lê env; flags `ATENDEZAP_PROD`, dry-run, URLs |
-| `db.ts` | Singleton Prisma |
-| `panel/auth-plugin.ts` | Login/logout/me, hash senha, cookies, `requireAuth`/`requireEmpresa` |
-| `panel/routes.ts` | Quase todas as rotas do produto + enrich da inbox |
-| `baileys/manager.ts` | Sessões, QR, send, presence, grupos, fotos, history, comunidades |
-| `baileys/history-sync.ts` | Constantes/tipos de HistorySync |
+| `app.ts` | Fastify: CORS, CSP, rate limit, `/health`, webhook Graph (se Cloud on), static painel, boot (resume WA + campanhas) |
+| `config.ts` | Env tipado (`CLOUD_API_ENABLED`, dry-run, limites, …) |
+| `db.ts` | Prisma + WAL / busy_timeout SQLite |
+| `panel/auth-plugin.ts` | Login/logout/me, cookies; Bearer só DEV |
+| `panel/routes.ts` | Orquestra `registrarRotas*` + aprendizado + auth |
+| `panel/routes/*.ts` | Rotas por domínio (conversas, mensagens, campanhas, …) |
+| `panel/schemas/*` | zod nas bordas |
+| `baileys/manager.ts` | **Barrel** — API pública estável |
+| `baileys/session-*.ts` / `outbound.ts` / `inbound-message.ts` / `media.ts` / `peer-meta.ts` | Sessão, envio, ingest, mídia, peers |
+| `baileys/encrypted-auth-state.ts` | Auth state encrypt-at-rest |
+| `secret-box.ts` | AES-GCM tokens Cloud no SQLite |
+| `campanha-envio.ts` | Fila durable + resume |
 | `peer-identity.ts` | LID/PN, merge, nomes, conta oficial WA |
 | `fsm.ts` | Máquina de estados do atendimento automático |
-| `automacao-fluxo.ts` | Parse/grafo do fluxoJson |
-| `automacao-runtime.ts` | Execução do fluxo no atendimento |
-| `order-flow.ts` / `order-context.ts` | Pedido conversacional |
-| `catalog-match.ts` | Match texto → item do cardápio |
-| `blocks.ts` / `default-blocos.ts` | Blocos por fase + envio |
-| `billing.ts` | Situação / `podeComunicar` |
-| `whatsapp-client.ts` | Abstração send (Baileys / Cloud) |
-| `wa-ui.ts` | Helpers de texto/botões/listas |
-| `incoming.ts` | Tipos de mensagem inbound normalizada |
-| `conversa-preview.ts` | Preview da lista |
+| `automacao-fluxo.ts` / `automacao-runtime.ts` | Parse + execução do fluxo |
+| `order-flow.ts` | Router pedido |
+| `order-quiz.ts` / `order-classic.ts` | Quiz smart + FSM clássico |
+| `order-context.ts` | Tipos/contexto do carrinho |
+| `billing.ts` | Situação / `podeComunicar` (fuso America/Sao_Paulo) |
+| `whatsapp-client.ts` | Send Baileys-first; Graph só com `CLOUD_API_ENABLED` |
 | `events.ts` | Pub/sub SSE por empresa |
-| `horario.ts` / `store-status.ts` | Aberto/fechado / pausada |
-| `msg-media.ts` / `cliente-foto.ts` / `item-foto.ts` / `usuario-foto.ts` | Mídia e avatares |
-| `tenant-cache.ts` | Cache de tenant por phoneNumberId (Cloud) |
-| `webhook-process.ts` | Caminho Cloud API (legado) |
-| `rate-limit.ts` | Limites |
-| `crypto-sign.ts` | Assinatura webhook Meta |
+| `webhook-process.ts` | Caminho Cloud API (legado/opt-in) |
+| `rate-limit.ts` | Limites in-memory (API + SSE) |
+| `msg-extra.ts` | Reply preview / reações no `payloadJson` |
 
-Self-checks (sem framework): `*-check.mjs` / `*.selfcheck.ts` ao lado da lógica.
+Self-checks: `*-check.mjs` / `*.selfcheck.ts` / `*.check.ts` ao lado da lógica.
 
 ---
 
@@ -542,11 +553,18 @@ Arquivo na **raiz**: `.env` (nunca commitar). Modelo: `.env.example`.
 | `PUBLIC_URL` | URL HTTPS pública |
 | `ALLOWED_ORIGINS` | CORS (vírgula) |
 | `ALLOW_TRYCLOUDFLARE` | `0` em produção |
-| `WHATSAPP_DRY_RUN` | `false` para enviar de verdade |
+| `JWT_SECRET` | Também deriva cifra de tokens WA + sessões Baileys — **não troque sem backup** |
+| `WHATSAPP_DRY_RUN` | Default código = `false`; `true` = lab sem envio real |
+| `CLOUD_API_ENABLED` | `0` (padrão go-live) / `1` liga webhook Graph + fallback |
+| `MEDIA_DEBUG` | `1` libera dump de mídia em `_debug` |
+| `SSE_CONNECT_PER_MIN` | Aberturas EventSource / IP / min |
+| `MSGS_MES_LIMITE_PADRAO` | Teto de msgs/mês (`0` = sem teto) |
+| `CAMP_MAX_DEST` | Máx. destinatários por campanha |
 | `SUPPORT_*` / `PRICE_LABEL` / `COMPANY_LEGAL_NAME` | Login / info pública |
-| `PIX_*` | Mensalidade |
+| `PIX_*` | Mensalidade (**só no `.env` local**, placeholders no example) |
 | `API_RATE_LIMIT_PER_MIN` | Rate limit geral |
-| `DON_SALERNO_*` / `DEMO_*` | Bootstrap Cloud API (opcional) |
+| `APRENDIZADO_*` / `AUTO_PROMOVER` | Módulo de aprendizado |
+| `DON_SALERNO_*` / `DEMO_*` | Bootstrap Cloud (opcional) |
 
 Gerar segredo (PowerShell):
 
@@ -573,15 +591,15 @@ npm run dev:painel    # Vite :5173 (proxy /api → 3000)
 powershell -ExecutionPolicy Bypass -File .\scripts\servidor.ps1
 ```
 
-Define `ATENDEZAP_PROD=1`, builda o painel, sobe API servindo `dist` em http://0.0.0.0:3000.
+Define `ATENDEZAP_PROD=1`, roda `npm run build` (API **tsc** → `dist/` + painel Vite), sobe `node dist/index.js` servindo o painel em http://0.0.0.0:3000.
 
 ### Comandos npm (raiz)
 
 ```powershell
-npm run dev
-npm run dev:painel
-npm run build:painel
-npm run start:server    # build painel + start:prod API
+npm run dev             # API :3000 (tsx watch)
+npm run dev:painel      # Vite :5173
+npm run build           # API dist + painel dist
+npm run start:server    # build completo + start:prod (node dist)
 npm test
 npm run db:push
 npm run db:seed
@@ -608,15 +626,16 @@ Resumo (detalhes em `docs/GOLIVE.md` e `SERVIDOR.md`):
 
 | Script | Função |
 |--------|--------|
-| `servidor.ps1` | Build painel + API prod |
+| `servidor.ps1` | `npm run build` + `start:prod` |
 | `instalar-autostart.ps1` | Sobe no logon Windows |
 | `tunel.ps1` | Túnel temporário trycloudflare |
 | `tunel-nomeado.ps1` | Túnel com domínio fixo |
-| `backup-all.ps1` | DB + `sessions/` + `uploads/` |
+| `backup-all.ps1` | DB (`VACUUM INTO`) + `sessions/` + `uploads/` |
+| `backup-sqlite.mjs` | Snapshot consistente do SQLite |
 | `backup-db.ps1` | Só banco |
 | `instalar-backup.ps1` | Agenda backup diário |
-| `restore-backup.ps1` | Restaura stamp |
-| `health-watch.ps1` | Monitor local `/health` |
+| `restore-backup.ps1` | Restaura stamp (**API parada**; `-StopApi`) |
+| `health-watch.ps1` | Monitor local `/health` (`ok`/`db`/`whatsapp`) |
 
 ---
 
@@ -644,17 +663,18 @@ X-Empresa-Id: <id>
 
 **Baseline atual**
 
-- Cookie `httpOnly` + `SameSite=lax` (+ `Secure` em HTTPS)
-- `JWT_SECRET` forte com `ATENDEZAP_PROD=1`
-- Rate limit login + `/api`
-- CORS allowlist
-- CSP / XFO / nosniff / HSTS em prod
-- Uploads com limite; paths com `basename`
-- Dono não escala para `super_admin`
-- Logs redigem senha/token/cookie
+- Cookie `httpOnly` + `SameSite=lax` (+ `Secure` em HTTPS); Bearer **desligado em produção**
+- `JWT_SECRET` forte com `ATENDEZAP_PROD=1` (também cifra tokens WA + sessões Baileys)
+- Rate limit login + `/api` + conexões SSE
+- CORS allowlist; CSP / XFO / nosniff / HSTS em prod
+- Pix da mensalidade só para `dono`/`super_admin`
+- `prefsJson` validado com zod; uploads com limite; delete empresa limpa `uploads/{id}/`
+- `/health` checa SQLite + resumo WA (`503` se DB cair)
 - Aceite Baileys registrado por usuário
 
-**Pendências conscientes:** MFA, encrypt-at-rest das sessões, Postgres gerenciado, Cloud API oficial como default, pagamento automático.
+**Pendências conscientes:** MFA/2FA, reset self-serve por e-mail, Postgres gerenciado em prod, Cloud API oficial como default, pagamento automático, rate-limit/SSE multi-instância (Redis).
+
+**Reset de senha (ops):** `POST /api/usuarios/:id/reset-senha` (dono → atendente; super_admin → qualquer). Sem e-mail.
 
 **Riscos de produto:** Baileys **não** é API oficial Meta — risco de limitação/ban. Número dedicado ao negócio; textos em `/aviso-whatsapp`.
 
@@ -697,10 +717,42 @@ Orientações práticas (úteis para IAs e PRs):
 4. **Inbox:** não reabrir fantasmas por “ter nome”; não mostrar LID se PN existe; merge via `mergePeerIdentity`.
 5. **Billing:** não contornar `podeComunicar` em novos envios.
 6. **Baileys:** sessões e uploads fora do git; cuidado com ban (throttle em campanhas).
-7. **UI:** preferir padrões já em `Conversas.tsx` / `styles.css`; assets públicos em `painel/public`.
+7. **UI:** preferir padrões em `Conversas` / `MsgActions` / `styles/*`; assets em `painel/public`.
 8. **Teste o caminho crítico:** `npm test` + self-check do módulo tocado.
 9. **Não commitar** `.env`, `sessions/`, `uploads/`, `backups/`, `*.db` com dados reais.
 10. Comentários `ponytail:` marcam atalho consciente + teto + upgrade path.
+11. **Baileys:** importar sempre de `baileys/manager.js` (barrel), não dos módulos internos.
+12. **Rotas:** novos endpoints em `panel/routes/<dominio>.ts`, não inchando o orquestrador.
+
+---
+
+## Changelog arquitetural (ondas recentes)
+
+### Arquitetura (#1–10)
+
+- Rotas do painel fatiadas por domínio; helpers `conversa-dto` / `conversa-actions` / `pedido-textos`
+- Baileys em módulos + barrel `manager.ts`
+- Conversas / MontarAutomacao / order-flow / styles.css particionados
+- `CLOUD_API_ENABLED` (default off); `start:prod` = `node dist/index.js`; zod nas ações de mensagem
+- `INSTALACAO.md` do aprendizado = módulo já integrado
+
+### Segurança / runtime (#11–30)
+
+- SSE documentado + reconnect; dry-run default false; PIX fora do código/example
+- Encrypt-at-rest sessões Baileys; tokens WA cifrados; Bearer só DEV
+- Rate limit SSE; `MEDIA_DEBUG` opt-in; reset-senha ops; prefs zod; Pix restrito
+- `/health` com DB+WA; campanha com fila durable; backup `VACUUM INTO`; restore exige API parada
+- Delete empresa limpa uploads
+
+### Produto / UX (#31–49)
+
+- hideIds awaited; SQLite WAL; resume WA no boot; teto msgs/mês
+- Billing SP; max atendentes; meta-quiz; aprendizado no `npm test`; `CAMP_MAX_DEST` env
+- Location campanha Baileys-only; encerrar-lote com aviso WA
+- Poll condicionado a SSE; cursor inbox; blob LRU; idle 12h; `az_user` só memória
+- Inbox: quote / react / edit / forward / multi-select
+
+Manual operacional com comandos copy-paste: pasta irmã **`atendezap-ops-manual`**.
 
 ---
 

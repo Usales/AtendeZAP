@@ -1,6 +1,6 @@
-const USER_KEY = 'az_user'
 const EMPRESA_KEY = 'az_empresa'
-const IDLE_MS = 8 * 60 * 60 * 1000 // 8h sem interação → logout
+/** Alinhado ao cookie/JWT (12h). */
+const IDLE_MS = 12 * 60 * 60 * 1000
 
 export type User = {
   id: string
@@ -27,6 +27,8 @@ export type PublicInfo = {
   baileysAviso: boolean
 }
 
+/** Usuário só em memória — não grava metadados no localStorage (XSS). */
+let memUser: User | null = null
 let idleTimer: ReturnType<typeof setTimeout> | null = null
 
 function bumpIdle() {
@@ -45,31 +47,26 @@ if (typeof window !== 'undefined') {
       bumpIdle()
     })
   }
-  // limpa JWT legado no localStorage (sessão agora é cookie httpOnly)
   localStorage.removeItem('az_token')
+  localStorage.removeItem('az_user')
 }
 
 export function setSession(user: User) {
-  localStorage.setItem(USER_KEY, JSON.stringify(user))
+  memUser = user
   if (user.empresaId) localStorage.setItem(EMPRESA_KEY, user.empresaId)
+  window.dispatchEvent(new CustomEvent('az-user', { detail: user }))
   bumpIdle()
 }
 
 export function getUser(): User | null {
-  const raw = localStorage.getItem(USER_KEY)
-  if (!raw) return null
-  try {
-    return JSON.parse(raw) as User
-  } catch {
-    return null
-  }
+  return memUser
 }
 
 export function patchUser(patch: Partial<User>) {
   const u = getUser()
   if (!u) return null
   const next = { ...u, ...patch }
-  localStorage.setItem(USER_KEY, JSON.stringify(next))
+  memUser = next
   window.dispatchEvent(new CustomEvent('az-user', { detail: next }))
   return next
 }
@@ -85,9 +82,10 @@ export function setEmpresaId(id: string) {
 
 export function logout() {
   if (idleTimer) clearTimeout(idleTimer)
-  localStorage.removeItem(USER_KEY)
+  memUser = null
   localStorage.removeItem(EMPRESA_KEY)
   localStorage.removeItem('az_token')
+  localStorage.removeItem('az_user')
   void fetch('/api/auth/logout', { method: 'POST', credentials: 'include' }).catch(() => {})
 }
 
@@ -128,24 +126,65 @@ export async function api<T>(path: string, init: RequestInit = {}): Promise<T> {
   return data as T
 }
 
-/** SSE: cookie httpOnly + empresaId na query (sem token na URL). */
+const SSE_EVENTS = [
+  'inbox',
+  'presence',
+  'receipt',
+  'wa',
+  'hello',
+  'ping',
+  'suporte',
+  'suporte_ticket',
+  'suporte_typing',
+] as const
+
+/**
+ * SSE: cookie httpOnly + empresaId na query (sem token na URL).
+ * Reconecta com backoff se o servidor cair (restart). Multi-instância ainda
+ * exige pub/sub compartilhado no backend — ver comentário em events.ts.
+ */
 export function openEvents(onEvent: (name: string, data: unknown) => void): () => void {
   const empresaId = getEmpresaId()
   if (!empresaId) return () => {}
   const q = new URLSearchParams({ empresaId })
-  // same-origin (ou proxy Vite) envia cookie httpOnly automaticamente
-  const es = new EventSource(`/api/events?${q}`)
-  for (const name of ['inbox', 'presence', 'receipt', 'wa', 'hello', 'ping']) {
-    es.addEventListener(name, (ev) => {
-      try {
-        onEvent(name, JSON.parse((ev as MessageEvent).data || '{}'))
-      } catch {
-        onEvent(name, {})
-      }
-    })
+  let es: EventSource | null = null
+  let closed = false
+  let delayMs = 1000
+  let timer: ReturnType<typeof setTimeout> | null = null
+
+  function bind(source: EventSource) {
+    for (const name of SSE_EVENTS) {
+      source.addEventListener(name, (ev) => {
+        try {
+          onEvent(name, JSON.parse((ev as MessageEvent).data || '{}'))
+        } catch {
+          onEvent(name, {})
+        }
+      })
+    }
+    source.onopen = () => {
+      delayMs = 1000
+    }
+    source.onerror = () => {
+      source.close()
+      if (closed) return
+      // Native EventSource também reconecta; fechamos e reabrimos com backoff
+      // para recuperar após restart do processo Node.
+      timer = setTimeout(connect, delayMs)
+      delayMs = Math.min(delayMs * 2, 15_000)
+    }
   }
-  es.onerror = () => {
-    /* browser reconecta */
+
+  function connect() {
+    if (closed) return
+    es = new EventSource(`/api/events?${q}`)
+    bind(es)
   }
-  return () => es.close()
+
+  connect()
+  return () => {
+    closed = true
+    if (timer) clearTimeout(timer)
+    es?.close()
+  }
 }

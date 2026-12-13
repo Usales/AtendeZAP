@@ -58,10 +58,7 @@ export function AtalhosPanel({ onCount }: Props) {
     try {
       await api('/api/atalhos', {
         method: 'POST',
-        // ponytail: API ainda exige fase/pasta; atalho de inbox não usa isso na UI
         body: JSON.stringify({
-          fase: 'atalho',
-          pasta: 'geral',
           titulo: draft.titulo.trim(),
           corpo: draft.corpo.trim(),
         }),
