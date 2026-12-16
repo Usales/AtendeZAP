@@ -54,6 +54,11 @@ async function upsertEmpresa(opts: {
     },
   })
 
+  const textosSeed =
+    opts.slug === 'don-salerno'
+      ? JSON.stringify({ pedidoNotifWa: '62995227774' })
+      : '{}'
+
   await prisma.configuracao.upsert({
     where: { empresaId: empresa.id },
     create: {
@@ -65,6 +70,7 @@ async function upsertEmpresa(opts: {
       chavePix: opts.chavePix ?? '',
       entregaAtiva: true,
       retiradaAtiva: true,
+      textosJson: textosSeed,
       horariosJson: JSON.stringify({
         fuso: 'America/Sao_Paulo',
         abre: '18:00',
@@ -80,6 +86,24 @@ async function upsertEmpresa(opts: {
       chavePix: opts.chavePix ?? '',
     },
   })
+
+  // Don Salerno: garante número de alerta sem sobrescrever outros textos
+  if (opts.slug === 'don-salerno') {
+    const cfg = await prisma.configuracao.findUnique({ where: { empresaId: empresa.id } })
+    let textos: Record<string, unknown> = {}
+    try {
+      const p = JSON.parse(cfg?.textosJson || '{}') as unknown
+      if (p && typeof p === 'object') textos = p as Record<string, unknown>
+    } catch {
+      textos = {}
+    }
+    if (!textos.pedidoNotifWa) {
+      await prisma.configuracao.update({
+        where: { empresaId: empresa.id },
+        data: { textosJson: JSON.stringify({ ...textos, pedidoNotifWa: '62995227774' }) },
+      })
+    }
+  }
 
   const adCount = await prisma.adicional.count({ where: { empresaId: empresa.id } })
   if (adCount === 0) {

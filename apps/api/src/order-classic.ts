@@ -404,6 +404,10 @@ export async function commitPedido(
 
   await save(convId, 'idle', emptyOrderCtx())
 
+  // Don Salerno: WhatsApp do dono (número em Configuração → textosJson.pedidoNotifWa)
+  const { notifyPedidoNovo } = await import('./pedido-notif.js')
+  notifyPedidoNovo(tenant, { numero: pedido.numero, totalCentavos: total })
+
   const custom = (confirmMsg || '').trim()
   if (custom) {
     const livre = (respostaLivre || ctx.respostaLivre || '').trim()

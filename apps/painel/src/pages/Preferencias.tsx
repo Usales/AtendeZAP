@@ -86,6 +86,19 @@ function PrefStack({ title, hint, children }: { title: string; hint?: string; ch
   )
 }
 
+const PEDIDO_NOTIF_DEFAULT = '62995227774'
+
+function digitsPhone(raw: string) {
+  return raw.replace(/\D/g, '').slice(0, 15)
+}
+
+function formatPhoneInput(digits: string) {
+  const d = digitsPhone(digits)
+  if (d.length <= 2) return d
+  if (d.length <= 7) return `${d.slice(0, 2)} ${d.slice(2)}`
+  return `${d.slice(0, 2)} ${d.slice(2, 7)}-${d.slice(7)}`
+}
+
 export function PreferenciasPage() {
   const [prefs, setPrefs] = useState<UiPrefs>(() => loadUiPrefs())
   const [temCustom, setTemCustom] = useState(() => hasCustomNotifSound())
@@ -97,12 +110,63 @@ export function PreferenciasPage() {
   const [notifPerm, setNotifPerm] = useState<string>(() =>
     typeof Notification !== 'undefined' ? Notification.permission : 'unsupported',
   )
+  const [pedidoNotifWa, setPedidoNotifWa] = useState(PEDIDO_NOTIF_DEFAULT)
+  const [pedidoNotifSaving, setPedidoNotifSaving] = useState(false)
   const fileRef = useRef<HTMLInputElement>(null)
   const somPedidoRef = useRef<HTMLInputElement>(null)
 
   useEffect(() => {
     applyUiPrefs(prefs)
   }, [prefs])
+
+  useEffect(() => {
+    let alive = true
+    api<{ textosJson?: string }>('/api/config')
+      .then((c) => {
+        if (!alive) return
+        try {
+          const t = JSON.parse(c.textosJson || '{}') as Record<string, unknown>
+          const v = typeof t.pedidoNotifWa === 'string' ? digitsPhone(t.pedidoNotifWa) : ''
+          setPedidoNotifWa(v || PEDIDO_NOTIF_DEFAULT)
+        } catch {
+          setPedidoNotifWa(PEDIDO_NOTIF_DEFAULT)
+        }
+      })
+      .catch(() => {
+        /* config pode falhar p/ atendente — mantém default */
+      })
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  async function salvarPedidoNotifWa() {
+    setPedidoNotifSaving(true)
+    setErro('')
+    try {
+      const digits = digitsPhone(pedidoNotifWa) || PEDIDO_NOTIF_DEFAULT
+      const fresh = await api<{ textosJson?: string }>('/api/config')
+      let base: Record<string, unknown> = {}
+      try {
+        const p = JSON.parse(fresh.textosJson || '{}') as unknown
+        if (p && typeof p === 'object') base = p as Record<string, unknown>
+      } catch {
+        base = {}
+      }
+      await api('/api/config', {
+        method: 'PUT',
+        body: JSON.stringify({
+          textosJson: JSON.stringify({ ...base, pedidoNotifWa: digits }),
+        }),
+      })
+      setPedidoNotifWa(digits)
+      setMsg('Número de alerta de pedido salvo.')
+    } catch (e) {
+      setErro(e instanceof Error ? e.message : 'Falha ao salvar número')
+    } finally {
+      setPedidoNotifSaving(false)
+    }
+  }
 
   function patch(partial: Partial<UiPrefs>) {
     const next = normalizeUiPrefs({ ...prefs, ...partial })
@@ -421,6 +485,31 @@ export function PreferenciasPage() {
             Toca bem alto quando um pedido cai na coluna Novo. Independente do som da Inbox.
           </p>
         </header>
+        <PrefStack
+          title="WhatsApp do dono (Don Salerno)"
+          hint="Quando cair um pedido, a loja manda “Caiu um pedido!” neste número. Só vale para Don Salerno."
+        >
+          <label>
+            Número com DDD
+            <input
+              inputMode="tel"
+              autoComplete="tel"
+              placeholder="62 99522-7774"
+              value={formatPhoneInput(pedidoNotifWa)}
+              onChange={(e) => setPedidoNotifWa(digitsPhone(e.target.value))}
+            />
+          </label>
+          <div className="pref-actions">
+            <button
+              type="button"
+              className="btn"
+              disabled={pedidoNotifSaving || digitsPhone(pedidoNotifWa).length < 10}
+              onClick={() => void salvarPedidoNotifWa()}
+            >
+              {pedidoNotifSaving ? 'Salvando…' : 'Salvar número'}
+            </button>
+          </div>
+        </PrefStack>
         <PrefSwitch
           title="Som de pedido novo"
           hint="Também disponível no topbar de Pedidos."
